@@ -77,11 +77,23 @@ pub struct Settlement {
     pub available_micro: Option<i64>,
 }
 
+/// Usage of a helper that worked for this request, such as the hosted scorer. Billing prices
+/// it as an extra line of the same commit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuxUsage {
+    pub provider: String,
+    pub model: String,
+    pub usage: Usage,
+}
+
 #[derive(Debug, Clone)]
 pub struct CommitRequest {
     pub provider: String,
     pub model: String,
     pub usage: Usage,
+    /// The tier that served the request, when it was routed.
+    pub route_tier: Option<&'static str>,
+    pub auxiliary: Vec<AuxUsage>,
     /// How the request ended: `ok`, `partial` (the provider broke off after tokens went out),
     /// `client_disconnected`.
     pub outcome: &'static str,

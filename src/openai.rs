@@ -35,6 +35,21 @@ pub struct ChatRequest {
     pub tools: Option<Value>,
     #[serde(default)]
     pub functions: Option<Value>,
+    /// Read only to know whether the client wants JSON back. The providers are not asked to
+    /// enforce it, so the router can check the answer and escalate when it is not JSON.
+    #[serde(default)]
+    pub response_format: Option<Value>,
+}
+
+impl ChatRequest {
+    /// The client asked for a JSON answer (`json_object` or `json_schema`).
+    pub fn wants_json(&self) -> bool {
+        self.response_format
+            .as_ref()
+            .and_then(|v| v.get("type"))
+            .and_then(Value::as_str)
+            .is_some_and(|t| t == "json_object" || t == "json_schema")
+    }
 }
 
 impl fmt::Debug for ChatRequest {

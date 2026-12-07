@@ -57,6 +57,19 @@ released_micro, available_micro}`. A hold past its TTL can still be committed un
 service sweeps it; a swept hold answers `409 hold_not_open`, and the router logs it (the provider
 already answered; this is the accepted risk of a hold that expired before the stream ended).
 
+### Routed requests
+
+A request routed by tier (`docs/routing.md`) uses the same three calls:
+
+- `estimate.model` is the model that was chosen, and `route_tier` on the commit says which tier.
+- The hosted scorer (Jev) is sent as an `auxiliary` line: `provider: typesafe`, `model` as Jev
+  reports it, `tokens.input` as Jev reports it. If billing answers `422 model_not_priced`, the
+  router commits again without the line under the key `commit:<request_id>:noaux`, and the
+  Jev cost is not charged.
+- When a cheap answer fails the simple check and is redone one tier up, the second attempt is a
+  separate hold with the request id `<request_id>:esc` (keys `hold:<id>:esc`, `commit:<id>:esc`).
+  The first hold is committed for what the cheap attempt used.
+
 ### `POST /v1/holds/{id}/release`
 
 For a provider failure before any token. `200 {hold_id, status}`, repeatable.

@@ -10,6 +10,7 @@ pub mod meter;
 pub mod normalize;
 pub mod openai;
 pub mod provider;
+pub mod routing;
 
 use std::sync::Arc;
 
@@ -20,6 +21,7 @@ use crate::meter::{BillingMeter, BillingSettings, Meter, NoopMeter};
 use crate::provider::Registry;
 use crate::provider::anthropic::AnthropicProvider;
 use crate::provider::mock::MockProvider;
+use crate::routing::{JevScorer, JevSettings, Planner, RoutingStore, Scorer};
 
 /// Providers and meter described by the configuration.
 pub fn build_state(config: &Config) -> anyhow::Result<app::AppState> {
@@ -40,5 +42,35 @@ pub fn build_state(config: &Config) -> anyhow::Result<app::AppState> {
             Arc::new(BillingMeter::new(settings).context("could not build the billing client")?)
         }
     };
-    Ok(app::AppState::new(registry, meter, config))
+    let state = app::AppState::new(registry, meter, config);
+    let registry = state.registry();
+    let store = match &config.routing.config_path {
+        Some(path) => RoutingStore::from_file(path, registry)
+            .with_context(|| format!("routing config {} was not accepted", path.display()))?,
+        None => RoutingStore::embedded(registry)
+            .context("the routing config that ships with the router was not accepted")?,
+    };
+    let hosted: Option<Arc<dyn Scorer>> = match &config.routing.jev {
+        None => None,
+        Some(j) => {
+            let mut settings = JevSettings::new(j.api_key.clone());
+            settings.base_url.clone_from(&j.base_url);
+            settings.model.clone_from(&j.model);
+            settings.timeout = std::time::Duration::from_millis(j.timeout_ms);
+            settings.excerpt_chars = j.excerpt_chars;
+            Some(Arc::new(
+                JevScorer::new(settings).context("could not build the jev client")?,
+            ))
+        }
+    };
+    let store = Arc::new(store);
+    Ok(state.with_routing(Arc::new(Planner::new(store, hosted))))
+}
+
+/// Start the task that reads the routing file again when it changes. Needs a running runtime,
+/// so it is separate from `build_state`.
+pub fn start_routing_reload(state: &app::AppState, config: &Config) {
+    if let Some(store) = state.routing_store() {
+        store.spawn_reloader(std::time::Duration::from_secs(config.routing.reload_secs));
+    }
 }

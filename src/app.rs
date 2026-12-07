@@ -26,9 +26,10 @@ use uuid::Uuid;
 use crate::config::{Config, Limits};
 use crate::error::ApiError;
 use crate::estimate;
-use crate::log::RequestLog;
+use crate::log::{RequestLog, RouteInfo};
 use crate::meter::{
-    CommitRequest, Meter, MeterError, OwnerKind, Principal, Reservation, ReserveRequest, Settlement,
+    AuxUsage, CommitRequest, Meter, MeterError, OwnerKind, Principal, Reservation, ReserveRequest,
+    Settlement,
 };
 use crate::normalize::normalize;
 use crate::openai::{
@@ -36,9 +37,14 @@ use crate::openai::{
     UsageBody,
 };
 use crate::provider::{
-    Credentials, EventStream, FinishReason, NormalizedRequest, Provider, ProviderError, Registry,
-    StreamEvent, Usage,
+    Credentials, EventStream, FinishReason, NormalizedRequest, NormalizedResponse, Provider,
+    ProviderError, Registry, Role, StreamEvent, Usage,
 };
+use crate::routing::check::simple_check;
+use crate::routing::config::valid_hint;
+use crate::routing::jev::MAX_EXCERPT_CHARS;
+use crate::routing::planner::{RoutePlan, Target};
+use crate::routing::{Planner, RouteContext};
 
 pub const HEADER_TEAM: &str = "x-graphrt-team";
 pub const HEADER_USER: &str = "x-graphrt-user";
@@ -47,6 +53,12 @@ pub const HEADER_RUN: &str = "x-graphrt-run-id";
 pub const HEADER_CONFIRM: &str = "x-graphrt-confirm";
 pub const HEADER_PROVIDER_KEY: &str = "x-graphrt-provider-key";
 pub const HEADER_BALANCE: &str = "x-graphrt-balance";
+/// What kind of step this is (`extract`, `summarize`, `analyze`...). Only used to route.
+pub const HEADER_TASK: &str = "x-graphrt-task";
+/// The tier that served a routed request.
+pub const HEADER_TIER: &str = "x-graphrt-tier";
+/// Present and `true` when a failed first answer was redone one tier up.
+pub const HEADER_ESCALATED: &str = "x-graphrt-escalated";
 const MAX_ID_LEN: usize = 128;
 
 #[derive(Clone)]
@@ -56,6 +68,7 @@ pub struct AppState {
     limits: Arc<Limits>,
     tokens: Arc<Vec<String>>,
     insecure_no_auth: bool,
+    planner: Option<Arc<Planner>>,
 }
 
 impl AppState {
@@ -66,7 +79,23 @@ impl AppState {
             limits: Arc::new(config.limits.clone()),
             tokens: Arc::new(config.service_tokens.clone()),
             insecure_no_auth: config.insecure_no_auth,
+            planner: None,
         }
+    }
+
+    /// Serve the virtual model of the planner (`graphrt-auto` by default).
+    #[must_use]
+    pub fn with_routing(mut self, planner: Arc<Planner>) -> Self {
+        self.planner = Some(planner);
+        self
+    }
+
+    pub fn registry(&self) -> Arc<Registry> {
+        Arc::clone(&self.registry)
+    }
+
+    pub fn routing_store(&self) -> Option<&Arc<crate::routing::RoutingStore>> {
+        self.planner.as_ref().map(|p| p.store())
     }
 }
 
@@ -330,6 +359,9 @@ struct Settler {
     provider: String,
     model: String,
     request_id: String,
+    route_tier: Option<&'static str>,
+    /// Helpers paid for this request (the hosted scorer). On the first hold only.
+    auxiliary: Vec<AuxUsage>,
 }
 
 impl Settler {
@@ -343,6 +375,8 @@ impl Settler {
             provider: self.provider.clone(),
             model: self.model.clone(),
             usage,
+            route_tier: self.route_tier,
+            auxiliary: self.auxiliary.clone(),
             outcome,
             usage_estimated: estimated,
         };
@@ -379,6 +413,7 @@ struct Ctx {
     stream: bool,
     include_usage: bool,
     started: Instant,
+    route: Option<RouteInfo>,
 }
 
 impl Ctx {
@@ -396,6 +431,7 @@ impl Ctx {
             usage,
             usage_estimated: estimated,
             latency: self.started.elapsed(),
+            route: self.route.as_ref(),
         }
         .emit();
     }
@@ -418,6 +454,54 @@ fn set_header(res: &mut Response, name: &'static str, value: &str) {
     }
 }
 
+/// The task hint of the request, when the header holds a plausible one.
+fn task_hint(headers: &HeaderMap) -> Option<String> {
+    header_str(headers, HEADER_TASK)
+        .map(str::to_ascii_lowercase)
+        .filter(|h| valid_hint(h))
+}
+
+/// What the scorer may see of a request. The prompt text in it is cut to its first
+/// characters (`head`), and only the last user message counts.
+fn route_context(headers: &HeaderMap, norm: &NormalizedRequest, wants_json: bool) -> RouteContext {
+    let head: String = norm
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::User)
+        .map(|m| m.text.chars().take(MAX_EXCERPT_CHARS).collect())
+        .unwrap_or_default();
+    RouteContext {
+        hint: task_hint(headers),
+        input_tokens: estimate::input_tokens(norm),
+        wants_json,
+        has_system: norm.system.is_some(),
+        turns: norm.messages.len(),
+        head,
+    }
+}
+
+fn route_info(plan: &RoutePlan) -> RouteInfo {
+    RouteInfo {
+        tier: plan.target.tier.as_str(),
+        scored_by: plan.scored_by,
+        fallback_reason: plan.fallback_reason,
+        raised_for_confidence: plan.raised_for_confidence,
+        capped_by_cost: plan.capped_by_cost,
+        escalation: None,
+        config_version: plan.config_version,
+        scorer_input_tokens: plan.scorer_cost.as_ref().map_or(0, |c| c.input_tokens),
+    }
+}
+
+/// What a routed request carries from the plan to the task that runs it.
+struct Route {
+    plan: RoutePlan,
+    wants_json: bool,
+    /// Where one failed answer is redone, with the provider that serves it.
+    escalation: Option<(Target, Arc<dyn Provider>)>,
+}
+
 async fn chat_completions(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -428,54 +512,111 @@ async fn chat_completions(
     let stream = req.stream;
     let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
     let model = req.model.clone();
+    let wants_json = req.wants_json();
     let byok_key = header_str(&headers, HEADER_PROVIDER_KEY).map(str::to_owned);
     let byok = byok_key.is_some();
 
-    let provider = state.registry.resolve(&model).ok_or_else(|| {
-        ApiError::new(
-            StatusCode::NOT_FOUND,
-            "invalid_request_error",
-            "model_not_found",
-            "the model does not exist or is not served by this router",
-        )
-    });
-    let provider = match provider {
-        Ok(p) => p,
-        Err(e) => {
-            RequestLog {
-                request_id: &request_id,
-                provider: "none",
-                model: &model,
-                owner: None,
-                actor: None,
-                stream,
-                byok,
-                outcome: "error",
-                error_code: Some(e.code()),
-                usage: Usage::default(),
-                usage_estimated: false,
-                latency: started.elapsed(),
+    // A request that names a real model is never routed. Only the virtual model is.
+    let planner = state
+        .planner
+        .as_ref()
+        .filter(|p| p.is_auto(&model))
+        .map(Arc::clone);
+    let named = if planner.is_some() {
+        None
+    } else {
+        match state.registry.resolve(&model) {
+            Some(p) => Some(p),
+            None => {
+                let e = ApiError::new(
+                    StatusCode::NOT_FOUND,
+                    "invalid_request_error",
+                    "model_not_found",
+                    "the model does not exist or is not served by this router",
+                );
+                RequestLog {
+                    request_id: &request_id,
+                    provider: "none",
+                    model: &model,
+                    owner: None,
+                    actor: None,
+                    stream,
+                    byok,
+                    outcome: "error",
+                    error_code: Some(e.code()),
+                    usage: Usage::default(),
+                    usage_estimated: false,
+                    latency: started.elapsed(),
+                    route: None,
+                }
+                .emit();
+                return Err(e);
             }
-            .emit();
-            return Err(e);
         }
     };
     let mut ctx = Ctx {
         request_id,
-        provider_id: provider.id(),
+        provider_id: named.as_ref().map_or("router", |p| p.id()),
         model,
         principal: None,
         byok,
         stream,
         include_usage,
         started,
+        route: None,
     };
+
+    if planner.is_some() && byok {
+        return Err(ctx.fail(ApiError::invalid_request(
+            "routing_needs_credit",
+            "the routed model cannot be used with your own provider key; name the model you want",
+        )));
+    }
 
     // A request with its own provider key is not charged, so it needs no owner.
     let charged = state.meter.charges() && !byok;
     let principal = principal(&headers, charged).map_err(|e| ctx.fail(e))?;
     ctx.principal.clone_from(&principal);
-    let norm = normalize(req, &state.limits).map_err(|e| ctx.fail(e))?;
+    let mut norm = normalize(req, &state.limits).map_err(|e| ctx.fail(e))?;
+
+    let (provider, route) = match (named, planner) {
+        (Some(provider), _) => (provider, None),
+        (None, Some(planner)) => {
+            let rc = route_context(&headers, &norm, wants_json);
+            let plan = planner
+                .plan(&rc, norm.max_tokens)
+                .await
+                .map_err(|_| ctx.fail(ApiError::internal()))?;
+            let Some(provider) = state.registry.resolve(&plan.target.model) else {
+                return Err(ctx.fail(ApiError::internal()));
+            };
+            if let Some(reason) = plan.fallback_reason {
+                tracing::warn!(
+                    target: "graphrt_router::routing",
+                    request_id = %ctx.request_id,
+                    reason,
+                    "hosted scorer failed, the rules answered"
+                );
+            }
+            norm.model.clone_from(&plan.target.model);
+            ctx.provider_id = provider.id();
+            ctx.model.clone_from(&plan.target.model);
+            ctx.route = Some(route_info(&plan));
+            let escalation = plan
+                .escalate_to
+                .clone()
+                .and_then(|t| state.registry.resolve(&t.model).map(|p| (t, p)));
+            (
+                provider,
+                Some(Route {
+                    plan,
+                    wants_json,
+                    escalation,
+                }),
+            )
+        }
+        (None, None) => return Err(ctx.fail(ApiError::internal())),
+    };
     let creds = Credentials { api_key: byok_key };
 
     // The rest runs in its own task. A client that hangs up drops this handler, and the
@@ -493,6 +634,7 @@ async fn chat_completions(
                 .filter(|v| valid_id(v))
                 .map(str::to_owned),
             confirmed: header_str(&headers, HEADER_CONFIRM) == Some("true"),
+            route,
         },
     ));
     job.await.map_err(|_| ApiError::internal())?
@@ -503,6 +645,131 @@ struct Job {
     principal: Option<Principal>,
     run_id: Option<String>,
     confirmed: bool,
+    route: Option<Route>,
+}
+
+/// The usage to charge for a finished answer, and whether it is the router's own count.
+fn answer_usage(resp: &NormalizedResponse, norm: &NormalizedRequest) -> (Usage, bool) {
+    if resp.usage.is_empty() {
+        (
+            Usage {
+                input: estimate::input_tokens(norm),
+                output: estimate::text_tokens(chars(&resp.text)),
+                ..Usage::default()
+            },
+            true,
+        )
+    } else {
+        (resp.usage, false)
+    }
+}
+
+/// A reservation made for one call, with what it takes to settle it.
+async fn reserve(
+    meter: &Arc<dyn Meter>,
+    ctx: &Ctx,
+    principal: Option<&Principal>,
+    run_id: Option<&str>,
+    request_id: String,
+    provider: &dyn Provider,
+    norm: &NormalizedRequest,
+) -> Result<Reservation, MeterError> {
+    meter
+        .reserve(&ReserveRequest {
+            principal: principal.cloned().unwrap_or_else(|| Principal {
+                kind: OwnerKind::User,
+                owner_ref: "anonymous".into(),
+                actor: "anonymous".into(),
+            }),
+            request_id,
+            run_id: run_id.map(str::to_owned),
+            provider: provider.id().to_owned(),
+            model: norm.model.clone(),
+            input_tokens: estimate::input_tokens(norm),
+            max_output_tokens: norm.max_tokens,
+        })
+        .await
+        .inspect_err(|e| {
+            tracing::debug!(request_id = %ctx.request_id, error = %e, "reserve refused");
+        })
+}
+
+/// An answer redone one tier up, already charged.
+struct Redone {
+    resp: NormalizedResponse,
+    usage: Usage,
+    estimated: bool,
+    settlement: Option<Settlement>,
+}
+
+/// Run the one escalation. It has a hold of its own, at the price of the higher tier, so the
+/// cheap attempt that already ran is settled for what it used and the new one cannot go past
+/// what the wallet allows. Anything that goes wrong here (no credit, a request that would need
+/// confirming, the provider failing) leaves the first answer to be delivered as it is.
+#[allow(clippy::too_many_arguments)]
+async fn escalate(
+    meter: &Arc<dyn Meter>,
+    limits: &Limits,
+    ctx: &Ctx,
+    job: &Job,
+    creds: &Credentials,
+    norm: &NormalizedRequest,
+    target: &Target,
+    provider: &Arc<dyn Provider>,
+) -> Option<Redone> {
+    let mut norm2 = norm.clone();
+    norm2.model.clone_from(&target.model);
+    let rid = format!("{}:esc", ctx.request_id);
+    let settler = if ctx.byok {
+        None
+    } else {
+        let reservation = reserve(
+            meter,
+            ctx,
+            job.principal.as_ref(),
+            job.run_id.as_deref(),
+            rid.clone(),
+            provider.as_ref(),
+            &norm2,
+        )
+        .await
+        .ok()?;
+        let s = Settler {
+            meter: Arc::clone(meter),
+            reservation,
+            provider: provider.id().to_owned(),
+            model: target.model.clone(),
+            request_id: rid,
+            route_tier: Some(target.tier.as_str()),
+            auxiliary: Vec::new(),
+        };
+        if needs_confirmation(&s.reservation, limits, job.confirmed).is_some() {
+            s.release().await;
+            return None;
+        }
+        Some(s)
+    };
+    match provider.chat(&norm2, creds).await {
+        Ok(resp) => {
+            let (usage, estimated) = answer_usage(&resp, &norm2);
+            let settlement = match &settler {
+                Some(s) => s.commit(usage, "ok", estimated).await,
+                None => None,
+            };
+            Some(Redone {
+                resp,
+                usage,
+                estimated,
+                settlement,
+            })
+        }
+        Err(_) => {
+            if let Some(s) = &settler {
+                s.release().await;
+            }
+            None
+        }
+    }
 }
 
 async fn execute(
@@ -511,44 +778,51 @@ async fn execute(
     provider: Arc<dyn Provider>,
     norm: NormalizedRequest,
     creds: Credentials,
-    ctx: Ctx,
+    mut ctx: Ctx,
     job: Job,
 ) -> Result<Response, ApiError> {
-    let Job {
-        principal,
-        run_id,
-        confirmed,
-    } = job;
     let byok = ctx.byok;
     let stream = ctx.stream;
     let settler = if byok {
         None
     } else {
-        let reserve = ReserveRequest {
-            principal: principal.clone().unwrap_or_else(|| Principal {
-                kind: OwnerKind::User,
-                owner_ref: "anonymous".into(),
-                actor: "anonymous".into(),
-            }),
-            request_id: ctx.request_id.clone(),
-            run_id,
-            provider: ctx.provider_id.to_owned(),
-            model: ctx.model.clone(),
-            input_tokens: estimate::input_tokens(&norm),
-            max_output_tokens: norm.max_tokens,
-        };
-        let reservation = meter
-            .reserve(&reserve)
-            .await
-            .map_err(|e| ctx.fail(meter_error(&e)))?;
+        let reservation = reserve(
+            &meter,
+            &ctx,
+            job.principal.as_ref(),
+            job.run_id.as_deref(),
+            ctx.request_id.clone(),
+            provider.as_ref(),
+            &norm,
+        )
+        .await
+        .map_err(|e| ctx.fail(meter_error(&e)))?;
+        // The hosted scorer's tokens are billed with the first call that settles.
+        let auxiliary = job
+            .route
+            .as_ref()
+            .and_then(|r| r.plan.scorer_cost.as_ref())
+            .filter(|c| c.input_tokens > 0)
+            .map(|c| AuxUsage {
+                provider: c.provider.to_owned(),
+                model: c.model.clone(),
+                usage: Usage {
+                    input: c.input_tokens,
+                    ..Usage::default()
+                },
+            })
+            .into_iter()
+            .collect();
         let settler = Settler {
             meter: Arc::clone(&meter),
             reservation,
             provider: ctx.provider_id.to_owned(),
             model: ctx.model.clone(),
             request_id: ctx.request_id.clone(),
+            route_tier: ctx.route.as_ref().map(|r| r.tier),
+            auxiliary,
         };
-        if let Some(err) = needs_confirmation(&settler.reservation, &limits, confirmed) {
+        if let Some(err) = needs_confirmation(&settler.reservation, &limits, job.confirmed) {
             settler.release().await;
             return Err(ctx.fail(err));
         }
@@ -560,6 +834,8 @@ async fn execute(
         .and_then(|s| s.reservation.balance_before_micro());
 
     let rid = ctx.request_id.clone();
+    let mut served_tier = ctx.route.as_ref().map(|r| r.tier);
+    let mut escalated = false;
     let mut response = if stream {
         match provider.chat_stream(&norm, &creds).await {
             Ok(events) => stream_response(events, norm, settler, ctx, &limits),
@@ -572,23 +848,44 @@ async fn execute(
         }
     } else {
         match provider.chat(&norm, &creds).await {
-            Ok(resp) => {
-                let (usage, estimated) = if resp.usage.is_empty() {
-                    (
-                        Usage {
-                            input: estimate::input_tokens(&norm),
-                            output: estimate::text_tokens(chars(&resp.text)),
-                            ..Usage::default()
-                        },
-                        true,
-                    )
-                } else {
-                    (resp.usage, false)
-                };
+            Ok(first) => {
+                let (usage, estimated) = answer_usage(&first, &norm);
                 let settlement = match &settler {
                     Some(s) => s.commit(usage, "ok", estimated).await,
                     None => None,
                 };
+                let (mut resp, mut usage, mut estimated, mut settlement) =
+                    (first, usage, estimated, settlement);
+
+                // One step up, once, when a cheap answer fails the simple check.
+                if let Some(route) = &job.route
+                    && let Some((target, esc_provider)) = &route.escalation
+                    && let Some(failure) = simple_check(&resp, route.wants_json)
+                    && let Some(redone) = escalate(
+                        &meter,
+                        &limits,
+                        &ctx,
+                        &job,
+                        &creds,
+                        &norm,
+                        target,
+                        esc_provider,
+                    )
+                    .await
+                {
+                    resp = redone.resp;
+                    usage = redone.usage;
+                    estimated = redone.estimated;
+                    settlement = redone.settlement;
+                    escalated = true;
+                    served_tier = Some(target.tier.as_str());
+                    ctx.provider_id = esc_provider.id();
+                    ctx.model.clone_from(&target.model);
+                    if let Some(info) = ctx.route.as_mut() {
+                        info.escalation = Some(failure.code());
+                    }
+                }
+
                 ctx.log("ok", None, usage, estimated);
                 let body = ChatCompletion {
                     id: format!("chatcmpl-{}", Uuid::new_v4().simple()),
@@ -621,6 +918,12 @@ async fn execute(
     };
     if stream && let Some(b) = balance_start {
         set_header(&mut response, HEADER_BALANCE, &b.to_string());
+    }
+    if let Some(tier) = served_tier {
+        set_header(&mut response, HEADER_TIER, tier);
+    }
+    if escalated {
+        set_header(&mut response, HEADER_ESCALATED, "true");
     }
     set_header(&mut response, "x-request-id", &rid);
     Ok(response)

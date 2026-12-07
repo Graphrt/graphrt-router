@@ -1,0 +1,49 @@
+{
+  "version": 1,
+  "auto_model": "graphrt-auto",
+  "models": {
+    "claude-haiku-5-5": {
+      "provider": "anthropic",
+      "input_usd_micro_per_mtok": 100000,
+      "output_usd_micro_per_mtok": 500000
+    },
+    "claude-sonnet-5-5": {
+      "provider": "anthropic",
+      "input_usd_micro_per_mtok": 2000000,
+      "output_usd_micro_per_mtok": 10000000
+    },
+    "claude-opus-5-5": {
+      "provider": "anthropic",
+      "input_usd_micro_per_mtok": 4000000,
+      "output_usd_micro_per_mtok": 20000000
+    }
+  },
+  "tiers": {
+    "lite": { "models": ["claude-haiku-5-5"] },
+    "standard": { "models": ["claude-sonnet-5-5"] },
+    "pro": { "models": ["claude-opus-5-5"] }
+  },
+  "rules": {
+    "default_tier": "standard",
+    "lite_max_input_tokens": 8000,
+    "hints": {
+      "extract": "lite",
+      "classify": "lite",
+      "summarize": "lite",
+      "translate": "lite",
+      "format": "lite",
+      "chat": "standard",
+      "write": "standard",
+      "code": "standard",
+      "analyze": "pro",
+      "plan": "pro",
+      "reason": "pro"
+    },
+    "keywords": {
+      "lite": ["translate", "summarize", "summarise", "extract", "classify", "tl;dr"],
+      "pro": ["root cause", "architecture", "step by step", "trade-off", "tradeoff", "prove"]
+    }
+  },
+  "jev": { "confidence_floor": 0.6 },
+  "escalation": { "enabled": true }
+}

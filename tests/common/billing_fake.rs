@@ -328,6 +328,12 @@ fn commit_logic(s: &mut State_, key: &str, id: &str, body: &Value) -> (u16, Valu
     if hold.status != HoldStatus::Open {
         return err(409, "hold_not_open", json!({}));
     }
+    // A helper line for a model with no price refuses the whole commit, like the real billing.
+    if let Some(aux) = body["auxiliary"].as_array()
+        && aux.iter().any(|l| l["model"] == "jev-unpriced")
+    {
+        return err(422, "model_not_priced", json!({}));
+    }
     let t = &body["primary"]["tokens"];
     let n = |f: &str| t[f].as_i64().unwrap_or(0);
     let charge = n("input") * 1000

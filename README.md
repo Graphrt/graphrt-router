@@ -19,9 +19,14 @@ tests, streaming, full usage, logging without prompts, `NoopMeter`.
 Phase 4: `BillingMeter`. Reserve before the provider call, commit after, release on failure,
 402 when credit is short, expired holds, a stream that breaks halfway, retries that charge once.
 
-Not there yet: tool calling (answered with 400), images, other providers, model routing by tier,
-fallback between providers, rate limits, real accounts and JWT (a static service token guards the
-API for now).
+Phase 6: routing by tier. `"model": "graphrt-auto"` is scored (Jev if a key is set, otherwise or
+when Jev fails, a rule scorer) and sent to the `lite`, `standard` or `pro` model of a
+configuration that reloads without a deploy. One escalation when a cheap answer fails a simple
+check. See [`docs/routing.md`](docs/routing.md) and what goes to Jev in
+[`docs/jev-privacy.md`](docs/jev-privacy.md).
+
+Not there yet: tool calling (answered with 400), images, other providers, fallback between
+providers, rate limits, real accounts and JWT (a static service token guards the API for now).
 
 ## Run it
 
@@ -57,6 +62,13 @@ off (never use it on a public address).
 | `BILLING_URL` | none | Base URL of a billing service. Setting it turns on `BillingMeter`; without it the router uses `NoopMeter` |
 | `BILLING_SERVICE_TOKEN` | none | Bearer token for the billing service. Required with `BILLING_URL` |
 | `ROUTER_HOLD_TTL_SECS` | 900 | How long an unsettled hold lives. Must be longer than `ROUTER_MAX_STREAM_SECS` |
+| `ROUTER_ROUTING_CONFIG` | built in | Path of the routing JSON (tiers, models, provider prices, rules). Read again while running |
+| `ROUTER_ROUTING_RELOAD_SECS` | 30 | How often that file is checked. 0 never |
+| `JEV_API_KEY` | none | Turns on the hosted scorer (Jev). Without it only the rules score |
+| `JEV_BASE_URL` | `https://api.typesafe.ai` | |
+| `JEV_MODEL` | `jev-latest` | |
+| `ROUTER_JEV_TIMEOUT_MS` | 400 | Time Jev gets before the rules answer instead |
+| `ROUTER_JEV_EXCERPT_CHARS` | 2000 | Characters of the last user message sent to Jev (max 4000, 0 = none) |
 
 ## Who is asking
 
@@ -71,6 +83,7 @@ signs the token, not the API shape:
 | `x-graphrt-run-id` | Optional, groups the steps of one agent run |
 | `x-graphrt-provider-key` | Bring your own provider key. The request is **not charged** and needs no owner. The key is used for this call only and never logged |
 | `x-graphrt-confirm: true` | Go ahead with an expensive request (below) |
+| `x-graphrt-task` | Optional hint for routing (`extract`, `summarize`, `analyze`...). Only read when the model is `graphrt-auto` |
 | `idempotency-key` | Optional. The router uses it as the request id, so a retry reuses the same billing keys. Otherwise a fresh id is made. Returned as `x-request-id` |
 
 With `NoopMeter` no owner is needed. With a charging meter a request without an owner is a 400.
@@ -83,6 +96,10 @@ Normal OpenAI chat completion bodies. `usage` has `prompt_tokens`, `completion_t
 cache reads and writes, like OpenAI. Anthropic does not report thinking tokens separately (they
 are inside `output_tokens`), so `reasoning_tokens` is 0 for it.
 
+A routed request (`graphrt-auto`) also answers with `x-graphrt-tier` (`lite`, `standard` or `pro`),
+and `x-graphrt-escalated: true` when a failed first answer was redone one tier up. `model` in the
+body is the model that really answered.
+
 When a meter is charging, the response has `x-graphrt-balance`: the balance in micro credits
 (1 credit = 1,000,000 micro). For a normal response it is the balance after the charge. A stream
 sends headers first, so there it is the balance the request started with, and the final usage chunk
@@ -93,7 +110,7 @@ Errors use the OpenAI envelope `{"error": {"message", "type", "code", ...}}`.
 | Status | `code` | When |
 |---|---|---|
 | 401 | `invalid_token` | Missing or wrong router token |
-| 400 | `owner_required`, `actor_required`, `ambiguous_owner`, `invalid_body`, `invalid_messages`, `unsupported_feature`, `max_tokens_too_large`, ... | Bad request |
+| 400 | `owner_required`, `actor_required`, `ambiguous_owner`, `invalid_body`, `invalid_messages`, `unsupported_feature`, `max_tokens_too_large`, `routing_needs_credit`, ... | Bad request. `routing_needs_credit`: `graphrt-auto` with `x-graphrt-provider-key` |
 | 402 | `insufficient_credit` | Not enough credit. Has `resumable: true` (top up, then send the same step again), `requested_micro`, `available_micro` |
 | 402 | `trial_hold_limit_exceeded` | Too big for the free credit. `resumable: false`, `limit_micro` |
 | 402 | `confirm_required` | Expensive request, see below. `estimate_micro`, `balance_micro` |
@@ -108,6 +125,19 @@ When a request would hold more than `ROUTER_CONFIRM_THRESHOLD_PCT` percent of th
 default), the router releases the hold and answers 402 `confirm_required` with the estimate. The
 client shows it and sends the same request again with `x-graphrt-confirm: true`. Setting the
 threshold to 100 switches this off.
+
+## Routing
+
+Name a model and the router uses it. Send `graphrt-auto` and it picks the model by tier. The
+choice, the escalation, the config file and the limits that still apply are in
+[`docs/routing.md`](docs/routing.md). Jev is optional and sees only a hint, sizes and the start
+of the last user message ([`docs/jev-privacy.md`](docs/jev-privacy.md)); if it times out, errors
+or is out of quota, the rules answer and the request carries on. The reason is in the log line
+(`route_fallback`), without any prompt text.
+
+The hold, the commit, the trial limit and `confirm_required` are the same for a routed request,
+on the model that was chosen. The commit carries `route_tier`, and the tokens Jev used as an
+`auxiliary` line.
 
 ## How a charged request settles
 
@@ -164,6 +194,8 @@ fails if any canary shows up.
 
 - `src/provider/`: `Provider` trait, Anthropic adapter, SSE decoder, mock provider.
 - `src/meter/`: `Meter` trait, `NoopMeter`, `BillingMeter`.
+- `src/routing/`: tiers, the rule scorer, `JevScorer`, the planner, the config store, the answer check.
+- `config/routing.default.json`: the routing configuration that ships with the router.
 - `src/app.rs`: routes, token check, the request flow.
 - `docs/`: API contracts (OpenAPI) for the router and for a billing service.
 
@@ -175,7 +207,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-No test calls a real provider or a paid model. The billing tests run the router against an in-memory
+No test calls a real provider, a paid model or Jev (a mock server stands in for it). The billing tests run the router against an in-memory
 fake of the contract (`tests/common/billing_fake.rs`) over real HTTP; this repo never imports billing code.
 
 ## License

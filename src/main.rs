@@ -14,6 +14,7 @@ async fn main() -> anyhow::Result<()> {
 
     let config = Config::from_lookup(|k| std::env::var(k).ok())?;
     let state = graphrt_router::build_state(&config)?;
+    graphrt_router::start_routing_reload(&state, &config);
     let app = graphrt_router::app::app(state);
     let listener = TcpListener::bind(config.bind)
         .await
