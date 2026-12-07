@@ -27,7 +27,7 @@
       "input_usd_micro_per_mtok": 100000,
       "output_usd_micro_per_mtok": 400000
     },
-    "gemini-3.1-pro": {
+    "gemini-3.1-pro-preview": {
       "provider": "gemini",
       "input_usd_micro_per_mtok": 2000000,
       "output_usd_micro_per_mtok": 12000000
@@ -44,7 +44,7 @@
     "standard": {
       "models": [
         "claude-sonnet-5-5",
-        "gemini-3.1-pro"
+        "gemini-3.1-pro-preview"
       ]
     },
     "pro": {
