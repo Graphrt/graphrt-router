@@ -77,6 +77,8 @@ pub struct Resilience {
     pub retry_delay_ms: u64,
     /// A stream with no first token by then goes to the next provider.
     pub first_token_timeout_secs: u64,
+    /// One normal (not streamed) provider call gets this long before it counts as failed.
+    pub attempt_timeout_secs: u64,
 }
 
 /// Where the routing configuration comes from and how the hosted scorer (Jev) is reached.
@@ -245,6 +247,7 @@ impl Config {
             breaker_open_secs: number(&get, "ROUTER_BREAKER_OPEN_SECS", 20_u64)?,
             retry_delay_ms: number(&get, "ROUTER_FALLBACK_RETRY_MS", 150_u64)?,
             first_token_timeout_secs: number(&get, "ROUTER_FIRST_TOKEN_TIMEOUT_SECS", 30_u64)?,
+            attempt_timeout_secs: number(&get, "ROUTER_ATTEMPT_TIMEOUT_SECS", 120_u64)?,
         };
         for (name, v) in [
             (
@@ -253,6 +256,10 @@ impl Config {
             ),
             ("ROUTER_BREAKER_WINDOW_SECS", resilience.breaker_window_secs),
             ("ROUTER_BREAKER_OPEN_SECS", resilience.breaker_open_secs),
+            (
+                "ROUTER_ATTEMPT_TIMEOUT_SECS",
+                resilience.attempt_timeout_secs,
+            ),
             (
                 "ROUTER_FIRST_TOKEN_TIMEOUT_SECS",
                 resilience.first_token_timeout_secs,
@@ -397,8 +404,13 @@ mod tests {
             (5, 30, 20)
         );
         assert_eq!((r.retry_delay_ms, r.first_token_timeout_secs), (150, 30));
+        assert_eq!(r.attempt_timeout_secs, 120);
         assert_eq!(cfg.openai_base_url, "https://api.openai.com");
-        for name in ["ROUTER_BREAKER_FAILURES", "ROUTER_BREAKER_OPEN_SECS"] {
+        for name in [
+            "ROUTER_BREAKER_FAILURES",
+            "ROUTER_BREAKER_OPEN_SECS",
+            "ROUTER_ATTEMPT_TIMEOUT_SECS",
+        ] {
             let mut env = base.to_vec();
             env.push((name, "0"));
             assert!(matches!(

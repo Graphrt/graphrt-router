@@ -26,6 +26,10 @@ again is added). A `4xx` that is the caller's doing (bad input) is the answer, i
 elsewhere, unless a provider has already failed (then it may be that backup's own objection and
 the next one is tried). If nobody answers the client gets the error of the first failure.
 
+A normal call gets `ROUTER_ATTEMPT_TIMEOUT_SECS` (120). Past it the call counts as a timeout, so
+a provider that accepts the connection and then says nothing does not hold the request for
+minutes. A very long answer (tens of thousands of tokens) can need more: raise it.
+
 A stream is read up to its first token inside the router. An error, an end or a silence of more
 than `ROUTER_FIRST_TOKEN_TIMEOUT_SECS` (30) before that goes to the next provider, nothing
 having reached the client. After the first token the stream stays with its provider: if it
@@ -39,6 +43,14 @@ commit names that same model, with the token counts of whoever answered. So a fa
 raises the price, and the hold is an upper bound as it always was. The commit adds
 `served_by` (the provider and model that really answered) so the real cost can be reported.
 `docs/billing-contract.md` has the detail.
+
+**Guard.** The config refuses, when it is loaded, a backup that would lose money. Billing sells a
+tier at `provider cost / (1 - margin - fee - ppn)`; `pricing_guard` in the routing config holds
+those shares (basis points, default 3000, 150, 991 as in the plan) and each backup's price per
+million input and output tokens has to be at or under the tier model's price divided by what is
+left (about 1.71 times). The error names the tier, the backup, the price and the limit. Keep
+`pricing_guard` equal to what billing really uses. The guard compares prices per token only: it
+does not know how many tokens another provider counts for the same text, nor the cost of Jev.
 
 What follows from that: when a backup is more expensive than the model it replaces, the
 difference is ours. Keep backups at about the same price (the default config does), and watch
@@ -69,6 +81,4 @@ name.
 
 ## Not here yet
 
-A timeout per attempt shorter than the adapter's own (300 s for a normal call): a provider that
-accepts the connection and then says nothing is waited for. Breakers per model (they are per
-provider). A price ceiling on backups in the config.
+Breakers per model (they are per provider).

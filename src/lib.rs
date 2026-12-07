@@ -70,6 +70,7 @@ pub fn build_state(config: &Config) -> anyhow::Result<app::AppState> {
         FallbackSettings {
             retry_delay: std::time::Duration::from_millis(r.retry_delay_ms),
             first_token_timeout: std::time::Duration::from_secs(r.first_token_timeout_secs),
+            attempt_timeout: std::time::Duration::from_secs(r.attempt_timeout_secs),
         },
     );
     let registry = state.registry();

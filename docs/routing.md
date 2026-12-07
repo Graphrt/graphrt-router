@@ -40,6 +40,13 @@ judges the answer.
   `x-graphrt-escalated: true` if it was redone.
 - `escalation.enabled: false` turns it off.
 
+## Retries with the same key
+
+A client that sends `Idempotency-Key` and retries gets the tier it got the first time: the router
+remembers it for an hour (up to 10,000 keys) and does not ask Jev again. Without this, a Jev that
+answered differently the second time would make a different hold under the same key, and billing
+would answer 409. A request with no key (the router makes its own id) is decided afresh.
+
 ## Limits that stay
 
 Routing only chooses the model. The hold, the trial limit of the billing service
@@ -78,7 +85,8 @@ is checked every `ROUTER_ROUTING_RELOAD_SECS` (30; 0 = never) and picked up with
   them at about the same price: the user pays the tier's price whoever answers.
 - Everything is checked when it is loaded, and all problems are reported together: unknown
   fields; a model in a tier that has no price; a model whose provider is not the one named, or is
-  not served by this router; `auto_model` equal to a real model; tiers that get cheaper going up;
+  not served by this router; a backup whose price is above what the tier sells for
+  (`pricing_guard`, see [fallback.md](fallback.md)); `auto_model` equal to a real model; tiers that get cheaper going up;
   a confidence floor outside 0 to 1; bad hints.
 - At start the file has to be valid or the router does not start. While running, a file that is
   invalid, or whose `version` is not higher than the running one, is **refused**, an error is
@@ -87,6 +95,6 @@ is checked every `ROUTER_ROUTING_RELOAD_SECS` (30; 0 = never) and picked up with
 
 ## Not here yet
 
-Shadow mode for Jev (log what it would pick, let the rules decide), a cache of Jev decisions, a
+Shadow mode for Jev (log what it would pick, let the rules decide), a cache of Jev decisions across different keys, a
 and a tier ceiling per wallet kind (a trial wallet cannot know it is one: the billing service
 enforces the trial limit on the hold).

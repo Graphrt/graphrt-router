@@ -644,8 +644,10 @@ async fn chat_completions(
         (Some(only), _) => (vec![only], None),
         (None, Some(planner)) => {
             let rc = route_context(&headers, &norm, wants_json);
+            // Only a key the client chose: a generated one never comes back.
+            let client_key = header_str(&headers, "idempotency-key").filter(|k| valid_id(k));
             let plan = planner
-                .plan(&rc, norm.max_tokens)
+                .plan(&rc, norm.max_tokens, client_key)
                 .await
                 .map_err(|_| ctx.fail(ApiError::internal()))?;
             let chain = candidates(&state.registry, &plan.target);

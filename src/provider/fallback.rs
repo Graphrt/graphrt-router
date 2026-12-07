@@ -41,6 +41,9 @@ pub struct FallbackSettings {
     pub retry_delay: Duration,
     /// A stream that has not produced its first token by then is given up on.
     pub first_token_timeout: Duration,
+    /// One normal (not streamed) call gets this long. Past it the call counts as a timeout
+    /// and the next provider is tried.
+    pub attempt_timeout: Duration,
 }
 
 impl Default for FallbackSettings {
@@ -48,6 +51,7 @@ impl Default for FallbackSettings {
         Self {
             retry_delay: Duration::from_millis(150),
             first_token_timeout: Duration::from_secs(30),
+            attempt_timeout: Duration::from_secs(120),
         }
     }
 }
@@ -250,7 +254,12 @@ pub async fn chat(
 ) -> Result<(NormalizedResponse, Served), ProviderError> {
     run(candidates, health, settings, |i| async move {
         let c = &candidates[i];
-        c.provider.chat(&request_for(norm, &c.model), creds).await
+        tokio::time::timeout(
+            settings.attempt_timeout,
+            c.provider.chat(&request_for(norm, &c.model), creds),
+        )
+        .await
+        .unwrap_or(Err(ProviderError::Unavailable("timeout")))
     })
     .await
 }
@@ -326,6 +335,7 @@ mod tests {
         FallbackSettings {
             retry_delay: Duration::ZERO,
             first_token_timeout: Duration::from_millis(200),
+            attempt_timeout: Duration::from_millis(200),
         }
     }
 
@@ -636,6 +646,23 @@ mod tests {
             });
         }
         assert_eq!(kinds, vec!["usage", "delta", "usage", "finish"]);
+    }
+
+    #[tokio::test]
+    async fn a_call_that_takes_too_long_counts_as_a_timeout_and_moves_on() {
+        let r = rig();
+        for _ in 0..2 {
+            r.a.push(Script::Slow {
+                pieces: vec!["late".into()],
+                usage: Usage::default(),
+                gap: Duration::from_secs(5),
+            });
+        }
+        let started = std::time::Instant::now();
+        let (_, served) = ask(&r).await.expect("answered");
+        assert_eq!(served.provider, "b");
+        assert_eq!(served.passed_over, vec!["unavailable"]);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[tokio::test]

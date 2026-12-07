@@ -69,6 +69,7 @@ async fn rig() -> Rig {
             FallbackSettings {
                 retry_delay: Duration::from_millis(1),
                 first_token_timeout: Duration::from_millis(300),
+                attempt_timeout: Duration::from_millis(400),
             },
         );
     let path = write_routing(&temp_dir(), &fb_config());
@@ -432,4 +433,22 @@ async fn an_escalated_attempt_falls_back_inside_its_own_tier_and_is_billed_as_th
             .iter()
             .all(|h| h.status == HoldStatus::Committed)
     );
+}
+
+#[tokio::test]
+async fn a_call_that_takes_longer_than_the_attempt_timeout_goes_to_the_next_provider() {
+    let r = rig().await;
+    for _ in 0..2 {
+        r.alpha.push(Script::Slow {
+            pieces: vec!["late".into()],
+            usage: Usage::default(),
+            gap: Duration::from_secs(10),
+        });
+    }
+    let started = std::time::Instant::now();
+    let res = auto(&r, "extract").await;
+    assert_eq!(res.status, 200, "{}", res.body);
+    assert_eq!(res.json()["model"], "beta-lite");
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(r.billing.holds()[0].status, HoldStatus::Committed);
 }

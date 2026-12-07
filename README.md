@@ -72,6 +72,7 @@ off (never use it on a public address).
 | `ROUTER_BREAKER_WINDOW_SECS` | 30 | The failures have to fall inside this long a stretch |
 | `ROUTER_BREAKER_OPEN_SECS` | 20 | How long a paused provider is left alone before one request probes it |
 | `ROUTER_FALLBACK_RETRY_MS` | 150 | Wait before the one retry on the same provider after a 429 or 5xx |
+| `ROUTER_ATTEMPT_TIMEOUT_SECS` | 120 | One normal (not streamed) provider call gets this long, then it counts as failed and the next provider is tried |
 | `ROUTER_FIRST_TOKEN_TIMEOUT_SECS` | 30 | A stream with no first token by then goes to the next provider |
 | `ROUTER_ROUTING_CONFIG` | built in | Path of the routing JSON (tiers, models, provider prices, rules). Read again while running |
 | `ROUTER_ROUTING_RELOAD_SECS` | 30 | How often that file is checked. 0 never |

@@ -3,10 +3,12 @@
 //! The scorer only weighs the tiers. The rules that keep a request safe are here, in our own
 //! code: the confidence floor, the cost ceiling and the single step up.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use super::config::RoutingConfig;
-use super::{RouteContext, RuleScorer, Scorer, ScorerCost, Tier, TierWeights};
+use super::{RouteContext, RuleScorer, Scorer, ScorerCost, Tier, TierScore, TierWeights};
 use crate::routing::RoutingStore;
 
 /// The model one tier would use, with the tier that picked it.
@@ -43,10 +45,19 @@ pub struct RoutePlan {
 #[error("the routing config has no model for tier {0}")]
 pub struct NoModel(pub Tier);
 
+/// How long the tier chosen for a client `Idempotency-Key` is remembered.
+const DECISION_TTL: Duration = Duration::from_secs(3600);
+/// Most keys remembered at once. When full, new keys are simply not remembered.
+const DECISION_MAX: usize = 10_000;
+
 pub struct Planner {
     store: Arc<RoutingStore>,
     rules: RuleScorer,
     hosted: Option<Arc<dyn Scorer>>,
+    /// The tier first chosen for an idempotency key. A client that retries with the same key
+    /// gets the same tier, whatever the scorer would say now, so the hold billing already knows
+    /// is not contradicted (that would be a 409).
+    decisions: Mutex<HashMap<String, (Instant, Tier)>>,
 }
 
 impl Planner {
@@ -55,6 +66,7 @@ impl Planner {
             store,
             rules: RuleScorer,
             hosted,
+            decisions: Mutex::new(HashMap::new()),
         }
     }
 
@@ -68,13 +80,31 @@ impl Planner {
     }
 
     /// Never fails because of a scorer: a hosted scorer that errs is replaced by the rules.
+    ///
+    /// `key` is the client's `Idempotency-Key`, if it sent one. A key seen before gets the tier
+    /// it got the first time and the scorer is not asked again.
     pub async fn plan(
         &self,
         ctx: &RouteContext,
         max_output_tokens: u64,
+        key: Option<&str>,
     ) -> Result<RoutePlan, NoModel> {
         let cfg = self.store.current();
+        let remembered = key.and_then(|k| self.remembered(k));
         let (score, scored_by, fallback_reason) = match &self.hosted {
+            _ if remembered.is_some() => (
+                TierScore {
+                    weights: TierWeights {
+                        lite: 0.0,
+                        standard: 0.0,
+                        pro: 0.0,
+                    },
+                    confidence: 1.0,
+                    cost: None,
+                },
+                "replay",
+                None,
+            ),
             Some(hosted) => match hosted.score(ctx, &cfg).await {
                 Ok(score) => (score, hosted.name(), None),
                 Err(err) => (self.rules.score_now(ctx, &cfg), "rules", Some(err.code())),
@@ -82,9 +112,9 @@ impl Planner {
             None => (self.rules.score_now(ctx, &cfg), "rules", None),
         };
 
-        let mut tier = score.weights.best();
+        let mut tier = remembered.unwrap_or_else(|| score.weights.best());
         let mut raised = false;
-        if scored_by != "rules"
+        if scored_by == "jev"
             && score.confidence < cfg.jev.confidence_floor
             && let Some(up) = tier.up()
         {
@@ -119,6 +149,9 @@ impl Planner {
             None
         };
 
+        if let (Some(k), None) = (key, remembered) {
+            self.remember(k, tier);
+        }
         Ok(RoutePlan {
             target: target(&cfg, tier)?,
             escalate_to,
@@ -131,6 +164,31 @@ impl Planner {
             config_version: cfg.version,
             scorer_cost: score.cost,
         })
+    }
+}
+
+impl Planner {
+    fn remembered(&self, key: &str) -> Option<Tier> {
+        let map = self
+            .decisions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        map.get(key)
+            .filter(|(at, _)| at.elapsed() < DECISION_TTL)
+            .map(|(_, tier)| *tier)
+    }
+
+    fn remember(&self, key: &str, tier: Tier) {
+        let mut map = self
+            .decisions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if map.len() >= DECISION_MAX {
+            map.retain(|_, (at, _)| at.elapsed() < DECISION_TTL);
+        }
+        if map.len() < DECISION_MAX {
+            map.entry(key.to_owned()).or_insert((Instant::now(), tier));
+        }
     }
 }
 
@@ -244,7 +302,10 @@ mod tests {
     #[tokio::test]
     async fn rules_alone_route_by_hint_and_allow_one_step_up() {
         let p = Planner::new(store(|_| {}), None);
-        let plan = p.plan(&ctx(Some("extract"), 100), 100).await.expect("plan");
+        let plan = p
+            .plan(&ctx(Some("extract"), 100), 100, None)
+            .await
+            .expect("plan");
         assert_eq!(plan.target.tier, Tier::Lite);
         assert_eq!(plan.target.model, "claude-haiku-5-5");
         assert_eq!(
@@ -253,7 +314,10 @@ mod tests {
         );
         assert_eq!(plan.escalate_to.map(|t| t.tier), Some(Tier::Standard));
         assert_eq!((plan.scored_by, plan.fallback_reason), ("rules", None));
-        let plan = p.plan(&ctx(Some("analyze"), 100), 100).await.expect("plan");
+        let plan = p
+            .plan(&ctx(Some("analyze"), 100), 100, None)
+            .await
+            .expect("plan");
         assert_eq!(plan.target.tier, Tier::Pro);
         assert!(plan.escalate_to.is_none(), "nothing above pro");
     }
@@ -261,7 +325,10 @@ mod tests {
     #[tokio::test]
     async fn jev_weights_pick_the_tier_and_its_cost_is_kept() {
         let p = Planner::new(store(|_| {}), Some(Stub::ok(w(0.1, 0.2, 0.7), 0.9)));
-        let plan = p.plan(&ctx(Some("extract"), 100), 100).await.expect("plan");
+        let plan = p
+            .plan(&ctx(Some("extract"), 100), 100, None)
+            .await
+            .expect("plan");
         assert_eq!(plan.target.tier, Tier::Pro, "jev, not the hint, decides");
         assert_eq!(plan.scored_by, "jev");
         assert_eq!(plan.scorer_cost.map(|c| c.input_tokens), Some(10));
@@ -270,16 +337,16 @@ mod tests {
     #[tokio::test]
     async fn low_confidence_goes_up_one_tier() {
         let p = Planner::new(store(|_| {}), Some(Stub::ok(w(0.6, 0.3, 0.1), 0.59)));
-        let plan = p.plan(&ctx(None, 100), 100).await.expect("plan");
+        let plan = p.plan(&ctx(None, 100), 100, None).await.expect("plan");
         assert_eq!(plan.target.tier, Tier::Standard);
         assert!(plan.raised_for_confidence);
         // At the floor it stays.
         let p = Planner::new(store(|_| {}), Some(Stub::ok(w(0.6, 0.3, 0.1), 0.6)));
-        let plan = p.plan(&ctx(None, 100), 100).await.expect("plan");
+        let plan = p.plan(&ctx(None, 100), 100, None).await.expect("plan");
         assert_eq!(plan.target.tier, Tier::Lite);
         // Pro cannot go up.
         let p = Planner::new(store(|_| {}), Some(Stub::ok(w(0.0, 0.1, 0.9), 0.1)));
-        let plan = p.plan(&ctx(None, 100), 100).await.expect("plan");
+        let plan = p.plan(&ctx(None, 100), 100, None).await.expect("plan");
         assert_eq!(plan.target.tier, Tier::Pro);
     }
 
@@ -294,7 +361,10 @@ mod tests {
             ScorerError::BadResponse,
         ] {
             let p = Planner::new(store(|_| {}), Some(Stub::err(e)));
-            let plan = p.plan(&ctx(Some("extract"), 100), 100).await.expect("plan");
+            let plan = p
+                .plan(&ctx(Some("extract"), 100), 100, None)
+                .await
+                .expect("plan");
             assert_eq!(plan.target.tier, Tier::Lite, "the rules answered");
             assert_eq!(
                 (plan.scored_by, plan.fallback_reason),
@@ -313,17 +383,17 @@ mod tests {
         };
         let big = ctx(Some("analyze"), 100_000);
         let p = Planner::new(store(cap(300_000)), None);
-        let plan = p.plan(&big, 8_000).await.expect("plan");
+        let plan = p.plan(&big, 8_000, None).await.expect("plan");
         assert_eq!(plan.target.tier, Tier::Standard);
         assert!(plan.capped_by_cost);
         assert!(plan.escalate_to.is_none());
         let p = Planner::new(store(cap(100_000)), None);
-        let plan = p.plan(&big, 8_000).await.expect("plan");
+        let plan = p.plan(&big, 8_000, None).await.expect("plan");
         assert_eq!(plan.target.tier, Tier::Lite, "down as far as it takes");
         // Room for the tier but not for its escalation.
         let p = Planner::new(store(cap(300_000)), None);
         let plan = p
-            .plan(&ctx(Some("code"), 100_000), 8_000)
+            .plan(&ctx(Some("code"), 100_000), 8_000, None)
             .await
             .expect("plan");
         assert_eq!(plan.target.tier, Tier::Standard);
@@ -336,7 +406,10 @@ mod tests {
             store(|v| v["escalation"] = serde_json::json!({"enabled": false})),
             None,
         );
-        let plan = p.plan(&ctx(Some("extract"), 10), 10).await.expect("plan");
+        let plan = p
+            .plan(&ctx(Some("extract"), 10), 10, None)
+            .await
+            .expect("plan");
         assert!(plan.escalate_to.is_none());
     }
 

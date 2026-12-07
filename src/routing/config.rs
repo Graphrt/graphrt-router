@@ -48,6 +48,10 @@ pub struct RoutingConfig {
     pub jev: JevPolicy,
     #[serde(default)]
     pub escalation: EscalationConfig,
+    /// The numbers billing sells at, only to check that a backup model cannot cost more than
+    /// the tier sells for.
+    #[serde(default)]
+    pub pricing_guard: PricingGuard,
     /// Ceiling for the worst case cost of one request at the provider's own prices, in micro
     /// USD. A tier whose worst case is above it is stepped down. Off when absent.
     #[serde(default)]
@@ -148,6 +152,37 @@ impl Default for JevPolicy {
     }
 }
 
+/// Billing sells a tier at `provider cost / (1 - margin - fee - ppn)`. A backup answers at the
+/// tier's price, so a backup whose own price per token is above that sell price would lose
+/// money on every request it serves. The shares are in basis points, like billing's own.
+/// The defaults are the plan's: 30% margin, 1.5% gateway fee, 11% VAT inside the price.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct PricingGuard {
+    pub margin_bp: u32,
+    pub fee_bp: u32,
+    pub ppn_bp: u32,
+}
+
+impl Default for PricingGuard {
+    fn default() -> Self {
+        Self {
+            margin_bp: 3000,
+            fee_bp: 150,
+            ppn_bp: 991,
+        }
+    }
+}
+
+impl PricingGuard {
+    /// Share of the sell price left to cover the provider, in basis points. None when the
+    /// shares leave nothing.
+    fn cost_share_bp(&self) -> Option<u64> {
+        let taken = u64::from(self.margin_bp) + u64::from(self.fee_bp) + u64::from(self.ppn_bp);
+        10_000_u64.checked_sub(taken).filter(|s| *s > 0)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct EscalationConfig {
@@ -232,6 +267,12 @@ impl RoutingConfig {
                 }
             }
         }
+        match self.pricing_guard.cost_share_bp() {
+            None => {
+                issues.push("pricing_guard: margin_bp + fee_bp + ppn_bp must be below 10000".into())
+            }
+            Some(share) => self.check_backup_prices(share, &mut issues),
+        }
         let ranks: Vec<Option<u64>> = Tier::ALL
             .iter()
             .map(|t| {
@@ -276,6 +317,45 @@ impl RoutingConfig {
             Ok(())
         } else {
             Err(RoutingConfigError::Invalid(issues))
+        }
+    }
+}
+
+impl RoutingConfig {
+    /// A backup is priced as its tier, so each of its prices per token must stay at or under
+    /// what the tier sells for: `primary price / share` (share = cost share of the sell price).
+    fn check_backup_prices(&self, share_bp: u64, issues: &mut Vec<String>) {
+        for tier in Tier::ALL {
+            let Some((primary, p)) = self.primary(tier) else {
+                continue;
+            };
+            for name in self.tiers.get(tier).models.iter().skip(1) {
+                let Some(m) = self.models.get(name) else {
+                    continue;
+                };
+                for (kind, backup, own) in [
+                    (
+                        "input",
+                        m.input_usd_micro_per_mtok,
+                        p.input_usd_micro_per_mtok,
+                    ),
+                    (
+                        "output",
+                        m.output_usd_micro_per_mtok,
+                        p.output_usd_micro_per_mtok,
+                    ),
+                ] {
+                    // backup <= own * 10000 / share, without division.
+                    if u128::from(backup) * u128::from(share_bp) > u128::from(own) * 10_000 {
+                        issues.push(format!(
+                            "backup {name} of tier {tier} costs {backup} micro USD per million {kind} tokens, \
+                             more than the tier sells for ({primary} costs {own}, sold at most at {} given the \
+                             pricing_guard); it would lose money whenever it answers",
+                            u128::from(own) * 10_000 / u128::from(share_bp)
+                        ));
+                    }
+                }
+            }
         }
     }
 }
@@ -554,6 +634,40 @@ mod tests {
         v["tiers"]["lite"] =
             serde_json::json!({"models": ["claude-haiku-5-5", "claude-haiku-5-5"]});
         assert!(issue_of(&v).contains("lists claude-haiku-5-5 twice"));
+    }
+
+    #[test]
+    fn a_backup_dearer_than_the_tier_sells_for_is_refused_with_a_clear_message() {
+        // Haiku is 100,000 in. With the plan's shares it sells at 100,000 / 0.5859 = 170,677,
+        // so a backup at 170,000 is fine and one at 171,000 is not.
+        let mut v = default_json();
+        v["models"]["gpt-4o-mini"]["input_usd_micro_per_mtok"] = serde_json::json!(170_000);
+        check(&v).expect("under the sell price");
+        v["models"]["gpt-4o-mini"]["input_usd_micro_per_mtok"] = serde_json::json!(171_000);
+        let text = issue_of(&v);
+        assert!(text.contains("backup gpt-4o-mini of tier lite"), "{text}");
+        assert!(
+            text.contains("input tokens") && text.contains("would lose money"),
+            "{text}"
+        );
+        // Output is checked on its own.
+        let mut v = default_json();
+        v["models"]["gemini-2.5-flash-lite"]["output_usd_micro_per_mtok"] =
+            serde_json::json!(900_000);
+        assert!(issue_of(&v).contains("output tokens"));
+    }
+
+    #[test]
+    fn the_guard_follows_the_margin_it_is_given() {
+        let mut v = default_json();
+        v["models"]["gpt-4o-mini"]["input_usd_micro_per_mtok"] = serde_json::json!(171_000);
+        // The plan's shares sell 100,000 at 170,677, so 171,000 is refused. With only a 50%
+        // margin taken it sells at 200,000 and the same backup is fine.
+        assert!(check(&v).is_err());
+        v["pricing_guard"] = serde_json::json!({"margin_bp": 5000, "fee_bp": 0, "ppn_bp": 0});
+        check(&v).expect("room enough");
+        v["pricing_guard"] = serde_json::json!({"margin_bp": 9000, "fee_bp": 1000, "ppn_bp": 0});
+        assert!(issue_of(&v).contains("must be below 10000"));
     }
 
     #[test]
