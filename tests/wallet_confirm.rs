@@ -16,6 +16,7 @@ use common::billing_fake::{FakeBilling, SERVICE_TOKEN};
 use common::*;
 use graphrt_router::app::{AppState, app};
 use graphrt_router::auth::{AccountVerifier, AuthError, Identity, TeamRole};
+use graphrt_router::confirm::token_in_message;
 use graphrt_router::meter::{BillingMeter, BillingSettings, Meter, MeterError};
 use graphrt_router::provider::Registry;
 use graphrt_router::provider::mock::MockProvider;
@@ -459,7 +460,29 @@ async fn ask_for_token(rig: &Rig, actor: &'static str, body: &Value) -> String {
             .starts_with("confirm_required: ")
     );
     assert!(v["error"]["confirm_expires_in_secs"].as_u64().is_some());
-    v["error"]["confirm_token"].as_str().unwrap().to_owned()
+    let token = v["error"]["confirm_token"].as_str().unwrap().to_owned();
+    // The message ends with the same token, for clients that only keep the message.
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(
+        message.ends_with(&format!(" confirm_token={token}")),
+        "{message}"
+    );
+    assert_eq!(token_in_message(message), Some(token.as_str()));
+    token
+}
+
+#[tokio::test]
+async fn the_token_read_from_the_message_confirms_the_request() {
+    let (rig, _meter) = expensive_rig(&[]);
+    let r = send(&rig.router, chat(TOKEN, &team("alice"), &big())).await;
+    let message = r.json()["error"]["message"].as_str().unwrap().to_owned();
+    let from_message = token_in_message(&message)
+        .expect("token in message")
+        .to_owned();
+    let mut h = team("alice").to_vec();
+    h.push(("x-graphrt-confirm", &from_message));
+    let ok = send(&rig.router, chat(TOKEN, &h, &big())).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
 }
 
 #[tokio::test]

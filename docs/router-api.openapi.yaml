@@ -197,7 +197,12 @@ components:
           type: object
           required: [message, type, code]
           properties:
-            message: { type: string }
+            message:
+              type: string
+              description: >
+                For confirm_required it ends with " confirm_token=<token>" (the text after the last
+                " confirm_token=", no whitespace, nothing after it), the same value as the confirm_token
+                field. Stable format, see docs/errors.md.
             type: { type: string }
             code: { type: string, enum: [insufficient_credit, trial_hold_limit_exceeded, member_cap_exceeded, confirm_required] }
             confirm_token: { type: string, description: 'Only for confirm_required. Send it back as x-graphrt-confirm with the same request.' }
