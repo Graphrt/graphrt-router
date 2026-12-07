@@ -29,16 +29,18 @@ use crate::estimate;
 use crate::log::{RequestLog, RouteInfo};
 use crate::meter::{
     AuxUsage, CommitRequest, Meter, MeterError, OwnerKind, Principal, Reservation, ReserveRequest,
-    Settlement,
+    ServedBy, Settlement,
 };
 use crate::normalize::normalize;
 use crate::openai::{
     AssistantMessage, ChatChunk, ChatCompletion, ChatRequest, Choice, ChunkChoice, ChunkDelta,
     UsageBody,
 };
+use crate::provider::breaker::{BreakerSettings, CircuitBreaker, Health};
+use crate::provider::fallback::{self, Candidate, FallbackSettings, Served, is_provider_failure};
 use crate::provider::{
-    Credentials, EventStream, FinishReason, NormalizedRequest, NormalizedResponse, Provider,
-    ProviderError, Registry, Role, StreamEvent, Usage,
+    Credentials, EventStream, FinishReason, NormalizedRequest, NormalizedResponse, ProviderError,
+    Registry, Role, StreamEvent, Usage,
 };
 use crate::routing::check::simple_check;
 use crate::routing::config::valid_hint;
@@ -69,6 +71,8 @@ pub struct AppState {
     tokens: Arc<Vec<String>>,
     insecure_no_auth: bool,
     planner: Option<Arc<Planner>>,
+    health: Arc<Health>,
+    fallback: FallbackSettings,
 }
 
 impl AppState {
@@ -80,7 +84,17 @@ impl AppState {
             tokens: Arc::new(config.service_tokens.clone()),
             insecure_no_auth: config.insecure_no_auth,
             planner: None,
+            health: Arc::new(Health::default()),
+            fallback: FallbackSettings::default(),
         }
+    }
+
+    /// Circuit breaker and fallback settings (the defaults are fine for most).
+    #[must_use]
+    pub fn with_resilience(mut self, breaker: BreakerSettings, fallback: FallbackSettings) -> Self {
+        self.health = Arc::new(Health::new(breaker));
+        self.fallback = fallback;
+        self
     }
 
     /// Serve the virtual model of the planner (`graphrt-auto` by default).
@@ -348,6 +362,13 @@ fn provider_error(err: &ProviderError, byok: bool) -> ApiError {
             "provider_not_configured",
             "the provider is not configured on this router",
         ),
+        ProviderError::CircuitOpen { retry_after_secs } => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "provider_unavailable",
+            "the provider failed repeatedly and is paused for a moment, try again shortly",
+        )
+        .with_retry_after(Some(*retry_after_secs)),
     }
 }
 
@@ -362,6 +383,8 @@ struct Settler {
     route_tier: Option<&'static str>,
     /// Helpers paid for this request (the hosted scorer). On the first hold only.
     auxiliary: Vec<AuxUsage>,
+    /// Who really answered, when it was not the model the request is priced as.
+    served_by: Option<ServedBy>,
 }
 
 impl Settler {
@@ -377,6 +400,7 @@ impl Settler {
             usage,
             route_tier: self.route_tier,
             auxiliary: self.auxiliary.clone(),
+            served_by: self.served_by.clone(),
             outcome,
             usage_estimated: estimated,
         };
@@ -391,6 +415,15 @@ impl Settler {
                 None
             }
         }
+    }
+
+    /// A fallback provider answered. The price stays the one of the tier's own model, so the
+    /// user pays the same whoever served the request. Billing is told who did.
+    fn note_served(&mut self, served: &Served) {
+        self.served_by = served.is_fallback().then(|| ServedBy {
+            provider: served.provider.to_owned(),
+            model: served.model.clone(),
+        });
     }
 
     async fn release(&self) {
@@ -439,6 +472,16 @@ impl Ctx {
     fn fail(&self, err: ApiError) -> ApiError {
         self.log("error", Some(err.code()), Usage::default(), false);
         err
+    }
+}
+
+/// Log and header facts about who answered.
+fn note_served(ctx: &mut Ctx, served: &Served) {
+    ctx.provider_id = served.provider;
+    ctx.model.clone_from(&served.model);
+    if let Some(info) = ctx.route.as_mut() {
+        info.fallback_hops = served.index;
+        info.passed_over = (!served.passed_over.is_empty()).then(|| served.passed_over.join(","));
     }
 }
 
@@ -491,6 +534,8 @@ fn route_info(plan: &RoutePlan) -> RouteInfo {
         escalation: None,
         config_version: plan.config_version,
         scorer_input_tokens: plan.scorer_cost.as_ref().map_or(0, |c| c.input_tokens),
+        fallback_hops: 0,
+        passed_over: None,
     }
 }
 
@@ -498,8 +543,21 @@ fn route_info(plan: &RoutePlan) -> RouteInfo {
 struct Route {
     plan: RoutePlan,
     wants_json: bool,
-    /// Where one failed answer is redone, with the provider that serves it.
-    escalation: Option<(Target, Arc<dyn Provider>)>,
+    /// Where one failed answer is redone, with the providers that can serve it.
+    escalation: Option<(Target, Vec<Candidate>)>,
+}
+
+/// The models of a tier that this router can serve, in order.
+fn candidates(registry: &Registry, target: &Target) -> Vec<Candidate> {
+    std::iter::once(&target.model)
+        .chain(&target.fallbacks)
+        .filter_map(|model| {
+            registry.resolve(model).map(|provider| Candidate {
+                model: model.clone(),
+                provider,
+            })
+        })
+        .collect()
 }
 
 async fn chat_completions(
@@ -526,7 +584,10 @@ async fn chat_completions(
         None
     } else {
         match state.registry.resolve(&model) {
-            Some(p) => Some(p),
+            Some(provider) => Some(Candidate {
+                model: model.clone(),
+                provider,
+            }),
             None => {
                 let e = ApiError::new(
                     StatusCode::NOT_FOUND,
@@ -556,7 +617,7 @@ async fn chat_completions(
     };
     let mut ctx = Ctx {
         request_id,
-        provider_id: named.as_ref().map_or("router", |p| p.id()),
+        provider_id: named.as_ref().map_or("router", |c| c.provider.id()),
         model,
         principal: None,
         byok,
@@ -579,15 +640,17 @@ async fn chat_completions(
     ctx.principal.clone_from(&principal);
     let mut norm = normalize(req, &state.limits).map_err(|e| ctx.fail(e))?;
 
-    let (provider, route) = match (named, planner) {
-        (Some(provider), _) => (provider, None),
+    let (chain, route) = match (named, planner) {
+        (Some(only), _) => (vec![only], None),
         (None, Some(planner)) => {
             let rc = route_context(&headers, &norm, wants_json);
             let plan = planner
                 .plan(&rc, norm.max_tokens)
                 .await
                 .map_err(|_| ctx.fail(ApiError::internal()))?;
-            let Some(provider) = state.registry.resolve(&plan.target.model) else {
+            let chain = candidates(&state.registry, &plan.target);
+            // The first one has to be the tier's own model: it is what the request is priced as.
+            let Some(first) = chain.first().filter(|c| c.model == plan.target.model) else {
                 return Err(ctx.fail(ApiError::internal()));
             };
             if let Some(reason) = plan.fallback_reason {
@@ -599,15 +662,18 @@ async fn chat_completions(
                 );
             }
             norm.model.clone_from(&plan.target.model);
-            ctx.provider_id = provider.id();
+            ctx.provider_id = first.provider.id();
             ctx.model.clone_from(&plan.target.model);
             ctx.route = Some(route_info(&plan));
-            let escalation = plan
-                .escalate_to
-                .clone()
-                .and_then(|t| state.registry.resolve(&t.model).map(|p| (t, p)));
+            let escalation = plan.escalate_to.clone().and_then(|t| {
+                let chain = candidates(&state.registry, &t);
+                chain
+                    .first()
+                    .is_some_and(|c| c.model == t.model)
+                    .then_some((t, chain))
+            });
             (
-                provider,
+                chain,
                 Some(Route {
                     plan,
                     wants_json,
@@ -624,7 +690,7 @@ async fn chat_completions(
     let job = tokio::spawn(execute(
         Arc::clone(&state.meter),
         Arc::clone(&state.limits),
-        provider,
+        chain,
         norm,
         creds,
         ctx,
@@ -635,6 +701,8 @@ async fn chat_completions(
                 .map(str::to_owned),
             confirmed: header_str(&headers, HEADER_CONFIRM) == Some("true"),
             route,
+            health: (!byok).then(|| Arc::clone(&state.health)),
+            fallback: state.fallback,
         },
     ));
     job.await.map_err(|_| ApiError::internal())?
@@ -646,6 +714,10 @@ struct Job {
     run_id: Option<String>,
     confirmed: bool,
     route: Option<Route>,
+    /// Circuit breakers. Not used for a request with its own key: that key failing says
+    /// nothing about the provider.
+    health: Option<Arc<Health>>,
+    fallback: FallbackSettings,
 }
 
 /// The usage to charge for a finished answer, and whether it is the router's own count.
@@ -671,7 +743,7 @@ async fn reserve(
     principal: Option<&Principal>,
     run_id: Option<&str>,
     request_id: String,
-    provider: &dyn Provider,
+    provider: &'static str,
     norm: &NormalizedRequest,
 ) -> Result<Reservation, MeterError> {
     meter
@@ -683,7 +755,7 @@ async fn reserve(
             }),
             request_id,
             run_id: run_id.map(str::to_owned),
-            provider: provider.id().to_owned(),
+            provider: provider.to_owned(),
             model: norm.model.clone(),
             input_tokens: estimate::input_tokens(norm),
             max_output_tokens: norm.max_tokens,
@@ -700,12 +772,13 @@ struct Redone {
     usage: Usage,
     estimated: bool,
     settlement: Option<Settlement>,
+    served: Served,
 }
 
 /// Run the one escalation. It has a hold of its own, at the price of the higher tier, so the
 /// cheap attempt that already ran is settled for what it used and the new one cannot go past
 /// what the wallet allows. Anything that goes wrong here (no credit, a request that would need
-/// confirming, the provider failing) leaves the first answer to be delivered as it is.
+/// confirming, the providers failing) leaves the first answer to be delivered as it is.
 #[allow(clippy::too_many_arguments)]
 async fn escalate(
     meter: &Arc<dyn Meter>,
@@ -715,12 +788,13 @@ async fn escalate(
     creds: &Credentials,
     norm: &NormalizedRequest,
     target: &Target,
-    provider: &Arc<dyn Provider>,
+    chain: &[Candidate],
 ) -> Option<Redone> {
+    let first = chain.first()?;
     let mut norm2 = norm.clone();
     norm2.model.clone_from(&target.model);
     let rid = format!("{}:esc", ctx.request_id);
-    let settler = if ctx.byok {
+    let mut settler = if ctx.byok {
         None
     } else {
         let reservation = reserve(
@@ -729,7 +803,7 @@ async fn escalate(
             job.principal.as_ref(),
             job.run_id.as_deref(),
             rid.clone(),
-            provider.as_ref(),
+            first.provider.id(),
             &norm2,
         )
         .await
@@ -737,11 +811,12 @@ async fn escalate(
         let s = Settler {
             meter: Arc::clone(meter),
             reservation,
-            provider: provider.id().to_owned(),
+            provider: first.provider.id().to_owned(),
             model: target.model.clone(),
             request_id: rid,
             route_tier: Some(target.tier.as_str()),
             auxiliary: Vec::new(),
+            served_by: None,
         };
         if needs_confirmation(&s.reservation, limits, job.confirmed).is_some() {
             s.release().await;
@@ -749,11 +824,14 @@ async fn escalate(
         }
         Some(s)
     };
-    match provider.chat(&norm2, creds).await {
-        Ok(resp) => {
+    match fallback::chat(chain, &norm2, creds, job.health.as_deref(), &job.fallback).await {
+        Ok((resp, served)) => {
             let (usage, estimated) = answer_usage(&resp, &norm2);
-            let settlement = match &settler {
-                Some(s) => s.commit(usage, "ok", estimated).await,
+            let settlement = match &mut settler {
+                Some(s) => {
+                    s.note_served(&served);
+                    s.commit(usage, "ok", estimated).await
+                }
                 None => None,
             };
             Some(Redone {
@@ -761,6 +839,7 @@ async fn escalate(
                 usage,
                 estimated,
                 settlement,
+                served,
             })
         }
         Err(_) => {
@@ -775,7 +854,7 @@ async fn escalate(
 async fn execute(
     meter: Arc<dyn Meter>,
     limits: Arc<Limits>,
-    provider: Arc<dyn Provider>,
+    chain: Vec<Candidate>,
     norm: NormalizedRequest,
     creds: Credentials,
     mut ctx: Ctx,
@@ -783,7 +862,11 @@ async fn execute(
 ) -> Result<Response, ApiError> {
     let byok = ctx.byok;
     let stream = ctx.stream;
-    let settler = if byok {
+    // The request is priced as its first model, whoever ends up serving it.
+    let Some(primary) = chain.first() else {
+        return Err(ctx.fail(ApiError::internal()));
+    };
+    let mut settler = if byok {
         None
     } else {
         let reservation = reserve(
@@ -792,7 +875,7 @@ async fn execute(
             job.principal.as_ref(),
             job.run_id.as_deref(),
             ctx.request_id.clone(),
-            provider.as_ref(),
+            primary.provider.id(),
             &norm,
         )
         .await
@@ -816,11 +899,12 @@ async fn execute(
         let settler = Settler {
             meter: Arc::clone(&meter),
             reservation,
-            provider: ctx.provider_id.to_owned(),
-            model: ctx.model.clone(),
+            provider: primary.provider.id().to_owned(),
+            model: primary.model.clone(),
             request_id: ctx.request_id.clone(),
             route_tier: ctx.route.as_ref().map(|r| r.tier),
             auxiliary,
+            served_by: None,
         };
         if let Some(err) = needs_confirmation(&settler.reservation, &limits, job.confirmed) {
             settler.release().await;
@@ -836,9 +920,16 @@ async fn execute(
     let rid = ctx.request_id.clone();
     let mut served_tier = ctx.route.as_ref().map(|r| r.tier);
     let mut escalated = false;
+    let health = job.health.as_deref();
     let mut response = if stream {
-        match provider.chat_stream(&norm, &creds).await {
-            Ok(events) => stream_response(events, norm, settler, ctx, &limits),
+        match fallback::chat_stream(&chain, &norm, &creds, health, &job.fallback).await {
+            Ok((events, served)) => {
+                note_served(&mut ctx, &served);
+                if let Some(s) = &mut settler {
+                    s.note_served(&served);
+                }
+                stream_response(events, norm, settler, ctx, &limits, served.breaker)
+            }
             Err(err) => {
                 if let Some(s) = &settler {
                     s.release().await;
@@ -847,29 +938,26 @@ async fn execute(
             }
         }
     } else {
-        match provider.chat(&norm, &creds).await {
-            Ok(first) => {
+        match fallback::chat(&chain, &norm, &creds, health, &job.fallback).await {
+            Ok((first, served)) => {
                 let (usage, estimated) = answer_usage(&first, &norm);
-                let settlement = match &settler {
-                    Some(s) => s.commit(usage, "ok", estimated).await,
+                let settlement = match &mut settler {
+                    Some(s) => {
+                        s.note_served(&served);
+                        s.commit(usage, "ok", estimated).await
+                    }
                     None => None,
                 };
+                note_served(&mut ctx, &served);
                 let (mut resp, mut usage, mut estimated, mut settlement) =
                     (first, usage, estimated, settlement);
 
                 // One step up, once, when a cheap answer fails the simple check.
                 if let Some(route) = &job.route
-                    && let Some((target, esc_provider)) = &route.escalation
+                    && let Some((target, esc_chain)) = &route.escalation
                     && let Some(failure) = simple_check(&resp, route.wants_json)
                     && let Some(redone) = escalate(
-                        &meter,
-                        &limits,
-                        &ctx,
-                        &job,
-                        &creds,
-                        &norm,
-                        target,
-                        esc_provider,
+                        &meter, &limits, &ctx, &job, &creds, &norm, target, esc_chain,
                     )
                     .await
                 {
@@ -879,8 +967,7 @@ async fn execute(
                     settlement = redone.settlement;
                     escalated = true;
                     served_tier = Some(target.tier.as_str());
-                    ctx.provider_id = esc_provider.id();
-                    ctx.model.clone_from(&target.model);
+                    note_served(&mut ctx, &redone.served);
                     if let Some(info) = ctx.route.as_mut() {
                         info.escalation = Some(failure.code());
                     }
@@ -996,6 +1083,7 @@ fn stream_response(
     settler: Option<Settler>,
     ctx: Ctx,
     limits: &Limits,
+    breaker: Option<Arc<CircuitBreaker>>,
 ) -> Response {
     let (tx, mut rx) = mpsc::channel::<Result<Bytes, Infallible>>(32);
     let max_stream = Duration::from_secs(limits.max_stream_secs);
@@ -1051,6 +1139,13 @@ fn stream_response(
         };
         // Dropping the provider stream cancels the upstream call at once.
         drop(events);
+        // A stream that breaks after its first token is not handed to another provider, but
+        // the provider still failed.
+        if let (End::Failed(e), Some(b)) = (&end, &breaker)
+            && is_provider_failure(e)
+        {
+            b.note_failure();
+        }
 
         let nothing_produced = delivered_chars == 0 && usage.is_empty();
         let (outcome, error_code, send_error): (

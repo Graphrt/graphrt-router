@@ -21,6 +21,10 @@ pub struct RouteInfo {
     pub config_version: u64,
     /// Tokens the hosted scorer was sent.
     pub scorer_input_tokens: u64,
+    /// How far down the tier's list the answer came from. 0 is the first choice.
+    pub fallback_hops: usize,
+    /// Why the providers before the one that answered were passed over, comma separated.
+    pub passed_over: Option<String>,
 }
 
 pub struct RequestLog<'a> {
@@ -68,6 +72,8 @@ impl RequestLog<'_> {
             escalation = self.route.and_then(|r| r.escalation),
             routing_version = self.route.map(|r| r.config_version),
             scorer_input_tokens = self.route.map(|r| r.scorer_input_tokens),
+            fallback_hops = self.route.map(|r| r.fallback_hops),
+            passed_over = self.route.and_then(|r| r.passed_over.as_deref()),
             "request done"
         );
     }

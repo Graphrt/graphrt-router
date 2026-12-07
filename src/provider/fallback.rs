@@ -1,0 +1,661 @@
+//! Calls a list of providers in order until one answers.
+//!
+//! A request that was routed has a list for its tier (`[main, backup1, backup2]`). A provider
+//! that is down, rate limiting or unreadable hands the request to the next one. A request the
+//! provider refused as wrong (a 4xx that is the caller's doing) is not passed on: another
+//! provider would say the same.
+//!
+//! Each provider has a circuit breaker (`breaker.rs`). One that is open is skipped without a
+//! call. A 429 or a 5xx is tried once more on the same provider after a short random wait
+//! before moving on.
+//!
+//! A stream can only move on while nothing has reached the client: the stream is read up to its
+//! first token here, and an error before that goes to the next provider. After the first token
+//! the stream belongs to that provider, a different model is never joined into the middle of a
+//! sentence.
+
+use std::borrow::Cow;
+use std::future::Future;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use futures_util::StreamExt;
+
+use super::breaker::{CircuitBreaker, Health};
+use super::{
+    Credentials, EventStream, NormalizedRequest, NormalizedResponse, Provider, ProviderError,
+    StreamEvent,
+};
+
+/// One place a request can go: a model and the provider that serves it.
+#[derive(Clone)]
+pub struct Candidate {
+    pub model: String,
+    pub provider: Arc<dyn Provider>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct FallbackSettings {
+    /// Wait before the one retry on the same provider. Up to half as much again is added at
+    /// random. Zero retries at once.
+    pub retry_delay: Duration,
+    /// A stream that has not produced its first token by then is given up on.
+    pub first_token_timeout: Duration,
+}
+
+impl Default for FallbackSettings {
+    fn default() -> Self {
+        Self {
+            retry_delay: Duration::from_millis(150),
+            first_token_timeout: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Who answered, and what happened to the ones before.
+#[derive(Debug, Clone)]
+pub struct Served {
+    pub provider: &'static str,
+    pub model: String,
+    /// Position in the list. 0 is the first choice.
+    pub index: usize,
+    /// Why each provider before this one was passed over.
+    pub passed_over: Vec<&'static str>,
+    /// The breaker of the provider that answered, when breakers are in use.
+    pub breaker: Option<Arc<CircuitBreaker>>,
+}
+
+impl Served {
+    pub fn is_fallback(&self) -> bool {
+        self.index > 0
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Class {
+    /// The provider answered, even if the answer was a refusal of the request.
+    Alive,
+    /// The provider is not working.
+    Down,
+    /// No call was made, or it says nothing about the provider.
+    Skip,
+}
+
+fn class(err: &ProviderError) -> Class {
+    match err {
+        ProviderError::Rejected { .. } => Class::Alive,
+        ProviderError::Auth
+        | ProviderError::RateLimited { .. }
+        | ProviderError::Unavailable(_)
+        | ProviderError::Protocol => Class::Down,
+        ProviderError::NotConfigured | ProviderError::CircuitOpen { .. } => Class::Skip,
+    }
+}
+
+/// The provider itself is failing (as opposed to refusing a bad request, or not being set up).
+pub fn is_provider_failure(err: &ProviderError) -> bool {
+    class(err) == Class::Down
+}
+
+fn reason(err: &ProviderError) -> &'static str {
+    match err {
+        ProviderError::Rejected { .. } => "rejected",
+        ProviderError::Auth => "auth",
+        ProviderError::RateLimited { .. } => "rate_limited",
+        ProviderError::Unavailable(_) => "unavailable",
+        ProviderError::Protocol => "protocol",
+        ProviderError::NotConfigured => "not_configured",
+        ProviderError::CircuitOpen { .. } => "circuit_open",
+    }
+}
+
+/// Which error to give the client when nobody answered: the one that says most.
+fn rank(err: &ProviderError) -> u8 {
+    match err {
+        ProviderError::Auth
+        | ProviderError::RateLimited { .. }
+        | ProviderError::Unavailable(_)
+        | ProviderError::Protocol => 3,
+        ProviderError::CircuitOpen { .. } => 2,
+        ProviderError::NotConfigured => 1,
+        ProviderError::Rejected { .. } => 0,
+    }
+}
+
+fn retryable(err: &ProviderError) -> bool {
+    match err {
+        ProviderError::Unavailable(_) => true,
+        // A long Retry-After is the provider asking for time we do not have.
+        ProviderError::RateLimited { retry_after_secs } => retry_after_secs.is_none_or(|s| s <= 1),
+        _ => false,
+    }
+}
+
+fn jittered(base: Duration) -> Duration {
+    if base.is_zero() {
+        return base;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let spread = u64::try_from(base.as_millis() / 2).unwrap_or(0).max(1);
+    base + Duration::from_millis(u64::from(nanos) % spread)
+}
+
+fn request_for<'a>(norm: &'a NormalizedRequest, model: &str) -> Cow<'a, NormalizedRequest> {
+    if norm.model == model {
+        Cow::Borrowed(norm)
+    } else {
+        let mut own = norm.clone();
+        own.model = model.to_owned();
+        Cow::Owned(own)
+    }
+}
+
+/// Run `attempt` on each candidate in turn. `health` is `None` for a request with the
+/// caller's own key: their key failing says nothing about the provider.
+async fn run<T, F, Fut>(
+    candidates: &[Candidate],
+    health: Option<&Health>,
+    settings: &FallbackSettings,
+    attempt: F,
+) -> Result<(T, Served), ProviderError>
+where
+    F: Fn(usize) -> Fut,
+    Fut: Future<Output = Result<T, ProviderError>>,
+{
+    let mut worst: Option<ProviderError> = None;
+    let mut passed_over: Vec<&'static str> = Vec::new();
+    let mut provider_failed = false;
+
+    for (index, cand) in candidates.iter().enumerate() {
+        let breaker = health.map(|h| h.breaker(cand.provider.id()));
+        let mut retried = false;
+        loop {
+            let permit = match breaker.as_ref().map(CircuitBreaker::try_acquire) {
+                Some(Err(denied)) => {
+                    passed_over.push("circuit_open");
+                    let err = ProviderError::CircuitOpen {
+                        retry_after_secs: denied.retry_after.as_secs().max(1),
+                    };
+                    if worst.as_ref().is_none_or(|w| rank(&err) > rank(w)) {
+                        worst = Some(err);
+                    }
+                    break;
+                }
+                Some(Ok(p)) => Some(p),
+                None => None,
+            };
+            match attempt(index).await {
+                Ok(value) => {
+                    if let Some(p) = permit {
+                        p.success();
+                    }
+                    return Ok((
+                        value,
+                        Served {
+                            provider: cand.provider.id(),
+                            model: cand.model.clone(),
+                            index,
+                            passed_over,
+                            breaker,
+                        },
+                    ));
+                }
+                Err(err) => {
+                    let class = class(&err);
+                    if let Some(p) = permit {
+                        match class {
+                            Class::Alive => p.success(),
+                            Class::Down => p.failure(),
+                            Class::Skip => drop(p),
+                        }
+                    }
+                    if class == Class::Down {
+                        provider_failed = true;
+                    }
+                    // The caller's mistake, and no provider has failed yet that could have
+                    // caused it: this is the answer, not a reason to try somewhere else.
+                    if matches!(err, ProviderError::Rejected { .. }) && !provider_failed {
+                        return Err(err);
+                    }
+                    let retry = !retried && retryable(&err);
+                    let why = reason(&err);
+                    // Kept now, so that if the retry is turned away by the breaker the client
+                    // still hears what really went wrong.
+                    if worst.as_ref().is_none_or(|w| rank(&err) > rank(w)) {
+                        worst = Some(err);
+                    }
+                    if retry {
+                        retried = true;
+                        tokio::time::sleep(jittered(settings.retry_delay)).await;
+                        continue;
+                    }
+                    passed_over.push(why);
+                    break;
+                }
+            }
+        }
+    }
+    Err(worst.unwrap_or(ProviderError::NotConfigured))
+}
+
+/// A normal (not streamed) call.
+pub async fn chat(
+    candidates: &[Candidate],
+    norm: &NormalizedRequest,
+    creds: &Credentials,
+    health: Option<&Health>,
+    settings: &FallbackSettings,
+) -> Result<(NormalizedResponse, Served), ProviderError> {
+    run(candidates, health, settings, |i| async move {
+        let c = &candidates[i];
+        c.provider.chat(&request_for(norm, &c.model), creds).await
+    })
+    .await
+}
+
+/// A streamed call. The stream that comes back has already produced its first token (or its
+/// end), so everything after is the answer of the provider in `Served`.
+pub async fn chat_stream(
+    candidates: &[Candidate],
+    norm: &NormalizedRequest,
+    creds: &Credentials,
+    health: Option<&Health>,
+    settings: &FallbackSettings,
+) -> Result<(EventStream, Served), ProviderError> {
+    run(candidates, health, settings, |i| async move {
+        let c = &candidates[i];
+        let stream = c
+            .provider
+            .chat_stream(&request_for(norm, &c.model), creds)
+            .await?;
+        prime(stream, settings.first_token_timeout).await
+    })
+    .await
+}
+
+/// Read a stream up to its first token. Usage reports that come before it are kept and handed
+/// on, in order. Dropping a stream that failed cancels its upstream call.
+async fn prime(mut stream: EventStream, timeout: Duration) -> Result<EventStream, ProviderError> {
+    let mut held: Vec<Result<StreamEvent, ProviderError>> = Vec::new();
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let next = tokio::time::timeout_at(deadline, stream.next())
+            .await
+            .map_err(|_| ProviderError::Unavailable("timeout"))?;
+        match next {
+            None => return Err(ProviderError::Unavailable("stream")),
+            Some(Err(e)) => return Err(e),
+            Some(Ok(event)) => {
+                let started = matches!(event, StreamEvent::Delta(_) | StreamEvent::Finish(_));
+                held.push(Ok(event));
+                if started {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(Box::pin(futures_util::stream::iter(held).chain(stream)))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::provider::breaker::{BreakerSettings, BreakerState};
+    use crate::provider::mock::{MockFailure, MockProvider, Script};
+    use crate::provider::{FinishReason, NormMessage, Role, Usage};
+
+    fn req() -> NormalizedRequest {
+        NormalizedRequest {
+            model: "a-main".into(),
+            system: None,
+            messages: vec![NormMessage {
+                role: Role::User,
+                text: "hi".into(),
+            }],
+            max_tokens: 10,
+            temperature: None,
+            top_p: None,
+            stop: Vec::new(),
+        }
+    }
+
+    fn settings() -> FallbackSettings {
+        FallbackSettings {
+            retry_delay: Duration::ZERO,
+            first_token_timeout: Duration::from_millis(200),
+        }
+    }
+
+    struct Rig {
+        a: MockProvider,
+        b: MockProvider,
+        chain: Vec<Candidate>,
+        health: Health,
+    }
+
+    fn rig() -> Rig {
+        let a = MockProvider::with_identity("a", "a-");
+        let b = MockProvider::with_identity("b", "b-");
+        let chain = vec![
+            Candidate {
+                model: "a-main".into(),
+                provider: Arc::new(a.clone()),
+            },
+            Candidate {
+                model: "b-backup".into(),
+                provider: Arc::new(b.clone()),
+            },
+        ];
+        Rig {
+            a,
+            b,
+            chain,
+            health: Health::new(BreakerSettings {
+                failure_threshold: 3,
+                window: Duration::from_secs(60),
+                open_for: Duration::from_secs(20),
+            }),
+        }
+    }
+
+    async fn ask(r: &Rig) -> Result<(NormalizedResponse, Served), ProviderError> {
+        chat(
+            &r.chain,
+            &req(),
+            &Credentials::default(),
+            Some(&r.health),
+            &settings(),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn the_first_choice_answers_when_it_is_well() {
+        let r = rig();
+        let (resp, served) = ask(&r).await.expect("answered");
+        assert_eq!((served.provider, served.index), ("a", 0));
+        assert_eq!(resp.model, "a-main");
+        assert_eq!(r.b.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_is_down_hands_over_after_one_retry() {
+        let r = rig();
+        r.a.set_down(Some(MockFailure::Unavailable));
+        let (resp, served) = ask(&r).await.expect("answered");
+        assert_eq!((served.provider, served.index), ("b", 1));
+        assert_eq!(
+            resp.model, "b-backup",
+            "the backup is asked for its own model"
+        );
+        assert_eq!(served.passed_over, vec!["unavailable"]);
+        assert_eq!(r.a.calls(), 2, "tried, retried once");
+        assert_eq!(r.b.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_retry_that_works_stays_on_the_same_provider() {
+        let r = rig();
+        r.a.push(Script::FailEarly(MockFailure::Unavailable));
+        let (_, served) = ask(&r).await.expect("answered");
+        assert_eq!(served.provider, "a");
+        assert_eq!(r.a.calls(), 2);
+        assert_eq!(r.b.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_long_retry_after_is_not_waited_for_the_next_provider_gets_it() {
+        let r = rig();
+        // The mock asks for 2 seconds.
+        r.a.set_down(Some(MockFailure::RateLimited));
+        let (_, served) = ask(&r).await.expect("answered");
+        assert_eq!(served.provider, "b");
+        assert_eq!(r.a.calls(), 1, "no retry");
+        assert_eq!(served.passed_over, vec!["rate_limited"]);
+    }
+
+    #[tokio::test]
+    async fn a_rejection_is_the_answer_and_is_not_passed_on() {
+        let r = rig();
+        r.a.set_down(Some(MockFailure::Rejected));
+        let err = ask(&r).await.expect_err("refused");
+        assert!(matches!(err, ProviderError::Rejected { .. }));
+        assert_eq!(r.a.calls(), 1, "no retry for a 4xx");
+        assert_eq!(r.b.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_rejection_after_a_failure_is_that_providers_own_trouble() {
+        let r = rig();
+        r.a.set_down(Some(MockFailure::Unavailable));
+        r.b.set_down(Some(MockFailure::Rejected));
+        let err = ask(&r).await.expect_err("nobody answered");
+        // What went wrong first is what the client is told.
+        assert!(matches!(err, ProviderError::Unavailable(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_provider_with_no_key_is_skipped_and_never_trips_its_breaker() {
+        let r = rig();
+        r.a.set_down(Some(MockFailure::NotConfigured));
+        for _ in 0..10 {
+            let (_, served) = ask(&r).await.expect("answered");
+            assert_eq!(served.provider, "b");
+        }
+        assert_eq!(r.health.breaker("a").state(), BreakerState::Closed);
+    }
+
+    #[tokio::test]
+    async fn nobody_answering_is_an_error_not_a_hang() {
+        let r = rig();
+        r.a.set_down(Some(MockFailure::Unavailable));
+        r.b.set_down(Some(MockFailure::RateLimited));
+        let err = ask(&r).await.expect_err("nobody answered");
+        assert!(matches!(err, ProviderError::Unavailable(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn an_open_breaker_is_skipped_without_a_call_then_probed_and_closed() {
+        let r = rig();
+        r.a.set_down(Some(MockFailure::Unavailable));
+        // Three failed calls in a row (one request is a call and its retry) open it.
+        ask(&r).await.expect("answered by b");
+        ask(&r).await.expect("answered by b");
+        assert_eq!(r.health.breaker("a").state(), BreakerState::Open);
+        let calls = r.a.calls();
+        let (_, served) = ask(&r).await.expect("answered by b");
+        assert_eq!(served.passed_over, vec!["circuit_open"]);
+        assert_eq!(r.a.calls(), calls, "a was not called while open");
+
+        // Open for 20 seconds, then a probe. It is a real clock here, so shorten the wait by
+        // opening a breaker with a short cooldown.
+        let short = Health::new(BreakerSettings {
+            failure_threshold: 1,
+            window: Duration::from_secs(60),
+            open_for: Duration::from_millis(60),
+        });
+        r.a.set_down(Some(MockFailure::Unavailable));
+        chat(
+            &r.chain,
+            &req(),
+            &Credentials::default(),
+            Some(&short),
+            &settings(),
+        )
+        .await
+        .expect("b answers");
+        assert_eq!(short.breaker("a").state(), BreakerState::Open);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        r.a.set_down(None);
+        let (_, served) = chat(
+            &r.chain,
+            &req(),
+            &Credentials::default(),
+            Some(&short),
+            &settings(),
+        )
+        .await
+        .expect("the probe works");
+        assert_eq!(served.provider, "a");
+        assert_eq!(short.breaker("a").state(), BreakerState::Closed);
+    }
+
+    #[tokio::test]
+    async fn every_breaker_open_is_a_clear_error_with_a_wait() {
+        let r = rig();
+        for p in ["a", "b"] {
+            for _ in 0..3 {
+                r.health.breaker(p).note_failure();
+            }
+        }
+        let err = ask(&r).await.expect_err("nothing to call");
+        assert!(
+            matches!(err, ProviderError::CircuitOpen { retry_after_secs } if retry_after_secs >= 1)
+        );
+        assert_eq!((r.a.calls(), r.b.calls()), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn own_key_requests_do_not_touch_breakers() {
+        let r = rig();
+        r.a.set_down(Some(MockFailure::Auth));
+        for _ in 0..5 {
+            let _ = chat(
+                &r.chain[..1],
+                &req(),
+                &Credentials::default(),
+                None,
+                &settings(),
+            )
+            .await;
+        }
+        assert_eq!(r.health.breaker("a").state(), BreakerState::Closed);
+    }
+
+    fn pieces(text: &str) -> Script {
+        Script::Reply {
+            pieces: vec![text.into()],
+            usage: Usage {
+                input: 3,
+                output: 2,
+                ..Usage::default()
+            },
+            finish: FinishReason::Stop,
+        }
+    }
+
+    async fn collect(mut s: EventStream) -> (String, Option<ProviderError>) {
+        let mut text = String::new();
+        while let Some(item) = s.next().await {
+            match item {
+                Ok(StreamEvent::Delta(t)) => text.push_str(&t),
+                Ok(_) => {}
+                Err(e) => return (text, Some(e)),
+            }
+        }
+        (text, None)
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_fails_before_its_first_token_moves_on() {
+        let r = rig();
+        // Fails when opened, and fails as its first event.
+        r.a.push(Script::FailEarly(MockFailure::Unavailable));
+        r.a.push(Script::FailMidStream {
+            pieces: Vec::new(),
+            usage: None,
+            failure: MockFailure::Unavailable,
+        });
+        let (stream, served) = chat_stream(
+            &r.chain,
+            &req(),
+            &Credentials::default(),
+            Some(&r.health),
+            &settings(),
+        )
+        .await
+        .expect("b streams");
+        assert_eq!(served.provider, "b");
+        let (text, err) = collect(stream).await;
+        assert_eq!(text, "mock reply");
+        assert!(err.is_none());
+
+        r.a.push(Script::FailMidStream {
+            pieces: Vec::new(),
+            usage: Some(Usage {
+                input: 2,
+                ..Usage::default()
+            }),
+            failure: MockFailure::Unavailable,
+        });
+        r.a.push(Script::FailEarly(MockFailure::Unavailable));
+        let (stream, served) =
+            chat_stream(&r.chain, &req(), &Credentials::default(), None, &settings())
+                .await
+                .expect("b streams");
+        assert_eq!(served.provider, "b");
+        drop(stream);
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_breaks_after_its_first_token_is_not_moved() {
+        let r = rig();
+        r.a.push(Script::FailMidStream {
+            pieces: vec!["Hel".into()],
+            usage: None,
+            failure: MockFailure::Unavailable,
+        });
+        let (stream, served) =
+            chat_stream(&r.chain, &req(), &Credentials::default(), None, &settings())
+                .await
+                .expect("a started");
+        assert_eq!(served.provider, "a");
+        let (text, err) = collect(stream).await;
+        assert_eq!(text, "Hel");
+        assert!(matches!(err, Some(ProviderError::Unavailable(_))));
+        assert_eq!(r.b.calls(), 0, "no other model joins the sentence");
+    }
+
+    #[tokio::test]
+    async fn usage_before_the_first_token_is_kept_in_order() {
+        let r = rig();
+        r.a.push(pieces("ok"));
+        let (mut stream, _) =
+            chat_stream(&r.chain, &req(), &Credentials::default(), None, &settings())
+                .await
+                .expect("streams");
+        let mut kinds = Vec::new();
+        while let Some(Ok(ev)) = stream.next().await {
+            kinds.push(match ev {
+                StreamEvent::Usage(_) => "usage",
+                StreamEvent::Delta(_) => "delta",
+                StreamEvent::Finish(_) => "finish",
+            });
+        }
+        assert_eq!(kinds, vec!["usage", "delta", "usage", "finish"]);
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_never_starts_is_given_up_on() {
+        let r = rig();
+        for _ in 0..2 {
+            // Once, and again on the retry.
+            r.a.push(Script::Slow {
+                pieces: vec!["late".into()],
+                usage: Usage::default(),
+                gap: Duration::from_secs(5),
+            });
+        }
+        let started = std::time::Instant::now();
+        let (stream, served) =
+            chat_stream(&r.chain, &req(), &Credentials::default(), None, &settings())
+                .await
+                .expect("b streams");
+        assert_eq!(served.provider, "b");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(stream);
+    }
+}

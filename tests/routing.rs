@@ -509,6 +509,8 @@ async fn pro_has_nowhere_to_go_and_neither_do_streams_or_a_disabled_config() {
 async fn when_the_higher_tier_fails_the_first_answer_is_delivered_and_its_hold_released() {
     let b = billed(&routing_json(1), None).await;
     b.rig.mock.push(blank());
+    // The second call is tried again once before it counts as failed.
+    b.rig.mock.push(Script::FailEarly(MockFailure::Unavailable));
     b.rig.mock.push(Script::FailEarly(MockFailure::Unavailable));
     let res = send(
         &b.rig.router,

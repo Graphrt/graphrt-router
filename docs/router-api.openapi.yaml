@@ -63,7 +63,13 @@ paths:
         '413': { $ref: '#/components/responses/Error' }
         '429': { $ref: '#/components/responses/Error' }
         '502': { $ref: '#/components/responses/Error' }
-        '503': { $ref: '#/components/responses/Error' }
+        '503':
+          description: >
+            billing_unavailable (no credit service), or provider_unavailable with Retry-After when
+            the provider failed repeatedly and is paused for a moment (circuit breaker open).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
 components:
   securitySchemes:
     routerToken:
@@ -112,8 +118,10 @@ components:
         model:
           type: string
           description: >
-            A model name, used as it is. Or the routed model (graphrt-auto by default), which the
-            router sends to the lite, standard or pro model. Not allowed with x-graphrt-provider-key.
+            A model name, used as it is (anthropic claude-*, openai gpt-* / o1 / o3 / o4 / chatgpt-*,
+            gemini gemini-*). Or the routed model (graphrt-auto by default), which the router sends
+            to the lite, standard or pro model, and to a backup provider of that tier when the
+            first one is down. Not allowed with x-graphrt-provider-key.
         messages:
           type: array
           items:

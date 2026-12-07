@@ -53,11 +53,30 @@ pub struct Config {
     pub insecure_no_auth: bool,
     pub anthropic_base_url: String,
     pub anthropic_api_key: Option<String>,
+    pub openai_base_url: String,
+    pub openai_api_key: Option<String>,
+    pub gemini_base_url: String,
+    pub gemini_api_key: Option<String>,
     pub enable_mock_provider: bool,
     /// Billing service. Without it the router runs with `NoopMeter`.
     pub billing: Option<BillingConfig>,
     pub limits: Limits,
     pub routing: RoutingEnv,
+    pub resilience: Resilience,
+}
+
+/// When a provider is given up on, and what happens next.
+#[derive(Debug, Clone, Copy)]
+pub struct Resilience {
+    /// Failures in a row (inside `breaker_window_secs`) that pause a provider.
+    pub breaker_failures: u32,
+    pub breaker_window_secs: u64,
+    /// How long a paused provider is left alone before one request probes it.
+    pub breaker_open_secs: u64,
+    /// Wait before the one retry on the same provider after a 429 or 5xx.
+    pub retry_delay_ms: u64,
+    /// A stream with no first token by then goes to the next provider.
+    pub first_token_timeout_secs: u64,
 }
 
 /// Where the routing configuration comes from and how the hosted scorer (Jev) is reached.
@@ -98,6 +117,11 @@ impl std::fmt::Debug for Config {
             .field("insecure_no_auth", &self.insecure_no_auth)
             .field("anthropic_base_url", &self.anthropic_base_url)
             .field("anthropic_api_key", &self.anthropic_api_key.is_some())
+            .field("openai_base_url", &self.openai_base_url)
+            .field("openai_api_key", &self.openai_api_key.is_some())
+            .field("gemini_base_url", &self.gemini_base_url)
+            .field("gemini_api_key", &self.gemini_api_key.is_some())
+            .field("resilience", &self.resilience)
             .field("enable_mock_provider", &self.enable_mock_provider)
             .field("billing_url", &self.billing.as_ref().map(|b| &b.url))
             .field("limits", &self.limits)
@@ -215,6 +239,32 @@ impl Config {
             reload_secs: number(&get, "ROUTER_ROUTING_RELOAD_SECS", 30_u64)?,
             jev,
         };
+        let resilience = Resilience {
+            breaker_failures: number(&get, "ROUTER_BREAKER_FAILURES", 5_u32)?,
+            breaker_window_secs: number(&get, "ROUTER_BREAKER_WINDOW_SECS", 30_u64)?,
+            breaker_open_secs: number(&get, "ROUTER_BREAKER_OPEN_SECS", 20_u64)?,
+            retry_delay_ms: number(&get, "ROUTER_FALLBACK_RETRY_MS", 150_u64)?,
+            first_token_timeout_secs: number(&get, "ROUTER_FIRST_TOKEN_TIMEOUT_SECS", 30_u64)?,
+        };
+        for (name, v) in [
+            (
+                "ROUTER_BREAKER_FAILURES",
+                u64::from(resilience.breaker_failures),
+            ),
+            ("ROUTER_BREAKER_WINDOW_SECS", resilience.breaker_window_secs),
+            ("ROUTER_BREAKER_OPEN_SECS", resilience.breaker_open_secs),
+            (
+                "ROUTER_FIRST_TOKEN_TIMEOUT_SECS",
+                resilience.first_token_timeout_secs,
+            ),
+        ] {
+            if v == 0 {
+                return Err(ConfigError::Invalid {
+                    name,
+                    reason: "must be at least 1".into(),
+                });
+            }
+        }
         Ok(Self {
             bind,
             service_tokens,
@@ -222,10 +272,17 @@ impl Config {
             anthropic_base_url: get("ANTHROPIC_BASE_URL")
                 .unwrap_or_else(|| "https://api.anthropic.com".into()),
             anthropic_api_key: get("ANTHROPIC_API_KEY").filter(|k| !k.trim().is_empty()),
+            openai_base_url: get("OPENAI_BASE_URL")
+                .unwrap_or_else(|| "https://api.openai.com".into()),
+            openai_api_key: get("OPENAI_API_KEY").filter(|k| !k.trim().is_empty()),
+            gemini_base_url: get("GEMINI_BASE_URL")
+                .unwrap_or_else(|| "https://generativelanguage.googleapis.com".into()),
+            gemini_api_key: get("GEMINI_API_KEY").filter(|k| !k.trim().is_empty()),
             enable_mock_provider: flag(get("ROUTER_ENABLE_MOCK")),
             billing,
             limits,
             routing,
+            resilience,
         })
     }
 }
@@ -312,6 +369,8 @@ mod tests {
             ("ROUTER_SERVICE_TOKENS", "tok-secret"),
             ("ANTHROPIC_API_KEY", "sk-secret"),
             ("JEV_API_KEY", "jev-secret"),
+            ("OPENAI_API_KEY", "oa-secret"),
+            ("GEMINI_API_KEY", "gem-secret"),
         ]))
         .expect("config parses");
         let text = format!("{cfg:?}");
@@ -319,7 +378,34 @@ mod tests {
             !text.contains("tok-secret")
                 && !text.contains("sk-secret")
                 && !text.contains("jev-secret")
+                && !text.contains("oa-secret")
+                && !text.contains("gem-secret")
         );
+    }
+
+    #[test]
+    fn resilience_has_defaults_and_refuses_zero() {
+        let base = [("ROUTER_SERVICE_TOKENS", "a")];
+        let cfg = Config::from_lookup(lookup(&base)).expect("config parses");
+        let r = cfg.resilience;
+        assert_eq!(
+            (
+                r.breaker_failures,
+                r.breaker_window_secs,
+                r.breaker_open_secs
+            ),
+            (5, 30, 20)
+        );
+        assert_eq!((r.retry_delay_ms, r.first_token_timeout_secs), (150, 30));
+        assert_eq!(cfg.openai_base_url, "https://api.openai.com");
+        for name in ["ROUTER_BREAKER_FAILURES", "ROUTER_BREAKER_OPEN_SECS"] {
+            let mut env = base.to_vec();
+            env.push((name, "0"));
+            assert!(matches!(
+                Config::from_lookup(lookup(&env)),
+                Err(ConfigError::Invalid { .. })
+            ));
+        }
     }
 
     #[test]

@@ -469,12 +469,20 @@ impl RoutingStore {
 mod tests {
     use super::*;
     use crate::provider::anthropic::AnthropicProvider;
+    use crate::provider::gemini::GeminiProvider;
     use crate::provider::mock::MockProvider;
+    use crate::provider::openai::OpenAiProvider;
 
     fn registry() -> Registry {
         Registry::new()
             .with(Arc::new(
                 AnthropicProvider::new("http://unused", None).expect("client"),
+            ))
+            .with(Arc::new(
+                OpenAiProvider::new("http://unused", None).expect("client"),
+            ))
+            .with(Arc::new(
+                GeminiProvider::new("http://unused", None).expect("client"),
             ))
             .with(Arc::new(MockProvider::new()))
     }
@@ -537,8 +545,8 @@ mod tests {
         assert!(issue_of(&v).contains("is served by anthropic, not openai"));
 
         let mut v = default_json();
-        v["models"]["gpt-nowhere"] = serde_json::json!({
-            "provider": "openai", "input_usd_micro_per_mtok": 1, "output_usd_micro_per_mtok": 1
+        v["models"]["grok-nowhere"] = serde_json::json!({
+            "provider": "xai", "input_usd_micro_per_mtok": 1, "output_usd_micro_per_mtok": 1
         });
         assert!(issue_of(&v).contains("is not served by any provider"));
 

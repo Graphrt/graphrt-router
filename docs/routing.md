@@ -44,7 +44,8 @@ judges the answer.
 
 Routing only chooses the model. The hold, the trial limit of the billing service
 (`trial_hold_limit_exceeded`) and `confirm_required` work on the chosen model exactly as for a
-named one. A routed request is never stepped down to fit a limit: it is refused like any other.
+named one. A routed request is never stepped down to fit a limit: it is refused like any other. When a
+backup provider answers, the price is the tier's own, so the hold is still an upper bound.
 
 ## The configuration file
 
@@ -72,8 +73,9 @@ is checked every `ROUTER_ROUTING_RELOAD_SECS` (30; 0 = never) and picked up with
 - `models` is the table of **provider** prices, integer micro USD per million tokens. It is used
   to refuse a model with no price, to keep the tiers in price order and for the cost ceiling. It
   never charges anybody: billing prices every commit from its own price book.
-- `tiers.*.models` are in order of preference; the first one is the tier's model. Later ones are
-  only used by provider fallback (not in this version).
+- `tiers.*.models` are in order of preference; the first one is the tier's model and prices the
+  tier. Later ones are backups for when its provider is down ([fallback.md](fallback.md)). Keep
+  them at about the same price: the user pays the tier's price whoever answers.
 - Everything is checked when it is loaded, and all problems are reported together: unknown
   fields; a model in a tier that has no price; a model whose provider is not the one named, or is
   not served by this router; `auto_model` equal to a real model; tiers that get cheaper going up;
@@ -86,5 +88,5 @@ is checked every `ROUTER_ROUTING_RELOAD_SECS` (30; 0 = never) and picked up with
 ## Not here yet
 
 Shadow mode for Jev (log what it would pick, let the rules decide), a cache of Jev decisions, a
-tier ceiling per wallet kind (a trial wallet cannot know it is one: the billing service enforces
-the trial limit on the hold), and fallback between providers.
+and a tier ceiling per wallet kind (a trial wallet cannot know it is one: the billing service
+enforces the trial limit on the hold).

@@ -247,6 +247,12 @@ impl Meter for BillingMeter {
             if !aux.is_empty() {
                 obj.insert("auxiliary".into(), Value::Array(aux));
             }
+            if let Some(by) = &commit.served_by {
+                obj.insert(
+                    "served_by".into(),
+                    json!({ "provider": by.provider, "model": by.model }),
+                );
+            }
         }
         let path = format!("/v1/holds/{hold_id}/commit");
         let key = format!("commit:{}", reservation.request_id);

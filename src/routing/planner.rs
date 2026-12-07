@@ -14,6 +14,9 @@ use crate::routing::RoutingStore;
 pub struct Target {
     pub tier: Tier,
     pub model: String,
+    /// Models to try, in order, when the provider of `model` cannot answer. The request is
+    /// still priced as `model`.
+    pub fallbacks: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +139,7 @@ fn target(cfg: &RoutingConfig, tier: Tier) -> Result<Target, NoModel> {
     Ok(Target {
         tier,
         model: name.to_owned(),
+        fallbacks: cfg.tiers.get(tier).models.iter().skip(1).cloned().collect(),
     })
 }
 
@@ -164,9 +168,18 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("dir");
         let path = dir.join("routing.json");
         std::fs::write(&path, v.to_string()).expect("write");
-        let registry = Registry::new().with(Arc::new(
-            AnthropicProvider::new("http://unused", None).expect("client"),
-        ));
+        let registry = Registry::new()
+            .with(Arc::new(
+                AnthropicProvider::new("http://unused", None).expect("client"),
+            ))
+            .with(Arc::new(
+                crate::provider::openai::OpenAiProvider::new("http://unused", None)
+                    .expect("client"),
+            ))
+            .with(Arc::new(
+                crate::provider::gemini::GeminiProvider::new("http://unused", None)
+                    .expect("client"),
+            ));
         Arc::new(RoutingStore::from_file(path, Arc::new(registry)).expect("valid config"))
     }
 
@@ -234,6 +247,10 @@ mod tests {
         let plan = p.plan(&ctx(Some("extract"), 100), 100).await.expect("plan");
         assert_eq!(plan.target.tier, Tier::Lite);
         assert_eq!(plan.target.model, "claude-haiku-5-5");
+        assert_eq!(
+            plan.target.fallbacks,
+            vec!["gemini-2.5-flash-lite", "gpt-4o-mini"]
+        );
         assert_eq!(plan.escalate_to.map(|t| t.tier), Some(Tier::Standard));
         assert_eq!((plan.scored_by, plan.fallback_reason), ("rules", None));
         let plan = p.plan(&ctx(Some("analyze"), 100), 100).await.expect("plan");
