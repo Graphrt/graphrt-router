@@ -1,0 +1,332 @@
+//! Turns a score into a plan: which tier, which model, and whether one escalation is allowed.
+//!
+//! The scorer only weighs the tiers. The rules that keep a request safe are here, in our own
+//! code: the confidence floor, the cost ceiling and the single step up.
+
+use std::sync::Arc;
+
+use super::config::RoutingConfig;
+use super::{RouteContext, RuleScorer, Scorer, ScorerCost, Tier, TierWeights};
+use crate::routing::RoutingStore;
+
+/// The model one tier would use, with the tier that picked it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub tier: Tier,
+    pub model: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct RoutePlan {
+    pub target: Target,
+    /// Where one escalation goes when the first answer fails the simple check.
+    pub escalate_to: Option<Target>,
+    /// `jev` or `rules`: the scorer whose weights were used.
+    pub scored_by: &'static str,
+    /// Why the hosted scorer was not used, when it was asked and failed.
+    pub fallback_reason: Option<&'static str>,
+    pub weights: TierWeights,
+    pub confidence: f64,
+    /// Confidence was below the floor, so the tier went up one.
+    pub raised_for_confidence: bool,
+    /// The cost ceiling pushed the tier down.
+    pub capped_by_cost: bool,
+    pub config_version: u64,
+    /// Tokens the scorer spent at a paid service, to be billed with the request.
+    pub scorer_cost: Option<ScorerCost>,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("the routing config has no model for tier {0}")]
+pub struct NoModel(pub Tier);
+
+pub struct Planner {
+    store: Arc<RoutingStore>,
+    rules: RuleScorer,
+    hosted: Option<Arc<dyn Scorer>>,
+}
+
+impl Planner {
+    pub fn new(store: Arc<RoutingStore>, hosted: Option<Arc<dyn Scorer>>) -> Self {
+        Self {
+            store,
+            rules: RuleScorer,
+            hosted,
+        }
+    }
+
+    pub fn store(&self) -> &Arc<RoutingStore> {
+        &self.store
+    }
+
+    /// True when the model name asks for routing.
+    pub fn is_auto(&self, model: &str) -> bool {
+        self.store.current().auto_model == model
+    }
+
+    /// Never fails because of a scorer: a hosted scorer that errs is replaced by the rules.
+    pub async fn plan(
+        &self,
+        ctx: &RouteContext,
+        max_output_tokens: u64,
+    ) -> Result<RoutePlan, NoModel> {
+        let cfg = self.store.current();
+        let (score, scored_by, fallback_reason) = match &self.hosted {
+            Some(hosted) => match hosted.score(ctx, &cfg).await {
+                Ok(score) => (score, hosted.name(), None),
+                Err(err) => (self.rules.score_now(ctx, &cfg), "rules", Some(err.code())),
+            },
+            None => (self.rules.score_now(ctx, &cfg), "rules", None),
+        };
+
+        let mut tier = score.weights.best();
+        let mut raised = false;
+        if scored_by != "rules"
+            && score.confidence < cfg.jev.confidence_floor
+            && let Some(up) = tier.up()
+        {
+            tier = up;
+            raised = true;
+        }
+
+        let mut capped = false;
+        if let Some(ceiling) = cfg.max_request_cost_usd_micro {
+            while let Some(down) = tier.down() {
+                if worst_case(&cfg, tier, ctx.input_tokens, max_output_tokens)? <= ceiling {
+                    break;
+                }
+                tier = down;
+                capped = true;
+            }
+        }
+
+        let escalate_to = if cfg.escalation.enabled && !capped {
+            match tier.up() {
+                Some(up)
+                    if cfg.max_request_cost_usd_micro.is_none_or(|ceiling| {
+                        worst_case(&cfg, up, ctx.input_tokens, max_output_tokens)
+                            .is_ok_and(|c| c <= ceiling)
+                    }) =>
+                {
+                    Some(target(&cfg, up)?)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        Ok(RoutePlan {
+            target: target(&cfg, tier)?,
+            escalate_to,
+            scored_by,
+            fallback_reason,
+            weights: score.weights,
+            confidence: score.confidence,
+            raised_for_confidence: raised,
+            capped_by_cost: capped,
+            config_version: cfg.version,
+            scorer_cost: score.cost,
+        })
+    }
+}
+
+fn target(cfg: &RoutingConfig, tier: Tier) -> Result<Target, NoModel> {
+    let (name, _) = cfg.primary(tier).ok_or(NoModel(tier))?;
+    Ok(Target {
+        tier,
+        model: name.to_owned(),
+    })
+}
+
+fn worst_case(cfg: &RoutingConfig, tier: Tier, input: u64, output: u64) -> Result<u64, NoModel> {
+    let (_, m) = cfg.primary(tier).ok_or(NoModel(tier))?;
+    Ok(m.cost_usd_micro(input, output))
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::provider::Registry;
+    use crate::provider::anthropic::AnthropicProvider;
+    use crate::routing::{ScorerError, TierScore};
+
+    fn store(edit: impl FnOnce(&mut serde_json::Value)) -> Arc<RoutingStore> {
+        let mut v: serde_json::Value =
+            serde_json::from_str(include_str!("../../config/routing.default.json")).expect("json");
+        edit(&mut v);
+        let dir = std::env::temp_dir().join(format!("planner-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let path = dir.join("routing.json");
+        std::fs::write(&path, v.to_string()).expect("write");
+        let registry = Registry::new().with(Arc::new(
+            AnthropicProvider::new("http://unused", None).expect("client"),
+        ));
+        Arc::new(RoutingStore::from_file(path, Arc::new(registry)).expect("valid config"))
+    }
+
+    struct Stub(Mutex<Option<Result<TierScore, ScorerError>>>);
+
+    impl Stub {
+        fn ok(weights: TierWeights, confidence: f64) -> Arc<dyn Scorer> {
+            Arc::new(Self(Mutex::new(Some(Ok(TierScore {
+                weights,
+                confidence,
+                cost: Some(ScorerCost {
+                    provider: "typesafe",
+                    model: "jev-test".into(),
+                    input_tokens: 10,
+                }),
+            })))))
+        }
+
+        fn err(e: ScorerError) -> Arc<dyn Scorer> {
+            Arc::new(Self(Mutex::new(Some(Err(e)))))
+        }
+    }
+
+    #[async_trait]
+    impl Scorer for Stub {
+        fn name(&self) -> &'static str {
+            "jev"
+        }
+
+        async fn score(
+            &self,
+            _: &RouteContext,
+            _: &RoutingConfig,
+        ) -> Result<TierScore, ScorerError> {
+            self.0
+                .lock()
+                .expect("lock")
+                .take()
+                .unwrap_or(Err(ScorerError::Unavailable))
+        }
+    }
+
+    fn ctx(hint: Option<&str>, input_tokens: u64) -> RouteContext {
+        RouteContext {
+            hint: hint.map(str::to_owned),
+            input_tokens,
+            wants_json: false,
+            has_system: false,
+            turns: 1,
+            head: String::new(),
+        }
+    }
+
+    fn w(lite: f64, standard: f64, pro: f64) -> TierWeights {
+        TierWeights {
+            lite,
+            standard,
+            pro,
+        }
+    }
+
+    #[tokio::test]
+    async fn rules_alone_route_by_hint_and_allow_one_step_up() {
+        let p = Planner::new(store(|_| {}), None);
+        let plan = p.plan(&ctx(Some("extract"), 100), 100).await.expect("plan");
+        assert_eq!(plan.target.tier, Tier::Lite);
+        assert_eq!(plan.target.model, "claude-haiku-5-5");
+        assert_eq!(plan.escalate_to.map(|t| t.tier), Some(Tier::Standard));
+        assert_eq!((plan.scored_by, plan.fallback_reason), ("rules", None));
+        let plan = p.plan(&ctx(Some("analyze"), 100), 100).await.expect("plan");
+        assert_eq!(plan.target.tier, Tier::Pro);
+        assert!(plan.escalate_to.is_none(), "nothing above pro");
+    }
+
+    #[tokio::test]
+    async fn jev_weights_pick_the_tier_and_its_cost_is_kept() {
+        let p = Planner::new(store(|_| {}), Some(Stub::ok(w(0.1, 0.2, 0.7), 0.9)));
+        let plan = p.plan(&ctx(Some("extract"), 100), 100).await.expect("plan");
+        assert_eq!(plan.target.tier, Tier::Pro, "jev, not the hint, decides");
+        assert_eq!(plan.scored_by, "jev");
+        assert_eq!(plan.scorer_cost.map(|c| c.input_tokens), Some(10));
+    }
+
+    #[tokio::test]
+    async fn low_confidence_goes_up_one_tier() {
+        let p = Planner::new(store(|_| {}), Some(Stub::ok(w(0.6, 0.3, 0.1), 0.59)));
+        let plan = p.plan(&ctx(None, 100), 100).await.expect("plan");
+        assert_eq!(plan.target.tier, Tier::Standard);
+        assert!(plan.raised_for_confidence);
+        // At the floor it stays.
+        let p = Planner::new(store(|_| {}), Some(Stub::ok(w(0.6, 0.3, 0.1), 0.6)));
+        let plan = p.plan(&ctx(None, 100), 100).await.expect("plan");
+        assert_eq!(plan.target.tier, Tier::Lite);
+        // Pro cannot go up.
+        let p = Planner::new(store(|_| {}), Some(Stub::ok(w(0.0, 0.1, 0.9), 0.1)));
+        let plan = p.plan(&ctx(None, 100), 100).await.expect("plan");
+        assert_eq!(plan.target.tier, Tier::Pro);
+    }
+
+    #[tokio::test]
+    async fn every_scorer_failure_falls_back_to_rules_with_its_cause() {
+        for e in [
+            ScorerError::Timeout,
+            ScorerError::RateLimited,
+            ScorerError::QuotaExceeded,
+            ScorerError::Overloaded,
+            ScorerError::Unavailable,
+            ScorerError::BadResponse,
+        ] {
+            let p = Planner::new(store(|_| {}), Some(Stub::err(e)));
+            let plan = p.plan(&ctx(Some("extract"), 100), 100).await.expect("plan");
+            assert_eq!(plan.target.tier, Tier::Lite, "the rules answered");
+            assert_eq!(
+                (plan.scored_by, plan.fallback_reason),
+                ("rules", Some(e.code()))
+            );
+            assert!(plan.scorer_cost.is_none(), "no jev line to bill");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_cost_ceiling_steps_the_tier_down_and_blocks_escalation() {
+        // Worst case at opus for 100k in and 8k out is $0.56 (560,000 micro USD), at sonnet
+        // $0.28, at haiku $0.014.
+        let cap = |c: u64| {
+            move |v: &mut serde_json::Value| v["max_request_cost_usd_micro"] = serde_json::json!(c)
+        };
+        let big = ctx(Some("analyze"), 100_000);
+        let p = Planner::new(store(cap(300_000)), None);
+        let plan = p.plan(&big, 8_000).await.expect("plan");
+        assert_eq!(plan.target.tier, Tier::Standard);
+        assert!(plan.capped_by_cost);
+        assert!(plan.escalate_to.is_none());
+        let p = Planner::new(store(cap(100_000)), None);
+        let plan = p.plan(&big, 8_000).await.expect("plan");
+        assert_eq!(plan.target.tier, Tier::Lite, "down as far as it takes");
+        // Room for the tier but not for its escalation.
+        let p = Planner::new(store(cap(300_000)), None);
+        let plan = p
+            .plan(&ctx(Some("code"), 100_000), 8_000)
+            .await
+            .expect("plan");
+        assert_eq!(plan.target.tier, Tier::Standard);
+        assert!(plan.escalate_to.is_none(), "pro is above the ceiling");
+    }
+
+    #[tokio::test]
+    async fn escalation_can_be_switched_off() {
+        let p = Planner::new(
+            store(|v| v["escalation"] = serde_json::json!({"enabled": false})),
+            None,
+        );
+        let plan = p.plan(&ctx(Some("extract"), 10), 10).await.expect("plan");
+        assert!(plan.escalate_to.is_none());
+    }
+
+    #[tokio::test]
+    async fn only_the_auto_name_asks_for_routing() {
+        let p = Planner::new(store(|_| {}), None);
+        assert!(p.is_auto("graphrt-auto"));
+        assert!(!p.is_auto("claude-haiku-5-5"));
+    }
+}

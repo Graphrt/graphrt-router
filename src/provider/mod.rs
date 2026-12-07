@@ -57,12 +57,14 @@ impl Role {
     }
 }
 
+#[derive(Clone)]
 pub struct NormMessage {
     pub role: Role,
     pub text: String,
 }
 
 /// Request after validation. System text is lifted out and same role neighbours are merged.
+#[derive(Clone)]
 pub struct NormalizedRequest {
     pub model: String,
     pub system: Option<String>,

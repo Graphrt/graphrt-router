@@ -1,0 +1,65 @@
+# What goes to Jev
+
+Jev is a hosted decision model from TypeSafe AI. When `JEV_API_KEY` is set, the router asks it
+which tier (`lite`, `standard`, `pro`) suits a request. This page says exactly what leaves the
+router for that. It is what to put in a privacy policy: TypeSafe is a sub processor for this
+one call, next to the model provider that answers the request.
+
+Without `JEV_API_KEY` nothing is sent to TypeSafe and the rule scorer does the scoring.
+
+## What is sent
+
+One `POST {JEV_BASE_URL}/v1/systemone` per routed request, `Authorization: Bearer <JEV_API_KEY>`,
+with a `state` of these fields and nothing else:
+
+| Field | What it is |
+|---|---|
+| `task_hint` | The `x-graphrt-task` header (`extract`, `analyze`...), if the client sent a valid one |
+| `input_tokens` | The router's own estimate of the request size |
+| `wants_json` | Whether the client asked for a JSON answer |
+| `has_system_prompt` | Whether there is a system message. Its text is **not** sent |
+| `conversation_turns` | Number of messages |
+| `prompt_excerpt` | The first `ROUTER_JEV_EXCERPT_CHARS` characters (default 2,000, at most 4,000, about 1,000 tokens) of the **last user message** |
+
+Plus the question (fixed text asking for a tier) and the model name (`JEV_MODEL`).
+
+## What is not sent
+
+- The system prompt, earlier turns, assistant messages, tool data.
+- The rest of the last user message past the excerpt.
+- The answer of the model.
+- Who the user is: no owner, actor, team, run id or request id.
+- Any key (the user's own provider key, the router token, the billing token).
+
+`ROUTER_JEV_EXCERPT_CHARS=0` sends no prompt text at all: Jev then only sees the hint, the sizes
+and the flags. Scoring is less accurate that way.
+
+## What comes back and what is kept
+
+Jev answers with a weight per tier and a confidence. The router keeps them for that one request,
+logs the tier, the confidence floor decision and the number of tokens it sent, and drops the rest.
+The router does not store the request body or the answer, and does not cache the decision.
+
+The per request log line never has prompt text, the excerpt or the Jev key. `tests/routing.rs`
+checks that Jev receives nothing beyond the list above (canary text in the system prompt, in
+earlier turns and past the excerpt must not arrive) and `tests/routing_logging.rs` checks the logs.
+
+## Cost and billing
+
+Jev charges per input token (the plan counts $0.042 per million). The tokens Jev reports are
+added to the commit of the request as an extra line (`provider: typesafe`, `model` as Jev
+reports it), so billing prices it with the same price book as everything else. If billing has no
+price for that model name, the router commits the request again without that line, so the real
+charge is never lost; the cost of the Jev call is then ours.
+
+## When Jev is not available
+
+A timeout (`ROUTER_JEV_TIMEOUT_MS`, default 400 ms), a connection error, 401/403, 402 (out of
+quota), 429, 5xx, 529 or an answer that cannot be read all do the same thing: the rule scorer
+answers, the request goes on, and the log line carries the cause in `route_fallback`
+(`timeout`, `rate_limited`, `quota_exceeded`, `overloaded`, `unavailable`, `unauthorized`,
+`rejected`, `bad_response`). Redirects are not followed, so the key only ever goes to
+`JEV_BASE_URL`.
+
+TypeSafe's own terms (retention, zero data retention for enterprise) are theirs, see
+https://docs.typesafe.ai/legal.md. Check them against your own policy before turning Jev on.

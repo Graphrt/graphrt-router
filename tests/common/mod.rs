@@ -20,6 +20,7 @@ use tower::ServiceExt;
 
 pub mod billing_fake;
 pub mod fake;
+pub mod jev_fake;
 
 pub const TOKEN: &str = "test-token";
 
@@ -64,6 +65,7 @@ pub enum Event {
 /// A meter that records calls and can be told how to answer.
 pub struct TestMeter {
     pub events: Mutex<Vec<Event>>,
+    pub commits: Mutex<Vec<CommitRequest>>,
     pub held_micro: i64,
     pub available_after_micro: i64,
     pub reserve_error: Mutex<Option<MeterError>>,
@@ -74,6 +76,7 @@ impl TestMeter {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             events: Mutex::new(Vec::new()),
+            commits: Mutex::new(Vec::new()),
             held_micro: 1_000,
             available_after_micro: 99_000_000,
             reserve_error: Mutex::new(None),
@@ -84,6 +87,7 @@ impl TestMeter {
     pub fn with(held: i64, available_after: i64) -> Arc<Self> {
         Arc::new(Self {
             events: Mutex::new(Vec::new()),
+            commits: Mutex::new(Vec::new()),
             held_micro: held,
             available_after_micro: available_after,
             reserve_error: Mutex::new(None),
@@ -140,6 +144,7 @@ impl Meter for TestMeter {
     }
 
     async fn commit(&self, _r: &Reservation, c: &CommitRequest) -> Result<Settlement, MeterError> {
+        self.commits.lock().unwrap().push(c.clone());
         self.events.lock().unwrap().push(Event::Commit {
             outcome: c.outcome,
             usage: c.usage,
@@ -217,4 +222,80 @@ pub fn sse_data(body: &str) -> Vec<String> {
         .filter_map(|e| e.strip_prefix("data: "))
         .map(str::to_owned)
         .collect()
+}
+
+// --- routing -----------------------------------------------------------------------------
+
+use graphrt_router::routing::{JevScorer, JevSettings, Planner, RoutingStore, Scorer};
+
+/// A routing config over the mock provider: `mock-lite`, `mock-standard`, `mock-pro`.
+pub fn routing_json(version: u64) -> Value {
+    let price = |i: u64, o: u64| json!({"provider": "mock", "input_usd_micro_per_mtok": i, "output_usd_micro_per_mtok": o});
+    json!({
+        "version": version,
+        "models": {
+            "mock-lite": price(100_000, 500_000),
+            "mock-standard": price(2_000_000, 10_000_000),
+            "mock-pro": price(4_000_000, 20_000_000),
+            "mock-lite-2": price(150_000, 600_000),
+        },
+        "tiers": {
+            "lite": {"models": ["mock-lite"]},
+            "standard": {"models": ["mock-standard"]},
+            "pro": {"models": ["mock-pro"]},
+        },
+        "rules": {
+            "hints": {"extract": "lite", "code": "standard", "analyze": "pro"},
+            "keywords": {"lite": ["translate"], "pro": ["architecture"]},
+        },
+    })
+}
+
+pub fn write_routing(dir: &std::path::Path, cfg: &Value) -> std::path::PathBuf {
+    std::fs::create_dir_all(dir).expect("dir");
+    let path = dir.join("routing.json");
+    std::fs::write(&path, cfg.to_string()).expect("write config");
+    path
+}
+
+pub fn temp_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("graphrt-router-test-{}", uuid::Uuid::new_v4()))
+}
+
+pub struct RoutedRig {
+    pub router: Router,
+    pub mock: MockProvider,
+    pub store: Arc<RoutingStore>,
+    pub path: std::path::PathBuf,
+}
+
+pub fn jev_scorer(url: &str, timeout_ms: u64, excerpt_chars: usize) -> Arc<dyn Scorer> {
+    let mut s = JevSettings::new(jev_fake::JEV_KEY);
+    s.base_url = url.to_owned();
+    s.timeout = std::time::Duration::from_millis(timeout_ms);
+    s.excerpt_chars = excerpt_chars;
+    Arc::new(JevScorer::new(s).expect("jev client"))
+}
+
+/// A router with routing on, over the mock provider.
+pub fn routed(meter: Arc<dyn Meter>, cfg: &Value, hosted: Option<Arc<dyn Scorer>>) -> RoutedRig {
+    let mock = MockProvider::new();
+    let registry = Registry::new().with(Arc::new(mock.clone()));
+    let state = AppState::new(registry, meter, &config(&[]));
+    let path = write_routing(&temp_dir(), cfg);
+    let store = Arc::new(RoutingStore::from_file(&path, state.registry()).expect("config valid"));
+    let planner = Planner::new(Arc::clone(&store), hosted);
+    let router = app(state.with_routing(Arc::new(planner)));
+    RoutedRig {
+        router,
+        mock,
+        store,
+        path,
+    }
+}
+
+pub fn auto_request(extra: Value) -> Value {
+    let mut body = chat_request(extra);
+    body["model"] = json!("graphrt-auto");
+    body
 }

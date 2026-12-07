@@ -57,6 +57,30 @@ pub struct Config {
     /// Billing service. Without it the router runs with `NoopMeter`.
     pub billing: Option<BillingConfig>,
     pub limits: Limits,
+    pub routing: RoutingEnv,
+}
+
+/// Where the routing configuration comes from and how the hosted scorer (Jev) is reached.
+#[derive(Clone)]
+pub struct RoutingEnv {
+    /// A JSON file with tiers, models and prices, read again while running. Without it the
+    /// configuration that ships with the router is used.
+    pub config_path: Option<std::path::PathBuf>,
+    /// How often the file is checked. 0 turns reloading off.
+    pub reload_secs: u64,
+    /// Jev. Without a key the rule scorer does all the scoring.
+    pub jev: Option<JevEnv>,
+}
+
+#[derive(Clone)]
+pub struct JevEnv {
+    pub api_key: String,
+    pub base_url: String,
+    pub model: String,
+    /// Time Jev gets before the rules answer instead.
+    pub timeout_ms: u64,
+    /// Characters of the last user message sent to Jev. 0 sends none.
+    pub excerpt_chars: usize,
 }
 
 #[derive(Clone)]
@@ -77,6 +101,8 @@ impl std::fmt::Debug for Config {
             .field("enable_mock_provider", &self.enable_mock_provider)
             .field("billing_url", &self.billing.as_ref().map(|b| &b.url))
             .field("limits", &self.limits)
+            .field("routing_config", &self.routing.config_path)
+            .field("jev", &self.routing.jev.as_ref().map(|j| &j.base_url))
             .finish()
     }
 }
@@ -159,6 +185,36 @@ impl Config {
                 })
             }
         };
+        let jev = match get("JEV_API_KEY").filter(|k| !k.trim().is_empty()) {
+            None => None,
+            Some(api_key) => {
+                let timeout_ms = number(&get, "ROUTER_JEV_TIMEOUT_MS", 400_u64)?;
+                if timeout_ms == 0 {
+                    return Err(ConfigError::Invalid {
+                        name: "ROUTER_JEV_TIMEOUT_MS",
+                        reason: "must be at least 1".into(),
+                    });
+                }
+                Some(JevEnv {
+                    api_key,
+                    base_url: get("JEV_BASE_URL")
+                        .filter(|u| !u.trim().is_empty())
+                        .unwrap_or_else(|| "https://api.typesafe.ai".into()),
+                    model: get("JEV_MODEL")
+                        .filter(|m| !m.trim().is_empty())
+                        .unwrap_or_else(|| "jev-latest".into()),
+                    timeout_ms,
+                    excerpt_chars: number(&get, "ROUTER_JEV_EXCERPT_CHARS", 2_000_usize)?,
+                })
+            }
+        };
+        let routing = RoutingEnv {
+            config_path: get("ROUTER_ROUTING_CONFIG")
+                .filter(|p| !p.trim().is_empty())
+                .map(std::path::PathBuf::from),
+            reload_secs: number(&get, "ROUTER_ROUTING_RELOAD_SECS", 30_u64)?,
+            jev,
+        };
         Ok(Self {
             bind,
             service_tokens,
@@ -169,6 +225,7 @@ impl Config {
             enable_mock_provider: flag(get("ROUTER_ENABLE_MOCK")),
             billing,
             limits,
+            routing,
         })
     }
 }
@@ -254,9 +311,37 @@ mod tests {
         let cfg = Config::from_lookup(lookup(&[
             ("ROUTER_SERVICE_TOKENS", "tok-secret"),
             ("ANTHROPIC_API_KEY", "sk-secret"),
+            ("JEV_API_KEY", "jev-secret"),
         ]))
         .expect("config parses");
         let text = format!("{cfg:?}");
-        assert!(!text.contains("tok-secret") && !text.contains("sk-secret"));
+        assert!(
+            !text.contains("tok-secret")
+                && !text.contains("sk-secret")
+                && !text.contains("jev-secret")
+        );
+    }
+
+    #[test]
+    fn jev_is_off_without_a_key_and_has_the_plan_defaults_with_one() {
+        let base = [("ROUTER_SERVICE_TOKENS", "a")];
+        let cfg = Config::from_lookup(lookup(&base)).expect("config parses");
+        assert!(cfg.routing.jev.is_none());
+        assert_eq!(cfg.routing.reload_secs, 30);
+        let mut with_key = base.to_vec();
+        with_key.push(("JEV_API_KEY", "k"));
+        let cfg = Config::from_lookup(lookup(&with_key)).expect("config parses");
+        let jev = cfg.routing.jev.expect("jev on");
+        assert_eq!(jev.timeout_ms, 400);
+        assert_eq!(jev.base_url, "https://api.typesafe.ai");
+        assert_eq!(jev.excerpt_chars, 2_000);
+        with_key.push(("ROUTER_JEV_TIMEOUT_MS", "0"));
+        assert!(matches!(
+            Config::from_lookup(lookup(&with_key)),
+            Err(ConfigError::Invalid {
+                name: "ROUTER_JEV_TIMEOUT_MS",
+                ..
+            })
+        ));
     }
 }

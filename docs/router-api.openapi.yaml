@@ -23,6 +23,7 @@ paths:
         - { name: x-graphrt-user, in: header, schema: { type: string }, description: Account id. Charge the personal wallet. Do not combine with x-graphrt-team. }
         - { name: x-graphrt-run-id, in: header, schema: { type: string } }
         - { name: x-graphrt-provider-key, in: header, schema: { type: string }, description: Your own provider key. The request is not charged. }
+        - { name: x-graphrt-task, in: header, schema: { type: string, maxLength: 32 }, description: 'Task hint for routing, a lower case word such as extract, summarize or analyze. Only read when model is the routed model.' }
         - { name: x-graphrt-confirm, in: header, schema: { type: string, enum: ['true'] }, description: Go ahead with a request that answered confirm_required }
         - { name: Idempotency-Key, in: header, schema: { type: string, maxLength: 128 }, description: Used as the request id }
       requestBody:
@@ -40,6 +41,12 @@ paths:
                 response, at the start of the request for a stream.
               schema: { type: integer, format: int64 }
             x-request-id: { schema: { type: string } }
+            x-graphrt-tier:
+              description: The tier that served a routed request (model graphrt-auto).
+              schema: { type: string, enum: [lite, standard, pro] }
+            x-graphrt-escalated:
+              description: '"true" when a failed first answer was redone one tier up (non streaming only).'
+              schema: { type: string, enum: ['true'] }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ChatCompletion' }
@@ -102,7 +109,11 @@ components:
       type: object
       required: [model, messages]
       properties:
-        model: { type: string }
+        model:
+          type: string
+          description: >
+            A model name, used as it is. Or the routed model (graphrt-auto by default), which the
+            router sends to the lite, standard or pro model. Not allowed with x-graphrt-provider-key.
         messages:
           type: array
           items:
@@ -117,6 +128,12 @@ components:
         temperature: { type: number }
         top_p: { type: number }
         stop: {}
+        response_format:
+          type: object
+          description: >
+            Only read to know whether JSON is wanted (json_object or json_schema). It is not
+            passed to the provider; for a routed request a non JSON answer from a cheap tier is
+            redone one tier up.
         stream: { type: boolean }
         stream_options:
           type: object

@@ -6,6 +6,23 @@ use std::time::Duration;
 
 use crate::provider::Usage;
 
+/// How a routed request was decided. Codes and numbers only.
+#[derive(Debug, Clone)]
+pub struct RouteInfo {
+    pub tier: &'static str,
+    /// `jev` or `rules`.
+    pub scored_by: &'static str,
+    /// Why the hosted scorer did not answer, when it was asked.
+    pub fallback_reason: Option<&'static str>,
+    pub raised_for_confidence: bool,
+    pub capped_by_cost: bool,
+    /// Why the answer was sent up one tier, when it was.
+    pub escalation: Option<&'static str>,
+    pub config_version: u64,
+    /// Tokens the hosted scorer was sent.
+    pub scorer_input_tokens: u64,
+}
+
 pub struct RequestLog<'a> {
     pub request_id: &'a str,
     pub provider: &'a str,
@@ -19,6 +36,7 @@ pub struct RequestLog<'a> {
     pub usage: Usage,
     pub usage_estimated: bool,
     pub latency: Duration,
+    pub route: Option<&'a RouteInfo>,
 }
 
 impl RequestLog<'_> {
@@ -42,6 +60,14 @@ impl RequestLog<'_> {
             reasoning_tokens = self.usage.reasoning,
             usage_estimated = self.usage_estimated,
             latency_ms,
+            tier = self.route.map(|r| r.tier),
+            scored_by = self.route.map(|r| r.scored_by),
+            route_fallback = self.route.and_then(|r| r.fallback_reason),
+            tier_raised = self.route.map(|r| r.raised_for_confidence),
+            cost_capped = self.route.map(|r| r.capped_by_cost),
+            escalation = self.route.and_then(|r| r.escalation),
+            routing_version = self.route.map(|r| r.config_version),
+            scorer_input_tokens = self.route.map(|r| r.scorer_input_tokens),
             "request done"
         );
     }

@@ -134,7 +134,11 @@ components:
         context_team_id:
           type: string
           description: Team the request is made in. For a team wallet it must equal owner_ref.
-        request_id: { type: string }
+        request_id:
+          type: string
+          description: >
+            One per hold. A routed request whose cheap answer failed a check makes a second hold
+            with the request id suffixed ":esc" (and idempotency key hold:<id>:esc).
         run_id: { type: string }
         ttl_seconds: { type: integer, format: int64 }
         estimate:
@@ -181,8 +185,15 @@ components:
         primary: { $ref: '#/components/schemas/UsageLine' }
         auxiliary:
           type: array
+          description: >
+            Helpers that worked for this request, priced like any other line. The router sends
+            the hosted scorer here (provider typesafe, the Jev model version, input tokens).
+            When billing answers 422 model_not_priced for such a line, the router commits again
+            without it under the key commit:<id>:noaux, so the real charge is not lost.
           items: { $ref: '#/components/schemas/UsageLine' }
-        route_tier: { type: string }
+        route_tier:
+          type: string
+          description: lite, standard or pro, for a routed request
         outcome:
           type: string
           description: ok, partial, client_disconnected. The router adds +estimated when it counted the tokens itself.

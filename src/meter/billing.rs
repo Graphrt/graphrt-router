@@ -8,6 +8,7 @@ use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
 
 use super::{CommitRequest, Meter, MeterError, OwnerKind, Reservation, ReserveRequest, Settlement};
+use crate::provider::Usage;
 
 #[derive(Debug, Clone)]
 pub struct BillingSettings {
@@ -120,6 +121,20 @@ fn error_code(body: &Value) -> &str {
     body["error"]["code"].as_str().unwrap_or("unknown")
 }
 
+fn line(provider: &str, model: &str, u: Usage) -> Value {
+    json!({
+        "provider": provider,
+        "model": model,
+        "tokens": {
+            "input": u.input,
+            "output": u.output,
+            "cache_read": u.cache_read,
+            "cache_write": u.cache_write,
+            "reasoning": u.reasoning,
+        },
+    })
+}
+
 fn int(v: &Value, field: &str) -> i64 {
     v[field].as_i64().unwrap_or(0)
 }
@@ -216,25 +231,47 @@ impl Meter for BillingMeter {
         } else {
             commit.outcome.to_owned()
         };
-        let body = json!({
-            "primary": {
-                "provider": commit.provider,
-                "model": commit.model,
-                "tokens": {
-                    "input": u.input,
-                    "output": u.output,
-                    "cache_read": u.cache_read,
-                    "cache_write": u.cache_write,
-                    "reasoning": u.reasoning,
-                },
-            },
+        let aux: Vec<Value> = commit
+            .auxiliary
+            .iter()
+            .map(|a| line(&a.provider, &a.model, a.usage))
+            .collect();
+        let mut body = json!({
+            "primary": line(&commit.provider, &commit.model, u),
             "outcome": outcome,
         });
+        if let Some(obj) = body.as_object_mut() {
+            if let Some(tier) = commit.route_tier {
+                obj.insert("route_tier".into(), json!(tier));
+            }
+            if !aux.is_empty() {
+                obj.insert("auxiliary".into(), Value::Array(aux));
+            }
+        }
+        let path = format!("/v1/holds/{hold_id}/commit");
         let key = format!("commit:{}", reservation.request_id);
-        match self
-            .call(&format!("/v1/holds/{hold_id}/commit"), &key, Some(&body))
-            .await
+        let mut answer = self.call(&path, &key, Some(&body)).await;
+        // A helper line that billing has no price for must not cost us the real charge. Say
+        // it again without the helper, under its own key, and eat the helper's cost.
+        if let Err(Refusal::Refused {
+            status,
+            body: refusal,
+        }) = &answer
+            && *status == StatusCode::UNPROCESSABLE_ENTITY
+            && error_code(refusal) == "model_not_priced"
+            && body.get("auxiliary").is_some()
         {
+            tracing::warn!(
+                request_id = %reservation.request_id,
+                "billing has no price for a helper line, committing without it"
+            );
+            if let Some(obj) = body.as_object_mut() {
+                obj.remove("auxiliary");
+            }
+            let key = format!("commit:{}:noaux", reservation.request_id);
+            answer = self.call(&path, &key, Some(&body)).await;
+        }
+        match answer {
             Ok(v) => Ok(Settlement {
                 available_micro: v["available_micro"].as_i64(),
             }),
