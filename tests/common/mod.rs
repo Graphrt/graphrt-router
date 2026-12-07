@@ -18,6 +18,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+pub mod billing_fake;
 pub mod fake;
 
 pub const TOKEN: &str = "test-token";

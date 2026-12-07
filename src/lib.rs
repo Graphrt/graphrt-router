@@ -16,7 +16,7 @@ use std::sync::Arc;
 use anyhow::Context;
 
 use crate::config::Config;
-use crate::meter::{Meter, NoopMeter};
+use crate::meter::{BillingMeter, BillingSettings, Meter, NoopMeter};
 use crate::provider::Registry;
 use crate::provider::anthropic::AnthropicProvider;
 use crate::provider::mock::MockProvider;
@@ -32,6 +32,13 @@ pub fn build_state(config: &Config) -> anyhow::Result<app::AppState> {
     if config.enable_mock_provider {
         registry = registry.with(Arc::new(MockProvider::new()));
     }
-    let meter: Arc<dyn Meter> = Arc::new(NoopMeter);
+    let meter: Arc<dyn Meter> = match &config.billing {
+        None => Arc::new(NoopMeter),
+        Some(b) => {
+            let mut settings = BillingSettings::new(b.url.clone(), b.service_token.clone());
+            settings.hold_ttl_secs = b.hold_ttl_secs;
+            Arc::new(BillingMeter::new(settings).context("could not build the billing client")?)
+        }
+    };
     Ok(app::AppState::new(registry, meter, config))
 }
