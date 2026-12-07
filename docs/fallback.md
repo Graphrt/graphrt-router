@@ -10,6 +10,12 @@ counts a token twice.
 | `openai` | `OPENAI_API_KEY` (`OPENAI_BASE_URL`) | `gpt-*`, `chatgpt-*`, `o1*`, `o3*`, `o4*` | `prompt_tokens` includes cached tokens and `completion_tokens` includes reasoning, so both are split out. `temperature`, `top_p` and `stop` are not sent to reasoning models (`o*`, `gpt-5*`): they answer 400 to them |
 | `gemini` | `GEMINI_API_KEY` (`GEMINI_BASE_URL`) | `gemini-*` | The key goes in a header, not the URL. Thinking tokens are reported apart from the answer, and are billed as `reasoning`. Use a key from a **paid** project: on the free tier Google reads and learns from prompts |
 
+Model ids are sent to the provider as they are, so they have to be ids the provider lists. The built in config uses
+`gemini-3.1-pro-preview` (Google lists that one, `gemini-3.1-pro` does not exist yet): while it is a preview its price and
+availability can change, so check the provider's list before a release. OpenAI marks `gpt-4o-mini` deprecated on its pricing page. It still
+answers, and it is the built in last backup of the `lite` tier. A replacement is picked later (the price per token has to
+stay under the `pricing_guard` limit of the tier it backs up, see below).
+
 A provider without a key is still there; its turn in a fallback list is just skipped.
 
 ## Fallback
