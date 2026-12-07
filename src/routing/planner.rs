@@ -310,7 +310,7 @@ mod tests {
         assert_eq!(plan.target.model, "claude-haiku-5-5");
         assert_eq!(
             plan.target.fallbacks,
-            vec!["gemini-2.5-flash-lite", "gpt-4o-mini"]
+            vec!["gpt-4o-mini"]
         );
         assert_eq!(plan.escalate_to.map(|t| t.tier), Some(Tier::Standard));
         assert_eq!((plan.scored_by, plan.fallback_reason), ("rules", None));

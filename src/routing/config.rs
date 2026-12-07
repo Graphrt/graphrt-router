@@ -652,7 +652,7 @@ mod tests {
         );
         // Output is checked on its own.
         let mut v = default_json();
-        v["models"]["gemini-2.5-flash-lite"]["output_usd_micro_per_mtok"] =
+        v["models"]["gpt-4o-mini"]["output_usd_micro_per_mtok"] =
             serde_json::json!(900_000);
         assert!(issue_of(&v).contains("output tokens"));
     }
