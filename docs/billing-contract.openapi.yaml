@@ -1,0 +1,203 @@
+openapi: 3.0.3
+info:
+  title: Graphrt billing contract (router side)
+  version: 0.1.0
+  description: >
+    The calls the router makes to a billing service. The router sends token counts and never
+    sees a price. Implemented by graphrt-billing-api, or by any meter you write yourself.
+servers:
+  - url: http://billing.internal
+security:
+  - serviceToken: []
+paths:
+  /v1/holds:
+    post:
+      summary: Reserve credit before a provider call
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CreateHold' }
+      responses:
+        '201':
+          description: Hold created
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Hold' }
+        '400': { $ref: '#/components/responses/Error' }
+        '402':
+          description: Not enough credit, or too big for a trial wallet
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PaymentRequired' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /v1/holds/{id}/commit:
+    post:
+      summary: Charge the real usage and give back the rest of the hold
+      parameters:
+        - { $ref: '#/components/parameters/HoldId' }
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Commit' }
+      responses:
+        '200':
+          description: Charged
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Committed' }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+  /v1/holds/{id}/release:
+    post:
+      summary: Give the whole hold back (the provider failed before any token)
+      parameters:
+        - { $ref: '#/components/parameters/HoldId' }
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      responses:
+        '200':
+          description: Released (also when it already was)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [hold_id, status]
+                properties:
+                  hold_id: { type: string, format: uuid }
+                  status: { type: string }
+        '404': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+components:
+  securitySchemes:
+    serviceToken:
+      type: http
+      scheme: bearer
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: 1 to 200 characters. Same key and same body replays the first answer.
+      schema: { type: string, maxLength: 200 }
+    HoldId:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+  responses:
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string }
+            message: { type: string }
+    PaymentRequired:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message, requested_micro, resumable]
+          properties:
+            code: { type: string, enum: [insufficient_credit, trial_hold_limit_exceeded] }
+            message: { type: string }
+            requested_micro: { type: integer, format: int64 }
+            available_micro: { type: integer, format: int64, description: Only for insufficient_credit }
+            limit_micro: { type: integer, format: int64, description: Only for trial_hold_limit_exceeded }
+            resumable:
+              type: boolean
+              description: True when topping up lets the same request go through
+    CreateHold:
+      type: object
+      required: [owner_kind, owner_ref, request_id, estimate]
+      properties:
+        owner_kind: { type: string, enum: [user, team] }
+        owner_ref: { type: string, description: Account id, or team workspace id (ws_...) }
+        actor_account_id:
+          type: string
+          description: Member that caused the request. Required for a team wallet, defaults to the owner for a user wallet.
+        context_team_id:
+          type: string
+          description: Team the request is made in. For a team wallet it must equal owner_ref.
+        request_id: { type: string }
+        run_id: { type: string }
+        ttl_seconds: { type: integer, format: int64 }
+        estimate:
+          type: object
+          required: [provider, model, input_tokens, max_output_tokens]
+          properties:
+            provider: { type: string }
+            model: { type: string }
+            input_tokens: { type: integer, format: int64 }
+            max_output_tokens: { type: integer, format: int64 }
+    Hold:
+      type: object
+      required: [hold_id, wallet_id, held_micro, expires_at, price_book_version, available_micro]
+      properties:
+        hold_id: { type: string, format: uuid }
+        wallet_id: { type: string, format: uuid }
+        held_micro: { type: integer, format: int64 }
+        expires_at: { type: string, format: date-time }
+        price_book_version: { type: integer, format: int64 }
+        available_micro:
+          type: integer
+          format: int64
+          description: What the wallet can spend right after this hold
+    TokenCounts:
+      type: object
+      required: [input, output, cache_read, cache_write, reasoning]
+      properties:
+        input: { type: integer, format: int64, description: Input tokens, cache tokens not included }
+        output: { type: integer, format: int64 }
+        cache_read: { type: integer, format: int64 }
+        cache_write: { type: integer, format: int64 }
+        reasoning: { type: integer, format: int64 }
+    UsageLine:
+      type: object
+      required: [provider, model, tokens]
+      properties:
+        provider: { type: string }
+        model: { type: string }
+        tokens: { $ref: '#/components/schemas/TokenCounts' }
+    Commit:
+      type: object
+      required: [primary]
+      properties:
+        primary: { $ref: '#/components/schemas/UsageLine' }
+        auxiliary:
+          type: array
+          items: { $ref: '#/components/schemas/UsageLine' }
+        route_tier: { type: string }
+        outcome:
+          type: string
+          description: ok, partial, client_disconnected. The router adds +estimated when it counted the tokens itself.
+        price_book_version: { type: integer, format: int64 }
+    Committed:
+      type: object
+      required: [hold_id, wallet_id, charged_micro, collected_micro, shortfall_micro, released_micro, available_micro]
+      properties:
+        hold_id: { type: string, format: uuid }
+        wallet_id: { type: string, format: uuid }
+        charged_micro: { type: integer, format: int64 }
+        collected_micro: { type: integer, format: int64 }
+        shortfall_micro: { type: integer, format: int64 }
+        released_micro: { type: integer, format: int64 }
+        available_micro:
+          type: integer
+          format: int64
+          description: What the wallet can spend after this commit

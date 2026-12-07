@@ -1,0 +1,838 @@
+//! HTTP surface: routes, token check, and the chat completions flow.
+//!
+//! One request goes: check token -> validate -> pick provider -> reserve with the meter ->
+//! call the provider -> commit real usage (or release when nothing was produced).
+
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use axum::Json;
+use axum::Router;
+use axum::body::Body;
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use bytes::Bytes;
+use futures_util::StreamExt;
+use serde::de::DeserializeOwned;
+use serde_json::json;
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use crate::config::{Config, Limits};
+use crate::error::ApiError;
+use crate::estimate;
+use crate::log::RequestLog;
+use crate::meter::{
+    CommitRequest, Meter, MeterError, OwnerKind, Principal, Reservation, ReserveRequest, Settlement,
+};
+use crate::normalize::normalize;
+use crate::openai::{
+    AssistantMessage, ChatChunk, ChatCompletion, ChatRequest, Choice, ChunkChoice, ChunkDelta,
+    UsageBody,
+};
+use crate::provider::{
+    Credentials, EventStream, FinishReason, NormalizedRequest, ProviderError, Registry,
+    StreamEvent, Usage,
+};
+
+pub const HEADER_TEAM: &str = "x-graphrt-team";
+pub const HEADER_USER: &str = "x-graphrt-user";
+pub const HEADER_ACTOR: &str = "x-graphrt-actor";
+pub const HEADER_RUN: &str = "x-graphrt-run-id";
+pub const HEADER_CONFIRM: &str = "x-graphrt-confirm";
+pub const HEADER_PROVIDER_KEY: &str = "x-graphrt-provider-key";
+pub const HEADER_BALANCE: &str = "x-graphrt-balance";
+const MAX_ID_LEN: usize = 128;
+
+#[derive(Clone)]
+pub struct AppState {
+    registry: Arc<Registry>,
+    meter: Arc<dyn Meter>,
+    limits: Arc<Limits>,
+    tokens: Arc<Vec<String>>,
+    insecure_no_auth: bool,
+}
+
+impl AppState {
+    pub fn new(registry: Registry, meter: Arc<dyn Meter>, config: &Config) -> Self {
+        Self {
+            registry: Arc::new(registry),
+            meter,
+            limits: Arc::new(config.limits.clone()),
+            tokens: Arc::new(config.service_tokens.clone()),
+            insecure_no_auth: config.insecure_no_auth,
+        }
+    }
+}
+
+pub fn app(state: AppState) -> Router {
+    let limit = state.limits.max_body_bytes;
+    let v1 = Router::new()
+        .route("/chat/completions", post(chat_completions))
+        .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
+    Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .nest("/v1", v1)
+        .layer(DefaultBodyLimit::max(limit))
+        .with_state(state)
+}
+
+/// Equal without stopping at the first difference.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= usize::from(x ^ y);
+    }
+    diff == 0
+}
+
+async fn require_token(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Result<Response, ApiError> {
+    if state.insecure_no_auth {
+        return Ok(next.run(req).await);
+    }
+    let presented = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .unwrap_or("");
+    let mut ok = false;
+    for token in state.tokens.iter() {
+        ok |= constant_time_eq(token.as_bytes(), presented.as_bytes());
+    }
+    if ok && !presented.is_empty() {
+        Ok(next.run(req).await)
+    } else {
+        Err(ApiError::unauthorized())
+    }
+}
+
+struct ApiJson<T>(T);
+
+impl<S, T> FromRequest<S> for ApiJson<T>
+where
+    S: Send + Sync,
+    T: DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(v)) => Ok(Self(v)),
+            Err(rej) => Err(match &rej {
+                JsonRejection::BytesRejection(_)
+                    if rej.status() == StatusCode::PAYLOAD_TOO_LARGE =>
+                {
+                    ApiError::new(
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "invalid_request_error",
+                        "request_too_large",
+                        "the request body is too large",
+                    )
+                }
+                // The text of a JSON error can quote the input, so it is not echoed.
+                _ => ApiError::invalid_request("invalid_body", "the request body is not valid"),
+            }),
+        }
+    }
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+}
+
+fn valid_id(v: &str) -> bool {
+    v.len() <= MAX_ID_LEN && v.bytes().all(|b| b.is_ascii_graphic())
+}
+
+/// The id every downstream call hangs off. A client that retries sends the same
+/// `Idempotency-Key`, so the meter sees the same keys again.
+fn request_id(headers: &HeaderMap) -> String {
+    header_str(headers, "idempotency-key")
+        .filter(|k| valid_id(k))
+        .map_or_else(|| format!("req_{}", Uuid::new_v4().simple()), str::to_owned)
+}
+
+fn principal(headers: &HeaderMap, meter_charges: bool) -> Result<Option<Principal>, ApiError> {
+    let team = header_str(headers, HEADER_TEAM);
+    let user = header_str(headers, HEADER_USER);
+    let actor = header_str(headers, HEADER_ACTOR);
+    for v in [team, user, actor].into_iter().flatten() {
+        if !valid_id(v) {
+            return Err(ApiError::invalid_request(
+                "invalid_owner",
+                "owner and actor ids must be printable ascii of at most 128 characters",
+            ));
+        }
+    }
+    match (team, user) {
+        (Some(_), Some(_)) => Err(ApiError::invalid_request(
+            "ambiguous_owner",
+            "send either x-graphrt-team or x-graphrt-user, not both",
+        )),
+        (Some(team), None) => {
+            let actor = actor.ok_or_else(|| {
+                ApiError::invalid_request(
+                    "actor_required",
+                    "a team request must name the member that caused it (x-graphrt-actor)",
+                )
+            })?;
+            Ok(Some(Principal {
+                kind: OwnerKind::Team,
+                owner_ref: team.to_owned(),
+                actor: actor.to_owned(),
+            }))
+        }
+        (None, Some(user)) => Ok(Some(Principal {
+            kind: OwnerKind::User,
+            owner_ref: user.to_owned(),
+            actor: actor.unwrap_or(user).to_owned(),
+        })),
+        (None, None) if meter_charges => Err(ApiError::invalid_request(
+            "owner_required",
+            "send x-graphrt-team (with x-graphrt-actor) or x-graphrt-user, or your own provider key",
+        )),
+        (None, None) => Ok(None),
+    }
+}
+
+fn meter_error(err: &MeterError) -> ApiError {
+    match err {
+        MeterError::InsufficientCredit {
+            requested_micro,
+            available_micro,
+            resumable,
+        } => ApiError::new(
+            StatusCode::PAYMENT_REQUIRED,
+            "billing_error",
+            "insufficient_credit",
+            "not enough credit for this request",
+        )
+        .with_extra("resumable", json!(resumable))
+        .with_extra("requested_micro", json!(requested_micro))
+        .with_extra("available_micro", json!(available_micro)),
+        MeterError::TrialLimit {
+            requested_micro,
+            limit_micro,
+        } => ApiError::new(
+            StatusCode::PAYMENT_REQUIRED,
+            "billing_error",
+            "trial_hold_limit_exceeded",
+            "this request is larger than the per request limit of the free credit; shorten the input, pick a smaller model or top up",
+        )
+        .with_extra("resumable", json!(false))
+        .with_extra("requested_micro", json!(requested_micro))
+        .with_extra("limit_micro", json!(limit_micro)),
+        MeterError::ModelNotPriced => ApiError::new(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "model_not_available",
+            "the model is not available with credit",
+        ),
+        MeterError::WalletFrozen => ApiError::new(
+            StatusCode::FORBIDDEN,
+            "billing_error",
+            "wallet_frozen",
+            "the wallet is frozen",
+        ),
+        MeterError::Unavailable => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "billing_error",
+            "billing_unavailable",
+            "billing is unavailable, so requests with credit are paused; you can use your own provider key meanwhile",
+        )
+        .with_retry_after(Some(5)),
+        MeterError::HoldClosed | MeterError::Rejected(_) => ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "billing_error",
+            "billing_error",
+            "billing could not process the request",
+        ),
+    }
+}
+
+fn provider_error(err: &ProviderError, byok: bool) -> ApiError {
+    match err {
+        ProviderError::Rejected { status, message } => {
+            let status = match *status {
+                404 => StatusCode::NOT_FOUND,
+                413 => StatusCode::PAYLOAD_TOO_LARGE,
+                422 => StatusCode::UNPROCESSABLE_ENTITY,
+                _ => StatusCode::BAD_REQUEST,
+            };
+            ApiError::new(
+                status,
+                "invalid_request_error",
+                "provider_rejected",
+                message.clone(),
+            )
+        }
+        ProviderError::Auth if byok => ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "invalid_provider_key",
+            "the provider refused the api key you sent",
+        ),
+        ProviderError::Auth => ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "server_error",
+            "provider_auth_failed",
+            "the router could not authenticate to the provider",
+        ),
+        ProviderError::RateLimited { retry_after_secs } => ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            "provider_rate_limited",
+            "the provider is rate limiting requests",
+        )
+        .with_retry_after(*retry_after_secs),
+        ProviderError::Unavailable(_) => ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "server_error",
+            "provider_unavailable",
+            "the provider is unavailable",
+        ),
+        ProviderError::Protocol => ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "server_error",
+            "provider_protocol_error",
+            "the provider sent an answer the router could not read",
+        ),
+        ProviderError::NotConfigured => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "provider_not_configured",
+            "the provider is not configured on this router",
+        ),
+    }
+}
+
+/// Settles a reservation exactly once. Commit and release failures are logged with codes
+/// only; the answer already went (or never will), and the hold expires on its own.
+struct Settler {
+    meter: Arc<dyn Meter>,
+    reservation: Reservation,
+    provider: String,
+    model: String,
+    request_id: String,
+}
+
+impl Settler {
+    async fn commit(
+        &self,
+        usage: Usage,
+        outcome: &'static str,
+        estimated: bool,
+    ) -> Option<Settlement> {
+        let commit = CommitRequest {
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            usage,
+            outcome,
+            usage_estimated: estimated,
+        };
+        match self.meter.commit(&self.reservation, &commit).await {
+            Ok(s) => Some(s),
+            Err(err) => {
+                tracing::error!(
+                    request_id = %self.request_id,
+                    error = %err,
+                    "commit failed, the hold will expire"
+                );
+                None
+            }
+        }
+    }
+
+    async fn release(&self) {
+        if let Err(err) = self.meter.release(&self.reservation).await {
+            tracing::error!(
+                request_id = %self.request_id,
+                error = %err,
+                "release failed, the hold will expire"
+            );
+        }
+    }
+}
+
+struct Ctx {
+    request_id: String,
+    provider_id: &'static str,
+    model: String,
+    principal: Option<Principal>,
+    byok: bool,
+    stream: bool,
+    include_usage: bool,
+    started: Instant,
+}
+
+impl Ctx {
+    fn log(&self, outcome: &str, error_code: Option<&str>, usage: Usage, estimated: bool) {
+        RequestLog {
+            request_id: &self.request_id,
+            provider: self.provider_id,
+            model: &self.model,
+            owner: self.principal.as_ref().map(|p| p.owner_ref.as_str()),
+            actor: self.principal.as_ref().map(|p| p.actor.as_str()),
+            stream: self.stream,
+            byok: self.byok,
+            outcome,
+            error_code,
+            usage,
+            usage_estimated: estimated,
+            latency: self.started.elapsed(),
+        }
+        .emit();
+    }
+
+    fn fail(&self, err: ApiError) -> ApiError {
+        self.log("error", Some(err.code()), Usage::default(), false);
+        err
+    }
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn set_header(res: &mut Response, name: &'static str, value: &str) {
+    if let Ok(v) = HeaderValue::from_str(value) {
+        res.headers_mut().insert(HeaderName::from_static(name), v);
+    }
+}
+
+async fn chat_completions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<ChatRequest>,
+) -> Result<Response, ApiError> {
+    let started = Instant::now();
+    let request_id = request_id(&headers);
+    let stream = req.stream;
+    let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
+    let model = req.model.clone();
+    let byok_key = header_str(&headers, HEADER_PROVIDER_KEY).map(str::to_owned);
+    let byok = byok_key.is_some();
+
+    let provider = state.registry.resolve(&model).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_FOUND,
+            "invalid_request_error",
+            "model_not_found",
+            "the model does not exist or is not served by this router",
+        )
+    });
+    let provider = match provider {
+        Ok(p) => p,
+        Err(e) => {
+            RequestLog {
+                request_id: &request_id,
+                provider: "none",
+                model: &model,
+                owner: None,
+                actor: None,
+                stream,
+                byok,
+                outcome: "error",
+                error_code: Some(e.code()),
+                usage: Usage::default(),
+                usage_estimated: false,
+                latency: started.elapsed(),
+            }
+            .emit();
+            return Err(e);
+        }
+    };
+    let mut ctx = Ctx {
+        request_id,
+        provider_id: provider.id(),
+        model,
+        principal: None,
+        byok,
+        stream,
+        include_usage,
+        started,
+    };
+
+    // A request with its own provider key is not charged, so it needs no owner.
+    let charged = state.meter.charges() && !byok;
+    let principal = principal(&headers, charged).map_err(|e| ctx.fail(e))?;
+    ctx.principal.clone_from(&principal);
+    let norm = normalize(req, &state.limits).map_err(|e| ctx.fail(e))?;
+    let creds = Credentials { api_key: byok_key };
+
+    let settler = if byok {
+        None
+    } else {
+        let reserve = ReserveRequest {
+            principal: principal.clone().unwrap_or_else(|| Principal {
+                kind: OwnerKind::User,
+                owner_ref: "anonymous".into(),
+                actor: "anonymous".into(),
+            }),
+            request_id: ctx.request_id.clone(),
+            run_id: header_str(&headers, HEADER_RUN)
+                .filter(|v| valid_id(v))
+                .map(str::to_owned),
+            provider: ctx.provider_id.to_owned(),
+            model: ctx.model.clone(),
+            input_tokens: estimate::input_tokens(&norm),
+            max_output_tokens: norm.max_tokens,
+        };
+        let reservation = state
+            .meter
+            .reserve(&reserve)
+            .await
+            .map_err(|e| ctx.fail(meter_error(&e)))?;
+        let settler = Settler {
+            meter: Arc::clone(&state.meter),
+            reservation,
+            provider: ctx.provider_id.to_owned(),
+            model: ctx.model.clone(),
+            request_id: ctx.request_id.clone(),
+        };
+        let confirmed = header_str(&headers, HEADER_CONFIRM) == Some("true");
+        if let Some(err) = needs_confirmation(&settler.reservation, &state.limits, confirmed) {
+            settler.release().await;
+            return Err(ctx.fail(err));
+        }
+        Some(settler)
+    };
+
+    let balance_start = settler
+        .as_ref()
+        .and_then(|s| s.reservation.balance_before_micro());
+
+    let rid = ctx.request_id.clone();
+    let mut response = if stream {
+        match provider.chat_stream(&norm, &creds).await {
+            Ok(events) => stream_response(events, norm, settler, ctx, &state.limits),
+            Err(err) => {
+                if let Some(s) = &settler {
+                    s.release().await;
+                }
+                return Err(ctx.fail(provider_error(&err, byok)));
+            }
+        }
+    } else {
+        match provider.chat(&norm, &creds).await {
+            Ok(resp) => {
+                let (usage, estimated) = if resp.usage.is_empty() {
+                    (
+                        Usage {
+                            input: estimate::input_tokens(&norm),
+                            output: estimate::text_tokens(chars(&resp.text)),
+                            ..Usage::default()
+                        },
+                        true,
+                    )
+                } else {
+                    (resp.usage, false)
+                };
+                let settlement = match &settler {
+                    Some(s) => s.commit(usage, "ok", estimated).await,
+                    None => None,
+                };
+                ctx.log("ok", None, usage, estimated);
+                let body = ChatCompletion {
+                    id: format!("chatcmpl-{}", Uuid::new_v4().simple()),
+                    object: "chat.completion",
+                    created: now_secs(),
+                    model: resp.model,
+                    choices: vec![Choice {
+                        index: 0,
+                        message: AssistantMessage {
+                            role: "assistant",
+                            content: resp.text,
+                        },
+                        finish_reason: resp.finish.as_openai(),
+                    }],
+                    usage: UsageBody::from(&usage),
+                };
+                let mut res = Json(body).into_response();
+                if let Some(available) = settlement.and_then(|s| s.available_micro) {
+                    set_header(&mut res, HEADER_BALANCE, &available.to_string());
+                }
+                res
+            }
+            Err(err) => {
+                if let Some(s) = &settler {
+                    s.release().await;
+                }
+                return Err(ctx.fail(provider_error(&err, byok)));
+            }
+        }
+    };
+    if stream && let Some(b) = balance_start {
+        set_header(&mut response, HEADER_BALANCE, &b.to_string());
+    }
+    set_header(&mut response, "x-request-id", &rid);
+    Ok(response)
+}
+
+fn chars(text: &str) -> u64 {
+    u64::try_from(text.chars().count()).unwrap_or(u64::MAX)
+}
+
+fn needs_confirmation(r: &Reservation, limits: &Limits, confirmed: bool) -> Option<ApiError> {
+    if confirmed || limits.confirm_threshold_pct >= 100 || r.hold_id.is_none() {
+        return None;
+    }
+    let balance = r.balance_before_micro()?;
+    // held / balance > pct / 100, without floats.
+    let over = i128::from(r.held_micro) * 100
+        > i128::from(balance) * i128::from(limits.confirm_threshold_pct);
+    over.then(|| {
+        ApiError::new(
+            StatusCode::PAYMENT_REQUIRED,
+            "billing_error",
+            "confirm_required",
+            "this request could use a large part of your balance; send it again with x-graphrt-confirm: true to go ahead",
+        )
+        .with_extra("estimate_micro", json!(r.held_micro))
+        .with_extra("balance_micro", json!(balance))
+        .with_extra("threshold_pct", json!(limits.confirm_threshold_pct))
+    })
+}
+
+fn sse_data(value: &impl serde::Serialize) -> Bytes {
+    let json = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_owned());
+    Bytes::from(format!("data: {json}\n\n"))
+}
+
+fn chunk(
+    id: &str,
+    model: &str,
+    created: u64,
+    delta: ChunkDelta,
+    finish: Option<&'static str>,
+) -> ChatChunk {
+    ChatChunk {
+        id: id.to_owned(),
+        object: "chat.completion.chunk",
+        created,
+        model: model.to_owned(),
+        choices: vec![ChunkChoice {
+            index: 0,
+            delta,
+            finish_reason: finish,
+        }],
+        usage: None,
+        x_graphrt: None,
+    }
+}
+
+/// How a stream ended, for settling.
+enum End {
+    Finished,
+    Failed(ProviderError),
+    TimedOut,
+    ClientGone,
+    Truncated,
+}
+
+fn stream_response(
+    mut events: EventStream,
+    norm: NormalizedRequest,
+    settler: Option<Settler>,
+    ctx: Ctx,
+    limits: &Limits,
+) -> Response {
+    let (tx, mut rx) = mpsc::channel::<Result<Bytes, Infallible>>(32);
+    let max_stream = Duration::from_secs(limits.max_stream_secs);
+    let keepalive = Duration::from_secs(limits.keepalive_secs.max(1));
+    tokio::spawn(async move {
+        let id = format!("chatcmpl-{}", Uuid::new_v4().simple());
+        let created = now_secs();
+        let mut usage = Usage::default();
+        let mut delivered_chars: u64 = 0;
+        let mut finish: Option<FinishReason> = None;
+
+        let first = chunk(
+            &id,
+            &ctx.model,
+            created,
+            ChunkDelta {
+                role: Some("assistant"),
+                content: None,
+            },
+            None,
+        );
+        let end = if tx.send(Ok(sse_data(&first))).await.is_err() {
+            End::ClientGone
+        } else {
+            let deadline = tokio::time::sleep(max_stream);
+            tokio::pin!(deadline);
+            let mut ticker = tokio::time::interval(keepalive);
+            ticker.tick().await;
+            loop {
+                tokio::select! {
+                    () = &mut deadline => break End::TimedOut,
+                    () = tx.closed() => break End::ClientGone,
+                    _ = ticker.tick() => {
+                        if tx.send(Ok(Bytes::from_static(b": keepalive\n\n"))).await.is_err() {
+                            break End::ClientGone;
+                        }
+                    }
+                    item = events.next() => match item {
+                        None => break if finish.is_some() { End::Finished } else { End::Truncated },
+                        Some(Ok(StreamEvent::Delta(text))) => {
+                            delivered_chars = delivered_chars.saturating_add(chars(&text));
+                            let c = chunk(&id, &ctx.model, created, ChunkDelta { role: None, content: Some(text) }, None);
+                            if tx.send(Ok(sse_data(&c))).await.is_err() {
+                                break End::ClientGone;
+                            }
+                        }
+                        Some(Ok(StreamEvent::Usage(u))) => usage = usage.merged(u),
+                        Some(Ok(StreamEvent::Finish(r))) => finish = Some(r),
+                        Some(Err(e)) => break End::Failed(e),
+                    },
+                }
+            }
+        };
+        // Dropping the provider stream cancels the upstream call at once.
+        drop(events);
+
+        let nothing_produced = delivered_chars == 0 && usage.is_empty();
+        let (outcome, error_code, send_error): (
+            &'static str,
+            Option<&'static str>,
+            Option<ApiError>,
+        ) = match &end {
+            End::Finished => ("ok", None, None),
+            End::ClientGone => ("client_disconnected", None, None),
+            End::TimedOut => (
+                "partial",
+                Some("stream_timeout"),
+                Some(ApiError::new(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "server_error",
+                    "stream_timeout",
+                    "the stream ran too long",
+                )),
+            ),
+            End::Truncated => (
+                "partial",
+                Some("stream_truncated"),
+                Some(ApiError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "server_error",
+                    "stream_truncated",
+                    "the provider ended the stream early",
+                )),
+            ),
+            End::Failed(e) => {
+                let api = provider_error(e, ctx.byok);
+                ("partial", Some(api.code()), Some(api))
+            }
+        };
+
+        // What to charge. Provider numbers win; where the stream broke before the provider
+        // finished its report, the router's own count of what it delivered is the floor.
+        let complete = matches!(end, End::Finished);
+        let mut charge = usage;
+        let mut estimated = false;
+        if !complete {
+            let own_output = estimate::text_tokens(delivered_chars);
+            if charge.output < own_output {
+                charge.output = own_output;
+                estimated = true;
+            }
+            if charge.input == 0 {
+                charge.input = estimate::input_tokens(&norm);
+                estimated = true;
+            }
+        } else if charge.is_empty() {
+            charge.input = estimate::input_tokens(&norm);
+            charge.output = estimate::text_tokens(delivered_chars);
+            estimated = true;
+        }
+
+        let mut settlement = None;
+        if let Some(s) = &settler {
+            if nothing_produced && !complete {
+                s.release().await;
+            } else {
+                settlement = s.commit(charge, outcome, estimated).await;
+            }
+        }
+        let logged_outcome = if nothing_produced && !complete {
+            "error"
+        } else {
+            outcome
+        };
+        ctx.log(logged_outcome, error_code, charge, estimated);
+
+        match (&end, send_error) {
+            (_, Some(err)) => {
+                let _ = tx.send(Ok(error_event(&err))).await;
+                let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+            }
+            (End::Finished, None) => {
+                let reason = finish.map(FinishReason::as_openai);
+                let last = chunk(
+                    &id,
+                    &ctx.model,
+                    created,
+                    ChunkDelta::default(),
+                    reason.or(Some("stop")),
+                );
+                let _ = tx.send(Ok(sse_data(&last))).await;
+                if ctx.include_usage {
+                    let mut u = ChatChunk {
+                        id: id.clone(),
+                        object: "chat.completion.chunk",
+                        created,
+                        model: ctx.model.clone(),
+                        choices: Vec::new(),
+                        usage: Some(UsageBody::from(&charge)),
+                        x_graphrt: None,
+                    };
+                    if let Some(avail) = settlement.and_then(|s| s.available_micro) {
+                        u.x_graphrt =
+                            Some(json!({ "balance_micro": avail, "request_id": ctx.request_id }));
+                    }
+                    let _ = tx.send(Ok(sse_data(&u))).await;
+                }
+                let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
+            }
+            (_, None) => {}
+        }
+    });
+
+    let body = Body::from_stream(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx)));
+    let mut res = Response::new(body);
+    *res.status_mut() = StatusCode::OK;
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/event-stream"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert(
+        HeaderName::from_static("x-accel-buffering"),
+        HeaderValue::from_static("no"),
+    );
+    res
+}
+
+fn error_event(err: &ApiError) -> Bytes {
+    sse_data(&err.body())
+}
