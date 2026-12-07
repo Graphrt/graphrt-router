@@ -10,7 +10,7 @@ pub enum ConfigError {
     #[error("{name} is not valid: {reason}")]
     Invalid { name: &'static str, reason: String },
     #[error(
-        "no router token configured: set ROUTER_SERVICE_TOKENS, or ROUTER_INSECURE_NO_AUTH=1 for local development"
+        "no router token configured: set ROUTER_SERVICE_TOKENS or ROUTER_COLLAB_URL, or ROUTER_INSECURE_NO_AUTH=1 for local development"
     )]
     NoAuth,
 }
@@ -63,6 +63,12 @@ pub struct Config {
     pub limits: Limits,
     pub routing: RoutingEnv,
     pub resilience: Resilience,
+    pub collab: Option<CollabConfig>,
+    pub rate: RateConfig,
+    /// Header that carries the client address, set by the edge (`cf-connecting-ip`). Only set
+    /// it when every request comes through an edge that overwrites it. Without it the peer
+    /// address is used.
+    pub client_ip_header: Option<String>,
 }
 
 /// When a provider is given up on, and what happens next.
@@ -104,6 +110,44 @@ pub struct JevEnv {
     pub excerpt_chars: usize,
 }
 
+/// Collab, which confirms account tokens (`GET /v1/me`). Without it only service tokens work.
+#[derive(Debug, Clone)]
+pub struct CollabConfig {
+    pub url: String,
+    pub timeout_ms: u64,
+    /// How long a confirmed token is remembered (never past its own expiry).
+    pub cache_secs: u64,
+    /// Longest token lifetime accepted; a longer one is refused even if collab accepts it.
+    pub max_token_secs: u64,
+}
+
+/// Token bucket sizes, per minute and burst. 0 per minute switches that limit off.
+#[derive(Debug, Clone, Copy)]
+pub struct RateConfig {
+    /// Per account, and per user named by a service caller.
+    pub account_per_min: u64,
+    pub account_burst: u64,
+    /// Per team named by a service caller (a team is many people, so more).
+    pub team_per_min: u64,
+    pub team_burst: u64,
+    /// Per client address, before any token is looked at.
+    pub ip_per_min: u64,
+    pub ip_burst: u64,
+}
+
+impl Default for RateConfig {
+    fn default() -> Self {
+        Self {
+            account_per_min: 120,
+            account_burst: 30,
+            team_per_min: 600,
+            team_burst: 100,
+            ip_per_min: 300,
+            ip_burst: 60,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct BillingConfig {
     pub url: String,
@@ -128,6 +172,8 @@ impl std::fmt::Debug for Config {
             .field("billing_url", &self.billing.as_ref().map(|b| &b.url))
             .field("limits", &self.limits)
             .field("routing_config", &self.routing.config_path)
+            .field("collab", &self.collab)
+            .field("rate", &self.rate)
             .field("jev", &self.routing.jev.as_ref().map(|j| &j.base_url))
             .finish()
     }
@@ -166,9 +212,27 @@ impl Config {
             .map(str::to_owned)
             .collect();
         let insecure_no_auth = flag(get("ROUTER_INSECURE_NO_AUTH"));
-        if service_tokens.is_empty() && !insecure_no_auth {
+        let collab = match get("ROUTER_COLLAB_URL").filter(|u| !u.trim().is_empty()) {
+            None => None,
+            Some(url) => Some(CollabConfig {
+                url,
+                timeout_ms: number(&get, "ROUTER_COLLAB_TIMEOUT_MS", 2_000_u64)?,
+                cache_secs: number(&get, "ROUTER_COLLAB_CACHE_SECS", 60_u64)?,
+                max_token_secs: number(&get, "ROUTER_COLLAB_MAX_TOKEN_SECS", 900_u64)?,
+            }),
+        };
+        if service_tokens.is_empty() && collab.is_none() && !insecure_no_auth {
             return Err(ConfigError::NoAuth);
         }
+        let dr = RateConfig::default();
+        let rate = RateConfig {
+            account_per_min: number(&get, "ROUTER_RATE_PER_MIN", dr.account_per_min)?,
+            account_burst: number(&get, "ROUTER_RATE_BURST", dr.account_burst)?,
+            team_per_min: number(&get, "ROUTER_TEAM_RATE_PER_MIN", dr.team_per_min)?,
+            team_burst: number(&get, "ROUTER_TEAM_RATE_BURST", dr.team_burst)?,
+            ip_per_min: number(&get, "ROUTER_IP_RATE_PER_MIN", dr.ip_per_min)?,
+            ip_burst: number(&get, "ROUTER_IP_RATE_BURST", dr.ip_burst)?,
+        };
         let d = Limits::default();
         let limits = Limits {
             max_body_bytes: number(&get, "ROUTER_MAX_BODY_BYTES", d.max_body_bytes)?,
@@ -290,6 +354,11 @@ impl Config {
             limits,
             routing,
             resilience,
+            collab,
+            rate,
+            client_ip_header: get("ROUTER_CLIENT_IP_HEADER")
+                .map(|h| h.trim().to_ascii_lowercase())
+                .filter(|h| !h.is_empty()),
         })
     }
 }
@@ -307,6 +376,30 @@ mod tests {
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
         move |k| map.get(k).cloned()
+    }
+
+    #[test]
+    fn collab_alone_is_enough_for_auth_and_rates_are_read() {
+        let c = Config::from_lookup(lookup(&[
+            ("ROUTER_COLLAB_URL", "https://collab.example"),
+            ("ROUTER_RATE_PER_MIN", "30"),
+            ("ROUTER_CLIENT_IP_HEADER", " CF-Connecting-IP "),
+        ]))
+        .expect("collab is an auth method");
+        assert_eq!(c.collab.as_ref().map(|c| c.max_token_secs), Some(900));
+        assert_eq!(c.rate.account_per_min, 30);
+        assert_eq!(c.rate.ip_per_min, 300);
+        assert_eq!(c.client_ip_header.as_deref(), Some("cf-connecting-ip"));
+        assert!(matches!(
+            Config::from_lookup(lookup(&[
+                ("ROUTER_COLLAB_URL", "https://c"),
+                ("ROUTER_RATE_PER_MIN", "many")
+            ])),
+            Err(ConfigError::Invalid {
+                name: "ROUTER_RATE_PER_MIN",
+                ..
+            })
+        ));
     }
 
     #[test]

@@ -20,11 +20,14 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("could not listen on {}", config.bind))?;
     tracing::info!(bind = %config.bind, "router listening");
-    axum::serve(listener, app)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
-        .context("server error")?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .with_graceful_shutdown(async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await
+    .context("server error")?;
     Ok(())
 }

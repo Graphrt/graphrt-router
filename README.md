@@ -11,6 +11,26 @@ It knows nothing about money. Whether a request is paid for is decided by a `Met
 - `BillingMeter` is a thin HTTP client for a billing service that implements
   [`docs/billing-contract.md`](docs/billing-contract.md). The billing service is not part of this repo.
 
+## Accounts and limits
+
+Two kinds of caller. A **service** sends a static token and names the owner and the actor itself. An
+**account** (Desktop, a browser) sends its collab access token. The router never holds collab's
+signing key: it is public and open source, and a key that could forge tokens for all of collab must not
+live in it. So the token is shown to collab (`GET /v1/me`), which answers with the account id and the role in
+each workspace. The answer is cached for at most `ROUTER_COLLAB_CACHE_SECS` and never past the token's own
+expiry; a refused token is remembered for 5 seconds; when collab cannot answer the request is a 503
+`identity_unavailable`, never a pass. A token that lives longer than `ROUTER_COLLAB_MAX_TOKEN_SECS` is refused.
+Moving to asymmetric tokens checked locally against a JWKS later means one new `AccountVerifier`.
+
+For an account caller the owner comes from collab, not from headers: `x-graphrt-user` may only be the
+caller's own id (else 403 `owner_mismatch`), `x-graphrt-actor` is ignored, and `x-graphrt-team` only works for a
+team where the account is operator or owner (viewer: 403 `viewer_cannot_call_models`, stranger: 404).
+
+Rate limits are token buckets in memory per process: per client address first (so junk tokens never reach
+collab), then per account, or per team for a service caller. 429 `rate_limit_exceeded` with `Retry-After`. The coarse
+per IP limit also belongs at the edge (Cloudflare). Not yet: a lower limit for trial accounts and a cap on
+concurrent streams (the router does not know whether a wallet is on trial).
+
 ## Status
 
 Phase 3: one provider (Anthropic) behind the `Provider` trait, a scriptable mock provider for
@@ -53,7 +73,13 @@ off (never use it on a public address).
 | Variable | Default | Meaning |
 |---|---|---|
 | `ROUTER_BIND` | `127.0.0.1:8080` | Listen address |
-| `ROUTER_SERVICE_TOKENS` | none | Bearer tokens that may call `/v1`. The router refuses to start with none unless `ROUTER_INSECURE_NO_AUTH=1` |
+| `ROUTER_SERVICE_TOKENS` | none | Static bearer tokens of services (a Studio server) that may call `/v1` and name the owner and actor in headers. The router refuses to start with no way to authenticate (this, `ROUTER_COLLAB_URL`) unless `ROUTER_INSECURE_NO_AUTH=1` |
+| `ROUTER_COLLAB_URL` | none | Collab base URL. Turns on **account tokens**: the router has a person's collab access token confirmed by `GET /v1/me` (cached, never past the token's expiry; fail closed). See "Accounts and limits" |
+| `ROUTER_COLLAB_TIMEOUT_MS`, `ROUTER_COLLAB_CACHE_SECS`, `ROUTER_COLLAB_MAX_TOKEN_SECS` | 2000, 60, 900 | Wait for collab, how long a confirmed token is remembered, longest token lifetime accepted |
+| `ROUTER_RATE_PER_MIN`, `ROUTER_RATE_BURST` | 120, 30 | Token bucket per account (and per user named by a service). 0 per minute = off |
+| `ROUTER_TEAM_RATE_PER_MIN`, `ROUTER_TEAM_RATE_BURST` | 600, 100 | Per team named by a service caller |
+| `ROUTER_IP_RATE_PER_MIN`, `ROUTER_IP_RATE_BURST` | 300, 60 | Per client address, checked before any token |
+| `ROUTER_CLIENT_IP_HEADER` | none | Header the edge sets with the client address (`cf-connecting-ip`). Set it only when every request comes through an edge that overwrites it; otherwise the peer address is used |
 | `ANTHROPIC_API_KEY` | none | Provider key. Without it only requests that bring their own key work |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | |
 | `ROUTER_ENABLE_MOCK` | off | Serve `mock-*` models |

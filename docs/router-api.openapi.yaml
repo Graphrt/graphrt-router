@@ -5,6 +5,15 @@ info:
   description: >
     OpenAI compatible chat completions with owner headers and credit errors.
     Text only for now: tools and images answer 400.
+
+
+    Two kinds of caller. A **service** (a Studio server) sends one of the static router tokens and
+    names the owner and the actor in headers. An **account** (Desktop, a browser) sends its collab
+    access token (`gca1...`, 10 minutes); the router has it confirmed by collab and takes the account
+    id and the team roles from there, never from headers. For an account, `x-graphrt-user` may only
+    be its own id, `x-graphrt-actor` is ignored, and `x-graphrt-team` is accepted only for a team where
+    the account is operator or owner (a viewer gets 403 `viewer_cannot_call_models`, a stranger 404
+    `team_not_found`). If collab cannot answer, the answer is 503 `identity_unavailable`, never a pass.
 paths:
   /healthz:
     get:
@@ -17,6 +26,7 @@ paths:
       summary: Chat completion, optionally streamed (server sent events)
       security:
         - routerToken: []
+        - accountToken: []
       parameters:
         - { name: x-graphrt-team, in: header, schema: { type: string }, description: 'Team workspace id (ws_...). Charge the team wallet. Needs x-graphrt-actor.' }
         - { name: x-graphrt-actor, in: header, schema: { type: string }, description: Account id of the member that caused the request }
@@ -53,7 +63,17 @@ paths:
             text/event-stream:
               schema: { type: string }
         '400': { $ref: '#/components/responses/Error' }
-        '401': { $ref: '#/components/responses/Error' }
+        '401':
+          description: Missing, bad, expired or too long lived token (invalid_token)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '403':
+          description: >
+            owner_mismatch (an account named another account as owner) or viewer_cannot_call_models
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '402':
           description: insufficient_credit, trial_hold_limit_exceeded or confirm_required
           content:
@@ -61,10 +81,19 @@ paths:
               schema: { $ref: '#/components/schemas/PaymentRequired' }
         '404': { $ref: '#/components/responses/Error' }
         '413': { $ref: '#/components/responses/Error' }
-        '429': { $ref: '#/components/responses/Error' }
+        '429':
+          description: >
+            rate_limit_exceeded, with Retry-After. Limits are token buckets per client address
+            (before the token is looked at), per account, and per team for a service caller.
+          headers:
+            Retry-After: { schema: { type: integer } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
         '502': { $ref: '#/components/responses/Error' }
         '503':
           description: >
+            identity_unavailable (collab could not confirm the account),
             billing_unavailable (no credit service), or provider_unavailable with Retry-After when
             the provider failed repeatedly and is paused for a moment (circuit breaker open).
           content:
@@ -75,6 +104,14 @@ components:
     routerToken:
       type: http
       scheme: bearer
+      description: A static service token from ROUTER_SERVICE_TOKENS.
+    accountToken:
+      type: http
+      scheme: bearer
+      bearerFormat: collab access token
+      description: >
+        The signed in account's collab access token (gca1.<payload>.<mac>, valid 10 minutes,
+        accepted only when it lives 900 seconds or less). Confirmed by collab, GET /v1/me.
   responses:
     Error:
       description: Error

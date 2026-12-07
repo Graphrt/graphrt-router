@@ -2,6 +2,7 @@
 //! providers, with usage metering behind the `Meter` trait.
 
 pub mod app;
+pub mod auth;
 pub mod config;
 pub mod error;
 pub mod estimate;
@@ -10,6 +11,7 @@ pub mod meter;
 pub mod normalize;
 pub mod openai;
 pub mod provider;
+pub mod ratelimit;
 pub mod routing;
 
 use std::sync::Arc;
@@ -60,8 +62,28 @@ pub fn build_state(config: &Config) -> anyhow::Result<app::AppState> {
             Arc::new(BillingMeter::new(settings).context("could not build the billing client")?)
         }
     };
+    let accounts: Option<Arc<dyn auth::AccountVerifier>> = match &config.collab {
+        None => None,
+        Some(c) => {
+            let http = auth::CollabVerifier::new(
+                &c.url,
+                std::time::Duration::from_millis(c.timeout_ms),
+                std::time::Duration::from_secs(c.max_token_secs),
+            )
+            .context("could not build the collab client")?;
+            Some(Arc::new(auth::CachedVerifier::new(
+                http,
+                std::time::Duration::from_secs(c.cache_secs),
+                std::time::Duration::from_secs(5),
+            )))
+        }
+    };
     let r = config.resilience;
-    let state = app::AppState::new(registry, meter, config).with_resilience(
+    let mut state = app::AppState::new(registry, meter, config);
+    if let Some(verifier) = accounts {
+        state = state.with_accounts(verifier);
+    }
+    let state = state.with_resilience(
         BreakerSettings {
             failure_threshold: r.breaker_failures,
             window: std::time::Duration::from_secs(r.breaker_window_secs),

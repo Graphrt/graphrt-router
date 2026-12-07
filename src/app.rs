@@ -4,6 +4,7 @@
 //! call the provider -> commit real usage (or release when nothing was produced).
 
 use std::convert::Infallible;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -11,7 +12,7 @@ use axum::Json;
 use axum::Router;
 use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{DefaultBodyLimit, FromRequest, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, FromRequest, Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -23,6 +24,7 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+use crate::auth::{AccountVerifier, AuthError, Caller, TeamRole};
 use crate::config::{Config, Limits};
 use crate::error::ApiError;
 use crate::estimate;
@@ -42,6 +44,7 @@ use crate::provider::{
     Credentials, EventStream, FinishReason, NormalizedRequest, NormalizedResponse, ProviderError,
     Registry, Role, StreamEvent, Usage,
 };
+use crate::ratelimit::RateLimiter;
 use crate::routing::check::simple_check;
 use crate::routing::config::valid_hint;
 use crate::routing::jev::MAX_EXCERPT_CHARS;
@@ -73,6 +76,11 @@ pub struct AppState {
     planner: Option<Arc<Planner>>,
     health: Arc<Health>,
     fallback: FallbackSettings,
+    verifier: Option<Arc<dyn AccountVerifier>>,
+    account_limit: Arc<RateLimiter>,
+    team_limit: Arc<RateLimiter>,
+    ip_limit: Arc<RateLimiter>,
+    client_ip_header: Option<Arc<str>>,
 }
 
 impl AppState {
@@ -86,7 +94,28 @@ impl AppState {
             planner: None,
             health: Arc::new(Health::default()),
             fallback: FallbackSettings::default(),
+            verifier: None,
+            account_limit: Arc::new(RateLimiter::new(
+                config.rate.account_per_min,
+                config.rate.account_burst,
+            )),
+            team_limit: Arc::new(RateLimiter::new(
+                config.rate.team_per_min,
+                config.rate.team_burst,
+            )),
+            ip_limit: Arc::new(RateLimiter::new(
+                config.rate.ip_per_min,
+                config.rate.ip_burst,
+            )),
+            client_ip_header: config.client_ip_header.as_deref().map(Arc::from),
         }
+    }
+
+    /// Accept account (collab) tokens, confirmed by this verifier.
+    #[must_use]
+    pub fn with_accounts(mut self, verifier: Arc<dyn AccountVerifier>) -> Self {
+        self.verifier = Some(verifier);
+        self
     }
 
     /// Circuit breaker and fallback settings (the defaults are fine for most).
@@ -117,7 +146,7 @@ pub fn app(state: AppState) -> Router {
     let limit = state.limits.max_body_bytes;
     let v1 = Router::new()
         .route("/chat/completions", post(chat_completions))
-        .route_layer(middleware::from_fn_with_state(state.clone(), require_token));
+        .route_layer(middleware::from_fn_with_state(state.clone(), guard));
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .nest("/v1", v1)
@@ -136,29 +165,112 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-async fn require_token(
+/// The address a request comes from: the edge's header when configured, else the peer.
+fn client_ip(state: &AppState, req: &Request) -> String {
+    if let Some(name) = &state.client_ip_header {
+        return req
+            .headers()
+            .get(name.as_ref())
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map_or_else(|| "unknown".to_owned(), |v| v.trim().to_owned());
+    }
+    req.extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map_or_else(|| "unknown".to_owned(), |c| c.0.ip().to_string())
+}
+
+fn rate_limited(wait: Duration) -> ApiError {
+    let secs = wait.as_secs().max(1);
+    ApiError::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        "rate_limit_error",
+        "rate_limit_exceeded",
+        "too many requests, slow down and try again shortly",
+    )
+    .with_retry_after(Some(secs))
+}
+
+fn auth_error(err: AuthError) -> ApiError {
+    match err {
+        AuthError::Unauthorized(reason) => ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+            "invalid_token",
+            format!("the account token is not accepted ({reason}); sign in again"),
+        ),
+        // Fail closed: when collab cannot confirm the token nobody gets in.
+        AuthError::Unavailable => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "identity_unavailable",
+            "the sign in service cannot confirm your account right now, try again shortly",
+        ),
+    }
+}
+
+/// The guard in front of `/v1`: limit by address, then work out who is calling, then limit
+/// by account (or by team for a service caller). A service token is checked first, then an
+/// account token with collab.
+async fn guard(
     State(state): State<AppState>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
-    if state.insecure_no_auth {
-        return Ok(next.run(req).await);
-    }
+    // Cheap and before anything else: junk from one address must not reach collab.
+    state
+        .ip_limit
+        .check(&client_ip(&state, &req))
+        .map_err(rate_limited)?;
+
     let presented = req
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("");
-    let mut ok = false;
+        .map(str::trim)
+        .unwrap_or("")
+        .to_owned();
+
+    if state.insecure_no_auth {
+        req.extensions_mut().insert(Caller::Service);
+        return Ok(next.run(req).await);
+    }
+    if presented.is_empty() {
+        return Err(ApiError::unauthorized());
+    }
+    let mut service = false;
     for token in state.tokens.iter() {
-        ok |= constant_time_eq(token.as_bytes(), presented.as_bytes());
+        service |= constant_time_eq(token.as_bytes(), presented.as_bytes());
     }
-    if ok && !presented.is_empty() {
-        Ok(next.run(req).await)
-    } else {
-        Err(ApiError::unauthorized())
+    if service {
+        // The service names who it speaks for; limit that principal, not the shared token.
+        let key = header_str(req.headers(), HEADER_TEAM)
+            .map(|t| (true, format!("team:{t}")))
+            .or_else(|| {
+                header_str(req.headers(), HEADER_USER).map(|u| (false, format!("acct:{u}")))
+            });
+        if let Some((is_team, key)) = key {
+            let limiter = if is_team {
+                &state.team_limit
+            } else {
+                &state.account_limit
+            };
+            limiter.check(&key).map_err(rate_limited)?;
+        }
+        req.extensions_mut().insert(Caller::Service);
+        return Ok(next.run(req).await);
     }
+    let Some(verifier) = &state.verifier else {
+        return Err(ApiError::unauthorized());
+    };
+    let identity = verifier.verify(&presented).await.map_err(auth_error)?;
+    state
+        .account_limit
+        .check(&format!("acct:{}", identity.account_id))
+        .map_err(rate_limited)?;
+    req.extensions_mut().insert(Caller::Account(identity));
+    Ok(next.run(req).await)
 }
 
 struct ApiJson<T>(T);
@@ -211,7 +323,78 @@ fn request_id(headers: &HeaderMap) -> String {
         .map_or_else(|| format!("req_{}", Uuid::new_v4().simple()), str::to_owned)
 }
 
-fn principal(headers: &HeaderMap, meter_charges: bool) -> Result<Option<Principal>, ApiError> {
+/// Who is charged and who caused the request. A service names both in headers (it is
+/// trusted to). An account caller is never believed about itself: the account id and the role
+/// come from collab, a team header is only accepted for a team the account belongs to, and
+/// only as operator or owner (a viewer does not call models).
+fn principal(
+    headers: &HeaderMap,
+    caller: &Caller,
+    meter_charges: bool,
+) -> Result<Option<Principal>, ApiError> {
+    match caller {
+        Caller::Service => service_principal(headers, meter_charges),
+        Caller::Account(who) => account_principal(headers, who, meter_charges),
+    }
+}
+
+fn account_principal(
+    headers: &HeaderMap,
+    who: &crate::auth::Identity,
+    meter_charges: bool,
+) -> Result<Option<Principal>, ApiError> {
+    let team = header_str(headers, HEADER_TEAM);
+    let user = header_str(headers, HEADER_USER);
+    if user.is_some_and(|u| u != who.account_id) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "owner_mismatch",
+            "you can only spend your own credit",
+        ));
+    }
+    if let Some(team) = team {
+        if user.is_some() {
+            return Err(ApiError::invalid_request(
+                "ambiguous_owner",
+                "send either x-graphrt-team or x-graphrt-user, not both",
+            ));
+        }
+        return match who.role_in(team) {
+            None => Err(ApiError::new(
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                "team_not_found",
+                "team not found",
+            )),
+            Some(TeamRole::Viewer) => Err(ApiError::new(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "viewer_cannot_call_models",
+                "a viewer of the team cannot use its credit; ask a team owner for the operator role",
+            )),
+            Some(_) => Ok(Some(Principal {
+                kind: OwnerKind::Team,
+                owner_ref: team.to_owned(),
+                actor: who.account_id.clone(),
+            })),
+        };
+    }
+    if meter_charges {
+        Ok(Some(Principal {
+            kind: OwnerKind::User,
+            owner_ref: who.account_id.clone(),
+            actor: who.account_id.clone(),
+        }))
+    } else {
+        Ok(None)
+    }
+}
+
+fn service_principal(
+    headers: &HeaderMap,
+    meter_charges: bool,
+) -> Result<Option<Principal>, ApiError> {
     let team = header_str(headers, HEADER_TEAM);
     let user = header_str(headers, HEADER_USER);
     let actor = header_str(headers, HEADER_ACTOR);
@@ -562,6 +745,7 @@ fn candidates(registry: &Registry, target: &Target) -> Vec<Candidate> {
 
 async fn chat_completions(
     State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
     headers: HeaderMap,
     ApiJson(req): ApiJson<ChatRequest>,
 ) -> Result<Response, ApiError> {
@@ -636,7 +820,7 @@ async fn chat_completions(
 
     // A request with its own provider key is not charged, so it needs no owner.
     let charged = state.meter.charges() && !byok;
-    let principal = principal(&headers, charged).map_err(|e| ctx.fail(e))?;
+    let principal = principal(&headers, &caller, charged).map_err(|e| ctx.fail(e))?;
     ctx.principal.clone_from(&principal);
     let mut norm = normalize(req, &state.limits).map_err(|e| ctx.fail(e))?;
 

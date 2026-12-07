@@ -53,6 +53,164 @@ paths:
               schema: { $ref: '#/components/schemas/Committed' }
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
+  /v1/trial/budget:
+    get:
+      summary: Where today's free credit claim budget stands (service token)
+      responses:
+        '200':
+          description: Budget of the current day (Asia/Jakarta), counted as exposure
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  day: { type: string, format: date }
+                  budget_micro: { type: integer, format: int64 }
+                  reserved_micro: { type: integer, format: int64 }
+                  claims: { type: integer }
+                  exposure_per_claim_micro: { type: integer, format: int64 }
+                  resets_at: { type: string, format: date-time }
+  /v1/admin/reconcile-topups:
+    post:
+      summary: Compare top ups with the payment gateway now (service token)
+      responses:
+        '200':
+          description: What was fixed and what does not add up
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReconcileReport' }
+        '503': { $ref: '#/components/responses/Error' }
+  /v1/me/wallets:
+    get:
+      summary: The wallets the signed in account may see (account token)
+      security: [{ accountToken: [] }]
+      responses:
+        '200':
+          description: >
+            The personal wallet and each team wallet with the role. A viewer sees the team but
+            no balance. A team that has no wallet yet is listed with wallet_id null.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MyWallets' }
+        '401': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /v1/teams/{id}/policy:
+    parameters:
+      - { name: id, in: path, required: true, schema: { type: string }, description: Team workspace id (ws_...) }
+    get:
+      summary: Policy of a team wallet (team owner)
+      security: [{ accountToken: [] }]
+      responses:
+        '200': { description: The policy, content: { application/json: { schema: { $ref: '#/components/schemas/Policy' } } } }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+    put:
+      summary: Set the monthly cap per member and the low balance level (team owner). Audited.
+      security: [{ accountToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                member_monthly_cap_credits: { type: integer, format: int64, nullable: true }
+                low_balance_threshold_credits: { type: integer, format: int64, nullable: true }
+                notify_emails: { type: array, items: { type: string } }
+      responses:
+        '200': { description: The policy now in force, content: { application/json: { schema: { $ref: '#/components/schemas/Policy' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/transfers:
+    post:
+      summary: Move paid credit from the caller's personal wallet to a team they own (one way)
+      security: [{ accountToken: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [team_id, amount_credits]
+              properties:
+                team_id: { type: string }
+                amount_credits: { type: integer, format: int64 }
+      responses:
+        '200': { description: Moved }
+        '402': { description: Not enough paid credit, content: { application/json: { schema: { $ref: '#/components/schemas/PaymentRequired' } } } }
+        '403': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+  /v1/trial/claim:
+    post:
+      summary: Claim the free credit (account token, verified email)
+      security: [{ accountToken: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [device_id]
+              properties:
+                device_id: { type: string, minLength: 16, maxLength: 128, description: Random id kept in the app keychain }
+      responses:
+        '200': { description: The wallet with its trial balance }
+        '403': { description: trial_email_required or trial_email_not_allowed, content: { application/json: { schema: { $ref: '#/components/schemas/TrialRefused' } } } }
+        '409': { description: trial_already_granted, trial_email_already_claimed or trial_device_already_claimed, content: { application/json: { schema: { $ref: '#/components/schemas/TrialRefused' } } } }
+        '429': { description: trial_ip_limit, trial_budget_exhausted (with resets_at) or rate_limited, content: { application/json: { schema: { $ref: '#/components/schemas/TrialRefused' } } } }
+        '503': { description: trial_paused (with resets_at) or not_configured, content: { application/json: { schema: { $ref: '#/components/schemas/TrialRefused' } } } }
+  /v1/topups:
+    post:
+      summary: Start a top up at the payment gateway (Xendit Payments API v3, api-version 2024-11-11)
+      security: [{ accountToken: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [wallet, amount_idr, channel_code]
+              properties:
+                wallet: { type: string, enum: [personal, team] }
+                team_id: { type: string, description: Required for a team wallet. Only the team owner may. }
+                amount_idr: { type: integer, minimum: 50000, description: Whole rupiah = credits that arrive }
+                channel_code:
+                  type: string
+                  enum: [QRIS, BCA_VIRTUAL_ACCOUNT, BNI_VIRTUAL_ACCOUNT, BRI_VIRTUAL_ACCOUNT, MANDIRI_VIRTUAL_ACCOUNT, PERMATA_VIRTUAL_ACCOUNT, OVO, DANA, SHOPEEPAY, LINKAJA]
+                return_url: { type: string, description: E-wallet only, https, allow listed host }
+                mobile_number: { type: string, description: OVO only, +62... }
+      responses:
+        '201': { description: Pending top up, content: { application/json: { schema: { $ref: '#/components/schemas/Topup' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { $ref: '#/components/responses/Error' }
+        '409': { $ref: '#/components/responses/Error' }
+        '502': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+  /v1/topups/{id}:
+    get:
+      summary: One top up. While pending, the gateway is asked first.
+      security: [{ accountToken: [] }]
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: The top up, content: { application/json: { schema: { $ref: '#/components/schemas/Topup' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+  /webhooks/xendit:
+    post:
+      summary: Xendit payment events. The body is a pointer; the payment is read back from Xendit.
+      security: [{ xenditCallbackToken: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, description: 'Xendit Payments API webhook (event, data.payment_request_id, data.reference_id)' }
+      responses:
+        '200': { description: Handled, or not ours (retrying cannot help) }
+        '401': { $ref: '#/components/responses/Error' }
+        '503': { description: Could not confirm with Xendit, deliver again }
   /v1/holds/{id}/release:
     post:
       summary: Give the whole hold back (the provider failed before any token)
@@ -77,6 +235,19 @@ components:
     serviceToken:
       type: http
       scheme: bearer
+      description: The router's static token. Used by the router's calls.
+    accountToken:
+      type: http
+      scheme: bearer
+      bearerFormat: collab access token
+      description: >
+        The person's collab access token. Billing has collab confirm it (GET /v1/me) and does not
+        hold collab's signing key; if collab cannot answer the call is 503 identity_unavailable.
+    xenditCallbackToken:
+      type: apiKey
+      in: header
+      name: x-callback-token
+      description: The webhook verification token of the Xendit dashboard (XENDIT_CALLBACK_TOKEN).
   parameters:
     IdempotencyKey:
       name: Idempotency-Key
@@ -96,6 +267,76 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
   schemas:
+    MyWallets:
+      type: object
+      properties:
+        account_id: { type: string }
+        wallets:
+          type: array
+          items:
+            type: object
+            properties:
+              kind: { type: string, enum: [user, team] }
+              owner_ref: { type: string }
+              role: { type: string, enum: [viewer, operator, owner], nullable: true }
+              wallet_id: { type: string, format: uuid, nullable: true }
+              balance: { type: object, nullable: true, description: Hidden from viewers }
+              can_use: { type: boolean }
+              can_top_up: { type: boolean }
+              low_balance: { type: boolean }
+    Policy:
+      type: object
+      properties:
+        team_id: { type: string }
+        member_monthly_cap_micro: { type: integer, format: int64, nullable: true }
+        low_balance_threshold_micro: { type: integer, format: int64, nullable: true }
+        notify_emails: { type: array, items: { type: string } }
+    TrialRefused:
+      type: object
+      properties:
+        error:
+          type: object
+          properties:
+            code: { type: string, enum: [trial_email_required, trial_email_not_allowed, trial_email_already_claimed, trial_device_already_claimed, trial_already_granted, trial_ip_limit, trial_budget_exhausted, trial_paused, rate_limited, client_ip_unknown] }
+            message: { type: string }
+            message_id: { type: string, description: The same message in Indonesian, for the app to show }
+            resets_at: { type: string, format: date-time, description: For trial_budget_exhausted and trial_paused }
+    Topup:
+      type: object
+      properties:
+        topup_id: { type: string, format: uuid }
+        wallet_id: { type: string, format: uuid }
+        status: { type: string, enum: [pending, paid, expired, failed, mismatch] }
+        channel_code: { type: string }
+        amount_idr: { type: integer, format: int64, description: Credits that arrive }
+        fee_idr: { type: integer, format: int64, description: Fixed gateway fee added to the bill (virtual account) }
+        total_idr: { type: integer, format: int64, description: What the payer pays }
+        expires_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        paid_at: { type: string, format: date-time, nullable: true }
+        actions:
+          type: array
+          items:
+            type: object
+            properties:
+              descriptor: { type: string, description: 'QR_STRING, VIRTUAL_ACCOUNT_NUMBER, WEB_URL or DEEPLINK_URL' }
+              value: { type: string }
+    ReconcileReport:
+      type: object
+      properties:
+        pending_checked: { type: integer }
+        credited_late: { type: integer }
+        expired: { type: integer }
+        failed: { type: integer }
+        gateway_settled_seen: { type: integer }
+        findings:
+          type: array
+          items:
+            type: object
+            properties:
+              kind: { type: string, enum: [unknown_payment, paid_not_credited, credited_not_at_gateway, amount_mismatch, ledger_mismatch, settle_failed, gateway_mismatch] }
+              reference: { type: string }
+              detail: { type: string }
     Error:
       type: object
       required: [error]
@@ -114,7 +355,7 @@ components:
           type: object
           required: [code, message, requested_micro, resumable]
           properties:
-            code: { type: string, enum: [insufficient_credit, trial_hold_limit_exceeded] }
+            code: { type: string, enum: [insufficient_credit, trial_hold_limit_exceeded, member_cap_exceeded] }
             message: { type: string }
             requested_micro: { type: integer, format: int64 }
             available_micro: { type: integer, format: int64, description: Only for insufficient_credit }
