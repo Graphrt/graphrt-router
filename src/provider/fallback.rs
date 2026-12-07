@@ -297,7 +297,10 @@ async fn prime(mut stream: EventStream, timeout: Duration) -> Result<EventStream
             None => return Err(ProviderError::Unavailable("stream")),
             Some(Err(e)) => return Err(e),
             Some(Ok(event)) => {
-                let started = matches!(event, StreamEvent::Delta(_) | StreamEvent::Finish(_));
+                let started = matches!(
+                    event,
+                    StreamEvent::Delta(_) | StreamEvent::ToolCall(_) | StreamEvent::Finish(_)
+                );
                 held.push(Ok(event));
                 if started {
                     break;
@@ -320,14 +323,14 @@ mod tests {
         NormalizedRequest {
             model: "a-main".into(),
             system: None,
-            messages: vec![NormMessage {
-                role: Role::User,
-                text: "hi".into(),
-            }],
+            messages: vec![NormMessage::text(Role::User, "hi")],
             max_tokens: 10,
             temperature: None,
             top_p: None,
             stop: Vec::new(),
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: None,
         }
     }
 
@@ -642,6 +645,7 @@ mod tests {
             kinds.push(match ev {
                 StreamEvent::Usage(_) => "usage",
                 StreamEvent::Delta(_) => "delta",
+                StreamEvent::ToolCall(_) => "tool_call",
                 StreamEvent::Finish(_) => "finish",
             });
         }

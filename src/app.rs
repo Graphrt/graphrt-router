@@ -36,7 +36,7 @@ use crate::meter::{
 use crate::normalize::normalize;
 use crate::openai::{
     AssistantMessage, ChatChunk, ChatCompletion, ChatRequest, Choice, ChunkChoice, ChunkDelta,
-    UsageBody,
+    FunctionChunk, FunctionOut, ToolCallChunk, ToolCallOut, UsageBody,
 };
 use crate::provider::breaker::{BreakerSettings, CircuitBreaker, Health};
 use crate::provider::fallback::{self, Candidate, FallbackSettings, Served, is_provider_failure};
@@ -694,7 +694,7 @@ fn route_context(headers: &HeaderMap, norm: &NormalizedRequest, wants_json: bool
         .messages
         .iter()
         .rev()
-        .find(|m| m.role == Role::User)
+        .find(|m| m.role == Role::User && !m.text.is_empty())
         .map(|m| m.text.chars().take(MAX_EXCERPT_CHARS).collect())
         .unwrap_or_default();
     RouteContext {
@@ -912,7 +912,9 @@ fn answer_usage(resp: &NormalizedResponse, norm: &NormalizedRequest) -> (Usage, 
         (
             Usage {
                 input: estimate::input_tokens(norm),
-                output: estimate::text_tokens(chars(&resp.text)),
+                output: estimate::text_tokens(
+                    chars(&resp.text).saturating_add(call_chars(&resp.tool_calls)),
+                ),
                 ..Usage::default()
             },
             true,
@@ -920,6 +922,14 @@ fn answer_usage(resp: &NormalizedResponse, norm: &NormalizedRequest) -> (Usage, 
     } else {
         (resp.usage, false)
     }
+}
+
+/// Characters of the tool calls of an answer, for the router's own token count.
+fn call_chars(calls: &[crate::provider::ToolCall]) -> u64 {
+    calls
+        .iter()
+        .map(|c| chars(&c.name).saturating_add(chars(&c.arguments)))
+        .fold(0, u64::saturating_add)
 }
 
 /// A reservation made for one call, with what it takes to settle it.
@@ -1169,7 +1179,24 @@ async fn execute(
                         index: 0,
                         message: AssistantMessage {
                             role: "assistant",
-                            content: resp.text,
+                            // `null` when the answer is only tool calls, as OpenAI does.
+                            content: if resp.text.is_empty() && !resp.tool_calls.is_empty() {
+                                None
+                            } else {
+                                Some(resp.text)
+                            },
+                            tool_calls: resp
+                                .tool_calls
+                                .into_iter()
+                                .map(|c| ToolCallOut {
+                                    id: c.id,
+                                    kind: "function",
+                                    function: FunctionOut {
+                                        name: c.name,
+                                        arguments: c.arguments,
+                                    },
+                                })
+                                .collect(),
                         },
                         finish_reason: resp.finish.as_openai(),
                     }],
@@ -1254,6 +1281,9 @@ fn chunk(
     }
 }
 
+/// More calls than this in one answer are not tracked for the `{}` fix up. No model makes that many.
+const MAX_STREAMED_CALLS: usize = 256;
+
 /// How a stream ended, for settling.
 enum End {
     Finished,
@@ -1280,6 +1310,9 @@ fn stream_response(
         let mut usage = Usage::default();
         let mut delivered_chars: u64 = 0;
         let mut finish: Option<FinishReason> = None;
+        // Per tool call: did any argument text arrive? A call without any gets `{}` at the end,
+        // because a client parses the arguments as JSON.
+        let mut arguments_seen: Vec<bool> = Vec::new();
 
         let first = chunk(
             &id,
@@ -1288,6 +1321,7 @@ fn stream_response(
             ChunkDelta {
                 role: Some("assistant"),
                 content: None,
+                tool_calls: None,
             },
             None,
         );
@@ -1311,7 +1345,33 @@ fn stream_response(
                         None => break if finish.is_some() { End::Finished } else { End::Truncated },
                         Some(Ok(StreamEvent::Delta(text))) => {
                             delivered_chars = delivered_chars.saturating_add(chars(&text));
-                            let c = chunk(&id, &ctx.model, created, ChunkDelta { role: None, content: Some(text) }, None);
+                            let c = chunk(&id, &ctx.model, created, ChunkDelta { role: None, content: Some(text), tool_calls: None }, None);
+                            if tx.send(Ok(sse_data(&c))).await.is_err() {
+                                break End::ClientGone;
+                            }
+                        }
+                        Some(Ok(StreamEvent::ToolCall(piece))) => {
+                            delivered_chars = delivered_chars
+                                .saturating_add(chars(&piece.arguments))
+                                .saturating_add(piece.name.as_deref().map_or(0, chars));
+                            let idx = usize::try_from(piece.index).unwrap_or(usize::MAX);
+                            if idx < MAX_STREAMED_CALLS {
+                                if arguments_seen.len() <= idx {
+                                    arguments_seen.resize(idx + 1, false);
+                                }
+                                arguments_seen[idx] |= !piece.arguments.is_empty();
+                            }
+                            let delta = ChunkDelta {
+                                role: None,
+                                content: None,
+                                tool_calls: Some(vec![ToolCallChunk {
+                                    index: piece.index,
+                                    kind: piece.id.is_some().then_some("function"),
+                                    id: piece.id,
+                                    function: FunctionChunk { name: piece.name, arguments: piece.arguments },
+                                }]),
+                            };
+                            let c = chunk(&id, &ctx.model, created, delta, None);
                             if tx.send(Ok(sse_data(&c))).await.is_err() {
                                 break End::ClientGone;
                             }
@@ -1409,6 +1469,33 @@ fn stream_response(
                 let _ = tx.send(Ok(Bytes::from_static(b"data: [DONE]\n\n"))).await;
             }
             (End::Finished, None) => {
+                for (i, seen) in arguments_seen.iter().enumerate() {
+                    if !seen {
+                        let delta = ChunkDelta {
+                            role: None,
+                            content: None,
+                            tool_calls: Some(vec![ToolCallChunk {
+                                index: u32::try_from(i).unwrap_or(u32::MAX),
+                                id: None,
+                                kind: None,
+                                function: FunctionChunk {
+                                    name: None,
+                                    arguments: "{}".into(),
+                                },
+                            }]),
+                        };
+                        let _ = tx
+                            .send(Ok(sse_data(&chunk(&id, &ctx.model, created, delta, None))))
+                            .await;
+                    }
+                }
+                // A server that streamed calls but says "stop" still ended on tool calls.
+                let finish = match finish {
+                    Some(FinishReason::Stop) | None if !arguments_seen.is_empty() => {
+                        Some(FinishReason::ToolCalls)
+                    }
+                    other => other,
+                };
                 let reason = finish.map(FinishReason::as_openai);
                 let last = chunk(
                     &id,

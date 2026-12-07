@@ -139,7 +139,7 @@ async fn bad_requests_get_clear_codes() {
             "model_not_found",
         ),
         (
-            chat_request(json!({"tools": []})),
+            chat_request(json!({"functions": []})),
             400,
             "unsupported_feature",
         ),

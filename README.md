@@ -49,8 +49,10 @@ Phase 7: OpenAI and Gemini behind the same `Provider` trait, a circuit breaker p
 fallback between providers for a routed request (price locked per tier). See
 [`docs/fallback.md`](docs/fallback.md).
 
-Not there yet: tool calling (answered with 400), images, rate limits, real accounts and JWT (a
-static service token guards the API for now).
+Tool calls (phase 8b): `tools`, `tool_choice`, `parallel_tool_calls`, assistant `tool_calls`, `role: tool`
+messages, streamed or not, through Anthropic, OpenAI and Gemini. See [`docs/tools.md`](docs/tools.md).
+
+Not there yet: images (answered with 400) and a lower limit for trial accounts.
 
 ## Run it
 
