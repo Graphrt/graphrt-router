@@ -28,6 +28,12 @@ pub fn simple_check(resp: &NormalizedResponse, wants_json: bool) -> Option<Check
     if resp.finish == FinishReason::ContentFilter {
         return Some(CheckFailure::Refused);
     }
+    // An answer that is tool calls is a whole answer: no text is expected, and the client
+    // (not the router) runs the tools. It is never redone one tier up, so a tool the model
+    // asked for is asked for once.
+    if !resp.tool_calls.is_empty() {
+        return None;
+    }
     if resp.text.trim().is_empty() {
         return Some(CheckFailure::Empty);
     }
@@ -58,9 +64,26 @@ mod tests {
             id: "x".into(),
             model: "m".into(),
             text: text.into(),
+            tool_calls: Vec::new(),
             finish,
             usage: Usage::default(),
         }
+    }
+
+    #[test]
+    fn tool_calls_are_a_whole_answer_even_without_text_or_json() {
+        use crate::provider::ToolCall;
+        let mut r = resp("", FinishReason::ToolCalls);
+        r.tool_calls.push(ToolCall {
+            id: "c".into(),
+            name: "f".into(),
+            arguments: "{}".into(),
+        });
+        assert_eq!(simple_check(&r, false), None);
+        assert_eq!(simple_check(&r, true), None);
+        // A refusal is still a refusal.
+        r.finish = FinishReason::ContentFilter;
+        assert_eq!(simple_check(&r, false), Some(CheckFailure::Refused));
     }
 
     #[test]

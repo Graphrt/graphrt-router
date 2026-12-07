@@ -9,10 +9,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::sse::SseDecoder;
-use super::stream::{error_for_status, retry_after, spawn_stream, transport_error};
+use super::stream::{ToolIndexer, error_for_status, retry_after, spawn_stream, transport_error};
 use super::{
-    Credentials, EventStream, FinishReason, NormalizedRequest, NormalizedResponse, Provider,
-    ProviderError, StreamEvent, Usage,
+    Credentials, EventStream, FinishReason, NormMessage, NormalizedRequest, NormalizedResponse,
+    Provider, ProviderError, StreamEvent, ToolCall, ToolCallDelta, ToolChoice, Usage,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com";
@@ -85,16 +85,44 @@ fn is_reasoning_model(model: &str) -> bool {
         .any(|p| model.starts_with(p))
 }
 
+/// One normalized message as OpenAI messages. Tool results are their own `tool` messages,
+/// ahead of the user's text; an assistant message with calls has `content: null` when it
+/// said nothing (the shape OpenAI itself returns).
+fn push_message(out: &mut Vec<Value>, m: &NormMessage) {
+    for r in &m.tool_results {
+        out.push(json!({ "role": "tool", "tool_call_id": r.call_id, "content": r.content }));
+    }
+    if !m.tool_calls.is_empty() {
+        let calls: Vec<Value> = m
+            .tool_calls
+            .iter()
+            .map(|c| {
+                json!({
+                    "id": c.id,
+                    "type": "function",
+                    "function": { "name": c.name, "arguments": c.arguments },
+                })
+            })
+            .collect();
+        let content = if m.text.is_empty() {
+            Value::Null
+        } else {
+            json!(m.text)
+        };
+        out.push(json!({ "role": "assistant", "content": content, "tool_calls": calls }));
+    } else if !m.text.is_empty() || m.tool_results.is_empty() {
+        out.push(json!({ "role": m.role.as_str(), "content": m.text }));
+    }
+}
+
 fn request_body(req: &NormalizedRequest, stream: bool) -> Value {
     let mut messages: Vec<Value> = Vec::with_capacity(req.messages.len() + 1);
     if let Some(system) = &req.system {
         messages.push(json!({ "role": "system", "content": system }));
     }
-    messages.extend(
-        req.messages
-            .iter()
-            .map(|m| json!({ "role": m.role.as_str(), "content": m.text })),
-    );
+    for m in &req.messages {
+        push_message(&mut messages, m);
+    }
     let mut body = json!({
         "model": req.model,
         "messages": messages,
@@ -104,6 +132,41 @@ fn request_body(req: &NormalizedRequest, stream: bool) -> Value {
     if let Some(obj) = body.as_object_mut() {
         if stream {
             obj.insert("stream_options".into(), json!({ "include_usage": true }));
+        }
+        if !req.tools.is_empty() {
+            let tools: Vec<Value> = req
+                .tools
+                .iter()
+                .map(|t| {
+                    let mut f = json!({ "name": t.name, "parameters": t.parameters });
+                    if let (Some(o), Some(d)) = (f.as_object_mut(), &t.description) {
+                        o.insert("description".into(), json!(d));
+                    }
+                    json!({ "type": "function", "function": f })
+                })
+                .collect();
+            obj.insert("tools".into(), Value::Array(tools));
+            match &req.tool_choice {
+                None => {}
+                Some(ToolChoice::Auto) => {
+                    obj.insert("tool_choice".into(), json!("auto"));
+                }
+                Some(ToolChoice::None) => {
+                    obj.insert("tool_choice".into(), json!("none"));
+                }
+                Some(ToolChoice::Required) => {
+                    obj.insert("tool_choice".into(), json!("required"));
+                }
+                Some(ToolChoice::Named(n)) => {
+                    obj.insert(
+                        "tool_choice".into(),
+                        json!({ "type": "function", "function": { "name": n } }),
+                    );
+                }
+            }
+            if let Some(p) = req.parallel_tool_calls {
+                obj.insert("parallel_tool_calls".into(), json!(p));
+            }
         }
         if !is_reasoning_model(&req.model) {
             if let Some(t) = req.temperature {
@@ -171,6 +234,7 @@ impl WireUsage {
 
 fn finish_reason(raw: Option<&str>) -> FinishReason {
     match raw {
+        Some("tool_calls" | "function_call") => FinishReason::ToolCalls,
         Some("length") => FinishReason::Length,
         Some("content_filter") => FinishReason::ContentFilter,
         _ => FinishReason::Stop,
@@ -203,6 +267,34 @@ struct WireMessage {
     content: Option<String>,
     #[serde(default)]
     refusal: Option<String>,
+    #[serde(default)]
+    tool_calls: Vec<WireCall>,
+}
+
+#[derive(Deserialize)]
+struct WireCall {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    function: Option<WireFunction>,
+}
+
+#[derive(Deserialize)]
+struct WireFunction {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    arguments: Option<Value>,
+}
+
+/// Arguments as JSON text. Some servers send the object itself instead of a string.
+fn arguments_text(raw: Option<&Value>) -> String {
+    match raw {
+        None | Some(Value::Null) => "{}".to_owned(),
+        Some(Value::String(s)) if s.trim().is_empty() => "{}".to_owned(),
+        Some(Value::String(s)) => s.clone(),
+        Some(other) => other.to_string(),
+    }
 }
 
 #[async_trait]
@@ -229,6 +321,24 @@ impl Provider for OpenAiProvider {
             .ok_or(ProviderError::Protocol)?;
         let message = choice.message.ok_or(ProviderError::Protocol)?;
         let refused = message.refusal.as_deref().is_some_and(|r| !r.is_empty());
+        let tool_calls: Vec<ToolCall> = message
+            .tool_calls
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| {
+                let f = c.function.as_ref()?;
+                Some(ToolCall {
+                    // A server that gives no id still gets a usable one.
+                    id: if c.id.is_empty() {
+                        format!("call_{i}")
+                    } else {
+                        c.id.clone()
+                    },
+                    name: f.name.clone(),
+                    arguments: arguments_text(f.arguments.as_ref()),
+                })
+            })
+            .collect();
         Ok(NormalizedResponse {
             id: body.id,
             model: if body.model.is_empty() {
@@ -243,6 +353,7 @@ impl Provider for OpenAiProvider {
                 finish_reason(choice.finish_reason.as_deref())
             },
             usage: body.usage.unwrap_or_default().normalize(),
+            tool_calls,
         })
     }
 
@@ -255,6 +366,7 @@ impl Provider for OpenAiProvider {
         let mut bytes = res.bytes_stream();
         Ok(spawn_stream(move |tx| async move {
             let mut decoder = SseDecoder::new();
+            let mut tools = ToolIndexer::default();
             loop {
                 let next = tokio::select! {
                     () = tx.closed() => return,
@@ -270,7 +382,7 @@ impl Provider for OpenAiProvider {
                     return;
                 };
                 for ev in events {
-                    match translate(&ev.data) {
+                    match translate(&ev.data, &mut tools) {
                         Ok(items) => {
                             for item in items {
                                 if tx.send(Ok(item)).await.is_err() {
@@ -290,7 +402,7 @@ impl Provider for OpenAiProvider {
 }
 
 /// One chunk of an OpenAI stream as zero or more normalized events.
-fn translate(data: &str) -> Result<Vec<StreamEvent>, ProviderError> {
+fn translate(data: &str, tools: &mut ToolIndexer) -> Result<Vec<StreamEvent>, ProviderError> {
     if data.trim() == "[DONE]" {
         return Ok(Vec::new());
     }
@@ -321,6 +433,26 @@ fn translate(data: &str) -> Result<Vec<StreamEvent>, ProviderError> {
             && !text.is_empty()
         {
             out.push(StreamEvent::Delta(text.to_owned()));
+        }
+        if let Some(calls) = choice["delta"]["tool_calls"].as_array() {
+            for call in calls {
+                let id = call["id"].as_str().filter(|i| !i.is_empty());
+                let key = call["index"].as_u64();
+                let index = tools.index(key, id.is_some());
+                out.push(StreamEvent::ToolCall(ToolCallDelta {
+                    index,
+                    id: id.map(str::to_owned),
+                    name: call["function"]["name"]
+                        .as_str()
+                        .filter(|n| !n.is_empty())
+                        .map(str::to_owned),
+                    arguments: match &call["function"]["arguments"] {
+                        Value::String(s) => s.clone(),
+                        Value::Null => String::new(),
+                        other => other.to_string(),
+                    },
+                }));
+            }
         }
         if choice["delta"]["refusal"]
             .as_str()
@@ -382,11 +514,17 @@ mod tests {
 
     #[test]
     fn stream_chunks_become_events() {
-        let delta = translate(r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#)
-            .expect("ok");
+        let delta = translate(
+            r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#,
+            &mut ToolIndexer::default(),
+        )
+        .expect("ok");
         assert!(matches!(delta.as_slice(), [StreamEvent::Delta(t)] if t == "hi"));
-        let last = translate(r#"{"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#)
-            .expect("ok");
+        let last = translate(
+            r#"{"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#,
+            &mut ToolIndexer::default(),
+        )
+        .expect("ok");
         assert!(matches!(
             last.as_slice(),
             [StreamEvent::Usage(Usage {
@@ -395,15 +533,29 @@ mod tests {
                 ..
             })]
         ));
-        let stop = translate(r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#).expect("ok");
+        let stop = translate(
+            r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#,
+            &mut ToolIndexer::default(),
+        )
+        .expect("ok");
         assert!(matches!(
             stop.as_slice(),
             [StreamEvent::Finish(FinishReason::Length)]
         ));
-        assert!(translate("[DONE]").expect("ok").is_empty());
-        assert!(matches!(translate("nope"), Err(ProviderError::Protocol)));
+        assert!(
+            translate("[DONE]", &mut ToolIndexer::default())
+                .expect("ok")
+                .is_empty()
+        );
         assert!(matches!(
-            translate(r#"{"error":{"type":"server_error","message":"x"}}"#),
+            translate("nope", &mut ToolIndexer::default()),
+            Err(ProviderError::Protocol)
+        ));
+        assert!(matches!(
+            translate(
+                r#"{"error":{"type":"server_error","message":"x"}}"#,
+                &mut ToolIndexer::default()
+            ),
             Err(ProviderError::Unavailable(_))
         ));
     }
@@ -418,6 +570,9 @@ mod tests {
             temperature: Some(0.5),
             top_p: Some(0.9),
             stop: vec!["x".into()],
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: None,
         };
         let plain = request_body(&req("gpt-4o-mini"), true);
         assert_eq!(plain["temperature"], 0.5);

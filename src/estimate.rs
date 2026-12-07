@@ -5,11 +5,30 @@ use crate::provider::NormalizedRequest;
 
 /// Characters / 4, times 1.2, plus a few tokens per message for the chat framing.
 pub fn input_tokens(req: &NormalizedRequest) -> u64 {
+    // Tool definitions, the calls made so far and their results are all sent to the model
+    // every turn, so they count like text.
+    let tool_chars = req.tools.iter().map(|t| {
+        t.name.chars().count()
+            + t.description.as_deref().map_or(0, |d| d.chars().count())
+            + t.parameters.to_string().chars().count()
+    });
+    let message_chars = req.messages.iter().map(|m| {
+        m.text.chars().count()
+            + m.tool_calls
+                .iter()
+                .map(|c| c.name.chars().count() + c.arguments.chars().count())
+                .sum::<usize>()
+            + m.tool_results
+                .iter()
+                .map(|r| r.content.chars().count())
+                .sum::<usize>()
+    });
     let chars: u64 = req
         .system
         .iter()
         .map(|s| s.chars().count())
-        .chain(req.messages.iter().map(|m| m.text.chars().count()))
+        .chain(message_chars)
+        .chain(tool_chars)
         .map(|n| u64::try_from(n).unwrap_or(u64::MAX))
         .fold(0, u64::saturating_add);
     // chars / 4 * 1.2 = chars * 3 / 10, rounded up.
@@ -37,16 +56,45 @@ mod tests {
             system: None,
             messages: texts
                 .iter()
-                .map(|t| NormMessage {
-                    role: Role::User,
-                    text: (*t).to_owned(),
-                })
+                .map(|t| NormMessage::text(Role::User, *t))
                 .collect(),
             max_tokens: 10,
             temperature: None,
             top_p: None,
             stop: Vec::new(),
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: None,
         }
+    }
+
+    #[test]
+    fn tool_definitions_calls_and_results_count_toward_the_hold() {
+        use crate::provider::{ToolCall, ToolDef, ToolResult};
+        let mut r = req(&["hi"]);
+        let base = input_tokens(&r);
+        r.tools.push(ToolDef {
+            name: "get_weather".into(),
+            description: Some("Weather of a city".into()),
+            parameters: serde_json::json!({"type": "object", "properties": {"city": {"type": "string"}}}),
+        });
+        let with_tool = input_tokens(&r);
+        assert!(with_tool > base + 10, "{with_tool} vs {base}");
+        let mut m = NormMessage::text(Role::Assistant, "");
+        m.tool_calls.push(ToolCall {
+            id: "c".into(),
+            name: "get_weather".into(),
+            arguments: "x".repeat(400),
+        });
+        r.messages.push(m);
+        let mut res = NormMessage::text(Role::User, "");
+        res.tool_results.push(ToolResult {
+            call_id: "c".into(),
+            name: "get_weather".into(),
+            content: "y".repeat(400),
+        });
+        r.messages.push(res);
+        assert!(input_tokens(&r) > with_tool + 200);
     }
 
     #[test]

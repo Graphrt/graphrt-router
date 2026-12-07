@@ -62,10 +62,70 @@ impl Role {
     }
 }
 
+/// A tool the model may call (OpenAI `tools[].function`).
+#[derive(Clone)]
+pub struct ToolDef {
+    pub name: String,
+    pub description: Option<String>,
+    /// JSON schema of the arguments. Always an object.
+    pub parameters: serde_json::Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolChoice {
+    Auto,
+    None,
+    /// The model must call some tool.
+    Required,
+    /// The model must call this tool.
+    Named(String),
+}
+
+/// A call the model made. `arguments` is the JSON text of the arguments, as OpenAI sends it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+impl fmt::Debug for ToolCall {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Names only: arguments can hold anything the user typed.
+        f.debug_struct("ToolCall")
+            .field("name", &self.name)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The answer to a call, from a `role: tool` message. `name` is the name of the call it
+/// answers (looked up by `call_id`), which Gemini needs.
+#[derive(Clone)]
+pub struct ToolResult {
+    pub call_id: String,
+    pub name: String,
+    pub content: String,
+}
+
+/// One message. A user message may carry tool results (they come first, then the text), an
+/// assistant message may carry the tool calls it made.
 #[derive(Clone)]
 pub struct NormMessage {
     pub role: Role,
     pub text: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub tool_results: Vec<ToolResult>,
+}
+
+impl NormMessage {
+    pub fn text(role: Role, text: impl Into<String>) -> Self {
+        Self {
+            role,
+            text: text.into(),
+            tool_calls: Vec::new(),
+            tool_results: Vec::new(),
+        }
+    }
 }
 
 /// Request after validation. System text is lifted out and same role neighbours are merged.
@@ -78,6 +138,10 @@ pub struct NormalizedRequest {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub stop: Vec<String>,
+    pub tools: Vec<ToolDef>,
+    pub tool_choice: Option<ToolChoice>,
+    /// `Some(false)`: at most one tool call per answer.
+    pub parallel_tool_calls: Option<bool>,
 }
 
 impl fmt::Debug for NormalizedRequest {
@@ -95,6 +159,8 @@ pub enum FinishReason {
     Stop,
     Length,
     ContentFilter,
+    /// The model stopped to call tools.
+    ToolCalls,
 }
 
 impl FinishReason {
@@ -103,6 +169,7 @@ impl FinishReason {
             FinishReason::Stop => "stop",
             FinishReason::Length => "length",
             FinishReason::ContentFilter => "content_filter",
+            FinishReason::ToolCalls => "tool_calls",
         }
     }
 }
@@ -111,6 +178,7 @@ pub struct NormalizedResponse {
     pub id: String,
     pub model: String,
     pub text: String,
+    pub tool_calls: Vec<ToolCall>,
     pub finish: FinishReason,
     pub usage: Usage,
 }
@@ -127,8 +195,19 @@ impl fmt::Debug for NormalizedResponse {
 /// One step of a streamed answer. `Usage` is cumulative: the latest report wins.
 pub enum StreamEvent {
     Delta(String),
+    /// A piece of a tool call. The first piece of a call has its `id` and `name`, the next
+    /// ones only more `arguments` text. `index` counts the calls of the answer from 0.
+    ToolCall(ToolCallDelta),
     Usage(Usage),
     Finish(FinishReason),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ToolCallDelta {
+    pub index: u32,
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub arguments: String,
 }
 
 pub type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, ProviderError>> + Send>>;

@@ -9,10 +9,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::sse::SseDecoder;
-use super::stream::spawn_stream;
+use super::stream::{ToolIndexer, spawn_stream};
 use super::{
-    Credentials, EventStream, FinishReason, NormalizedRequest, NormalizedResponse, Provider,
-    ProviderError, StreamEvent, Usage,
+    Credentials, EventStream, FinishReason, NormMessage, NormalizedRequest, NormalizedResponse,
+    Provider, ProviderError, StreamEvent, ToolCall, ToolCallDelta, ToolChoice, Usage,
 };
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -78,12 +78,52 @@ impl AnthropicProvider {
     }
 }
 
+/// Anthropic accepts only `[a-zA-Z0-9_-]` in a tool call id. Ids from other providers (and
+/// the router's own for Gemini) can hold more, so every other character becomes `_`. The same
+/// rule is applied to the call and to its result, so they still match.
+fn tool_id(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn message_json(m: &NormMessage) -> Value {
+    if m.tool_calls.is_empty() && m.tool_results.is_empty() {
+        return json!({ "role": m.role.as_str(), "content": m.text });
+    }
+    let mut blocks: Vec<Value> = Vec::new();
+    // Results come first in the user turn, then the user's own words.
+    for r in &m.tool_results {
+        blocks.push(json!({
+            "type": "tool_result",
+            "tool_use_id": tool_id(&r.call_id),
+            "content": r.content,
+        }));
+    }
+    if !m.text.is_empty() {
+        blocks.push(json!({ "type": "text", "text": m.text }));
+    }
+    for c in &m.tool_calls {
+        // The arguments were checked to be a JSON object when the request came in.
+        let input: Value = serde_json::from_str(&c.arguments).unwrap_or_else(|_| json!({}));
+        blocks.push(json!({
+            "type": "tool_use",
+            "id": tool_id(&c.id),
+            "name": c.name,
+            "input": input,
+        }));
+    }
+    json!({ "role": m.role.as_str(), "content": blocks })
+}
+
 fn request_body(req: &NormalizedRequest, stream: bool) -> Value {
-    let messages: Vec<Value> = req
-        .messages
-        .iter()
-        .map(|m| json!({ "role": m.role.as_str(), "content": m.text }))
-        .collect();
+    let messages: Vec<Value> = req.messages.iter().map(message_json).collect();
     let mut body = json!({
         "model": req.model,
         "max_tokens": req.max_tokens,
@@ -102,6 +142,45 @@ fn request_body(req: &NormalizedRequest, stream: bool) -> Value {
         }
         if !req.stop.is_empty() {
             obj.insert("stop_sequences".into(), json!(req.stop));
+        }
+        if !req.tools.is_empty() {
+            let tools: Vec<Value> = req
+                .tools
+                .iter()
+                .map(|t| {
+                    let mut tool = json!({ "name": t.name, "input_schema": t.parameters });
+                    if let (Some(o), Some(d)) = (tool.as_object_mut(), &t.description) {
+                        o.insert("description".into(), json!(d));
+                    }
+                    tool
+                })
+                .collect();
+            obj.insert("tools".into(), Value::Array(tools));
+            // `disable_parallel_tool_use` rides on the tool choice, so asking for one call
+            // at a time without a choice sends the default one.
+            let one_at_a_time = req.parallel_tool_calls == Some(false);
+            let choice = match (&req.tool_choice, one_at_a_time) {
+                (Some(ToolChoice::None), _) => Some(json!({ "type": "none" })),
+                (Some(ToolChoice::Auto), false) | (None, false) => None,
+                (Some(ToolChoice::Auto) | None, true) => {
+                    Some(json!({ "type": "auto", "disable_parallel_tool_use": true }))
+                }
+                (Some(ToolChoice::Required), p) => {
+                    Some(json!({ "type": "any", "disable_parallel_tool_use": p }))
+                }
+                (Some(ToolChoice::Named(name)), p) => {
+                    Some(json!({ "type": "tool", "name": name, "disable_parallel_tool_use": p }))
+                }
+            };
+            if let Some(mut c) = choice {
+                // Only send the flag when it is on; the default is off.
+                if let Some(o) = c.as_object_mut()
+                    && o.get("disable_parallel_tool_use") == Some(&json!(false))
+                {
+                    o.remove("disable_parallel_tool_use");
+                }
+                obj.insert("tool_choice".into(), c);
+            }
         }
     }
     body
@@ -160,6 +239,7 @@ impl WireUsage {
 
 fn finish_reason(raw: Option<&str>) -> FinishReason {
     match raw {
+        Some("tool_use") => FinishReason::ToolCalls,
         Some("max_tokens") => FinishReason::Length,
         Some("refusal") => FinishReason::ContentFilter,
         _ => FinishReason::Stop,
@@ -186,6 +266,12 @@ struct ContentBlock {
     kind: String,
     #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    input: Option<Value>,
 }
 
 #[async_trait]
@@ -211,6 +297,21 @@ impl Provider for AnthropicProvider {
             .filter(|b| b.kind == "text")
             .filter_map(|b| b.text.as_deref())
             .collect();
+        let tool_calls: Vec<ToolCall> = msg
+            .content
+            .iter()
+            .filter(|b| b.kind == "tool_use")
+            .filter_map(|b| {
+                Some(ToolCall {
+                    id: b.id.clone()?,
+                    name: b.name.clone()?,
+                    arguments: b
+                        .input
+                        .as_ref()
+                        .map_or_else(|| "{}".to_owned(), Value::to_string),
+                })
+            })
+            .collect();
         Ok(NormalizedResponse {
             id: msg.id,
             model: if msg.model.is_empty() {
@@ -219,6 +320,7 @@ impl Provider for AnthropicProvider {
                 msg.model
             },
             text,
+            tool_calls,
             finish: finish_reason(msg.stop_reason.as_deref()),
             usage: msg.usage.normalize(),
         })
@@ -233,6 +335,7 @@ impl Provider for AnthropicProvider {
         let mut bytes = res.bytes_stream();
         let stream = spawn_stream(move |tx| async move {
             let mut decoder = SseDecoder::new();
+            let mut tools = ToolIndexer::default();
             loop {
                 // Stop at once when the consumer is gone, so the provider call is cancelled
                 // even while the provider is quiet.
@@ -256,7 +359,7 @@ impl Provider for AnthropicProvider {
                     }
                 };
                 for ev in events {
-                    match translate(ev.event.as_deref(), &ev.data) {
+                    match translate(ev.event.as_deref(), &ev.data, &mut tools) {
                         Ok(items) => {
                             for item in items {
                                 if tx.send(Ok(item)).await.is_err() {
@@ -277,7 +380,11 @@ impl Provider for AnthropicProvider {
 }
 
 /// Turn one Anthropic stream event into zero or more normalized events.
-fn translate(event: Option<&str>, data: &str) -> Result<Vec<StreamEvent>, ProviderError> {
+fn translate(
+    event: Option<&str>,
+    data: &str,
+    tools: &mut ToolIndexer,
+) -> Result<Vec<StreamEvent>, ProviderError> {
     let value: Value = serde_json::from_str(data).map_err(|_| ProviderError::Protocol)?;
     let kind = event.or_else(|| value["type"].as_str()).unwrap_or("");
     match kind {
@@ -286,11 +393,36 @@ fn translate(event: Option<&str>, data: &str) -> Result<Vec<StreamEvent>, Provid
                 serde_json::from_value(value["message"]["usage"].clone()).unwrap_or_default();
             Ok(vec![StreamEvent::Usage(usage.normalize())])
         }
+        "content_block_start" => {
+            let block = &value["content_block"];
+            if block["type"] == "tool_use" {
+                let index = tools.index(value["index"].as_u64(), true);
+                return Ok(vec![StreamEvent::ToolCall(ToolCallDelta {
+                    index,
+                    id: block["id"].as_str().map(str::to_owned),
+                    name: block["name"].as_str().map(str::to_owned),
+                    arguments: String::new(),
+                })]);
+            }
+            Ok(Vec::new())
+        }
         "content_block_delta" => {
             if value["delta"]["type"] == "text_delta"
                 && let Some(text) = value["delta"]["text"].as_str()
             {
                 return Ok(vec![StreamEvent::Delta(text.to_owned())]);
+            }
+            if value["delta"]["type"] == "input_json_delta"
+                && let Some(part) = value["delta"]["partial_json"].as_str()
+                && !part.is_empty()
+            {
+                let index = tools.index(value["index"].as_u64(), false);
+                return Ok(vec![StreamEvent::ToolCall(ToolCallDelta {
+                    index,
+                    id: None,
+                    name: None,
+                    arguments: part.to_owned(),
+                })]);
             }
             Ok(Vec::new())
         }

@@ -11,10 +11,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::sse::SseDecoder;
-use super::stream::{error_for_status, retry_after, spawn_stream, transport_error};
+use super::stream::{ToolIndexer, error_for_status, retry_after, spawn_stream, transport_error};
 use super::{
-    Credentials, EventStream, FinishReason, NormalizedRequest, NormalizedResponse, Provider,
-    ProviderError, Role, StreamEvent, Usage,
+    Credentials, EventStream, FinishReason, NormMessage, NormalizedRequest, NormalizedResponse,
+    Provider, ProviderError, Role, StreamEvent, ToolCall, ToolCallDelta, ToolChoice, Usage,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
@@ -98,18 +98,85 @@ impl GeminiProvider {
     }
 }
 
+/// Gemini gives its calls no id. The router makes one (`gm_<uuid>`), and when Gemini sent a
+/// `thoughtSignature` with the call, the signature rides in the id after a dot: Gemini 3
+/// wants it back with the call in the next turn, and the OpenAI shape has no field for it.
+const CALL_ID_PREFIX: &str = "gm_";
+
+fn call_id(signature: Option<&str>) -> String {
+    let base = format!("{CALL_ID_PREFIX}{}", uuid::Uuid::new_v4().simple());
+    match signature.filter(|s| !s.is_empty()) {
+        Some(sig) => format!("{base}.{sig}"),
+        None => base,
+    }
+}
+
+/// The signature carried in a call id made by `call_id`.
+fn signature_of(id: &str) -> Option<&str> {
+    id.strip_prefix(CALL_ID_PREFIX)?
+        .split_once('.')
+        .map(|(_, sig)| sig)
+        .filter(|s| !s.is_empty())
+}
+
+/// Gemini takes an OpenAPI subset of JSON schema. These keys make it answer 400.
+fn gemini_schema(schema: &Value) -> Value {
+    match schema {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .filter(|(k, _)| {
+                    !matches!(
+                        k.as_str(),
+                        "$schema" | "$id" | "additionalProperties" | "strict"
+                    )
+                })
+                .map(|(k, v)| (k.clone(), gemini_schema(v)))
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.iter().map(gemini_schema).collect()),
+        other => other.clone(),
+    }
+}
+
+/// A function result must be a JSON object. A result that is one is used as it is, any other
+/// text goes under `result`.
+fn response_object(content: &str) -> Value {
+    match serde_json::from_str::<Value>(content) {
+        Ok(v) if v.is_object() => v,
+        _ => json!({ "result": content }),
+    }
+}
+
+fn content_json(m: &NormMessage) -> Value {
+    let role = match m.role {
+        Role::User => "user",
+        Role::Assistant => "model",
+    };
+    if m.tool_calls.is_empty() && m.tool_results.is_empty() {
+        return json!({ "role": role, "parts": [{ "text": m.text }] });
+    }
+    let mut parts: Vec<Value> = Vec::new();
+    for r in &m.tool_results {
+        parts.push(json!({
+            "functionResponse": { "name": r.name, "response": response_object(&r.content) }
+        }));
+    }
+    if !m.text.is_empty() {
+        parts.push(json!({ "text": m.text }));
+    }
+    for c in &m.tool_calls {
+        let args: Value = serde_json::from_str(&c.arguments).unwrap_or_else(|_| json!({}));
+        let mut part = json!({ "functionCall": { "name": c.name, "args": args } });
+        if let (Some(o), Some(sig)) = (part.as_object_mut(), signature_of(&c.id)) {
+            o.insert("thoughtSignature".into(), json!(sig));
+        }
+        parts.push(part);
+    }
+    json!({ "role": role, "parts": parts })
+}
+
 fn request_body(req: &NormalizedRequest) -> Value {
-    let contents: Vec<Value> = req
-        .messages
-        .iter()
-        .map(|m| {
-            let role = match m.role {
-                Role::User => "user",
-                Role::Assistant => "model",
-            };
-            json!({ "role": role, "parts": [{ "text": m.text }] })
-        })
-        .collect();
+    let contents: Vec<Value> = req.messages.iter().map(content_json).collect();
     let mut config = json!({ "maxOutputTokens": req.max_tokens });
     if let Some(obj) = config.as_object_mut() {
         if let Some(t) = req.temperature {
@@ -128,6 +195,45 @@ fn request_body(req: &NormalizedRequest) -> Value {
             "systemInstruction".into(),
             json!({ "parts": [{ "text": system }] }),
         );
+    }
+    if let (Some(obj), false) = (body.as_object_mut(), req.tools.is_empty()) {
+        let declarations: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|t| {
+                let mut d = json!({ "name": t.name });
+                if let Some(o) = d.as_object_mut() {
+                    if let Some(desc) = &t.description {
+                        o.insert("description".into(), json!(desc));
+                    }
+                    // A function without arguments has no `parameters` at all for Gemini.
+                    let takes_args = t
+                        .parameters
+                        .get("properties")
+                        .and_then(Value::as_object)
+                        .is_some_and(|p| !p.is_empty());
+                    if takes_args {
+                        o.insert("parameters".into(), gemini_schema(&t.parameters));
+                    }
+                }
+                d
+            })
+            .collect();
+        obj.insert(
+            "tools".into(),
+            json!([{ "functionDeclarations": declarations }]),
+        );
+        let config = match &req.tool_choice {
+            None | Some(ToolChoice::Auto) => None,
+            Some(ToolChoice::None) => Some(json!({ "mode": "NONE" })),
+            Some(ToolChoice::Required) => Some(json!({ "mode": "ANY" })),
+            Some(ToolChoice::Named(n)) => {
+                Some(json!({ "mode": "ANY", "allowedFunctionNames": [n] }))
+            }
+        };
+        if let Some(c) = config {
+            obj.insert("toolConfig".into(), json!({ "functionCallingConfig": c }));
+        }
     }
     body
 }
@@ -210,9 +316,43 @@ struct Content {
 struct Part {
     #[serde(default)]
     text: Option<String>,
+    #[serde(default, rename = "functionCall")]
+    function_call: Option<FunctionCall>,
+    /// Sent with a function call by Gemini 3; it must come back with the call.
+    #[serde(default, rename = "thoughtSignature")]
+    thought_signature: Option<String>,
     /// A summary of the model's thinking. Not part of the answer.
     #[serde(default)]
     thought: bool,
+}
+
+#[derive(Deserialize)]
+struct FunctionCall {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    args: Option<Value>,
+}
+
+fn function_args(raw: Option<&Value>) -> String {
+    raw.filter(|v| !v.is_null())
+        .map_or_else(|| "{}".to_owned(), Value::to_string)
+}
+
+/// The calls in a candidate, in order, each with an id made here.
+fn answer_calls(c: &Candidate) -> Vec<ToolCall> {
+    c.content
+        .iter()
+        .flat_map(|c| &c.parts)
+        .filter_map(|p| {
+            let call = p.function_call.as_ref().filter(|f| !f.name.is_empty())?;
+            Some(ToolCall {
+                id: call_id(p.thought_signature.as_deref()),
+                name: call.name.clone(),
+                arguments: function_args(call.args.as_ref()),
+            })
+        })
+        .collect()
 }
 
 fn answer_text(c: &Candidate) -> String {
@@ -259,6 +399,7 @@ impl Provider for GeminiProvider {
                     id: body.response_id,
                     model,
                     text: String::new(),
+                    tool_calls: Vec::new(),
                     finish: FinishReason::ContentFilter,
                     usage,
                 })
@@ -266,14 +407,22 @@ impl Provider for GeminiProvider {
                 Err(ProviderError::Protocol)
             };
         };
+        let tool_calls = answer_calls(candidate);
+        let finish = candidate
+            .finish_reason
+            .as_deref()
+            .map_or(FinishReason::Stop, finish_reason);
         Ok(NormalizedResponse {
             id: body.response_id,
             model,
             text: answer_text(candidate),
-            finish: candidate
-                .finish_reason
-                .as_deref()
-                .map_or(FinishReason::Stop, finish_reason),
+            // Gemini ends such an answer with STOP; the OpenAI shape says tool_calls.
+            finish: if !tool_calls.is_empty() && finish == FinishReason::Stop {
+                FinishReason::ToolCalls
+            } else {
+                finish
+            },
+            tool_calls,
             usage,
         })
     }
@@ -287,6 +436,7 @@ impl Provider for GeminiProvider {
         let mut bytes = res.bytes_stream();
         Ok(spawn_stream(move |tx| async move {
             let mut decoder = SseDecoder::new();
+            let mut tools = ToolIndexer::default();
             loop {
                 let next = tokio::select! {
                     () = tx.closed() => return,
@@ -302,7 +452,7 @@ impl Provider for GeminiProvider {
                     return;
                 };
                 for ev in events {
-                    match translate(&ev.data) {
+                    match translate(&ev.data, &mut tools) {
                         Ok(items) => {
                             for item in items {
                                 if tx.send(Ok(item)).await.is_err() {
@@ -322,7 +472,7 @@ impl Provider for GeminiProvider {
 }
 
 /// One chunk of a Gemini stream (a whole `GenerateContentResponse`) as normalized events.
-fn translate(data: &str) -> Result<Vec<StreamEvent>, ProviderError> {
+fn translate(data: &str, tools: &mut ToolIndexer) -> Result<Vec<StreamEvent>, ProviderError> {
     let value: Value = serde_json::from_str(data).map_err(|_| ProviderError::Protocol)?;
     if value.get("error").is_some() {
         return Err(match value["error"]["status"].as_str() {
@@ -352,8 +502,25 @@ fn translate(data: &str) -> Result<Vec<StreamEvent>, ProviderError> {
         if !text.is_empty() {
             out.push(StreamEvent::Delta(text));
         }
+        // Gemini sends each call whole, in one chunk.
+        for call in answer_calls(c) {
+            let index = tools.index(None, true);
+            out.push(StreamEvent::ToolCall(ToolCallDelta {
+                index,
+                id: Some(call.id),
+                name: Some(call.name),
+                arguments: call.arguments,
+            }));
+        }
         if let Some(reason) = c.finish_reason.as_deref() {
-            out.push(StreamEvent::Finish(finish_reason(reason)));
+            let finish = finish_reason(reason);
+            out.push(StreamEvent::Finish(
+                if tools.seen() > 0 && finish == FinishReason::Stop {
+                    FinishReason::ToolCalls
+                } else {
+                    finish
+                },
+            ));
         }
     } else if chunk.prompt_feedback.and_then(|f| f.block_reason).is_some() {
         out.push(StreamEvent::Finish(FinishReason::ContentFilter));
@@ -390,6 +557,7 @@ mod tests {
         let events = translate(
             r#"{"candidates":[{"content":{"parts":[{"text":"thinking","thought":true},{"text":"Hi"}]},"finishReason":"STOP"}],
                 "usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1}}"#,
+            &mut ToolIndexer::default(),
         )
         .expect("ok");
         assert!(matches!(
@@ -421,19 +589,16 @@ mod tests {
             model: "gemini-x".into(),
             system: Some("be brief".into()),
             messages: vec![
-                NormMessage {
-                    role: Role::User,
-                    text: "a".into(),
-                },
-                NormMessage {
-                    role: Role::Assistant,
-                    text: "b".into(),
-                },
+                NormMessage::text(Role::User, "a"),
+                NormMessage::text(Role::Assistant, "b"),
             ],
             max_tokens: 77,
             temperature: Some(0.2),
             top_p: None,
             stop: vec!["END".into()],
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: None,
         };
         let body = request_body(&req);
         assert_eq!(
@@ -452,9 +617,10 @@ mod tests {
     #[test]
     fn stream_errors_map_to_causes() {
         let err = |status: &str| {
-            translate(&format!(
-                r#"{{"error":{{"status":"{status}","message":"m"}}}}"#
-            ))
+            translate(
+                &format!(r#"{{"error":{{"status":"{status}","message":"m"}}}}"#),
+                &mut ToolIndexer::default(),
+            )
         };
         assert!(matches!(
             err("UNAVAILABLE"),

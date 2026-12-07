@@ -30,9 +30,16 @@ pub struct ChatRequest {
     pub stream_options: Option<StreamOptions>,
     #[serde(default)]
     pub n: Option<u32>,
-    /// Tool calling is not supported yet. The field is read only to answer with a clear error.
+    /// `tools: [{"type": "function", "function": {name, description, parameters}}]`. Checked
+    /// in `normalize`, which answers a bad one with a precise error.
     #[serde(default)]
     pub tools: Option<Value>,
+    /// `"auto"`, `"none"`, `"required"` or `{"type": "function", "function": {"name": ...}}`.
+    #[serde(default)]
+    pub tool_choice: Option<Value>,
+    #[serde(default)]
+    pub parallel_tool_calls: Option<bool>,
+    /// The legacy `functions` field is not served; `tools` is.
     #[serde(default)]
     pub functions: Option<Value>,
     /// Read only to know whether the client wants JSON back. The providers are not asked to
@@ -67,6 +74,29 @@ pub struct ChatMessage {
     pub role: String,
     #[serde(default)]
     pub content: Option<Content>,
+    /// Calls the assistant made (role `assistant`).
+    #[serde(default)]
+    pub tool_calls: Option<Vec<WireToolCall>>,
+    /// The call a `tool` message answers.
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct WireToolCall {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub function: Option<WireFunctionCall>,
+}
+
+#[derive(Deserialize)]
+pub struct WireFunctionCall {
+    #[serde(default)]
+    pub name: String,
+    /// A JSON string in the OpenAI shape. Some clients send the object itself.
+    #[serde(default)]
+    pub arguments: Option<Value>,
 }
 
 impl fmt::Debug for ChatMessage {
@@ -178,7 +208,42 @@ impl fmt::Debug for Choice {
 #[derive(Serialize)]
 pub struct AssistantMessage {
     pub role: &'static str,
-    pub content: String,
+    /// `null` when the assistant only made tool calls.
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ToolCallOut>,
+}
+
+#[derive(Serialize)]
+pub struct ToolCallOut {
+    pub id: String,
+    #[serde(rename = "type")]
+    pub kind: &'static str,
+    pub function: FunctionOut,
+}
+
+#[derive(Serialize)]
+pub struct FunctionOut {
+    pub name: String,
+    pub arguments: String,
+}
+
+/// A piece of a tool call in a stream chunk.
+#[derive(Serialize)]
+pub struct ToolCallChunk {
+    pub index: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<&'static str>,
+    pub function: FunctionChunk,
+}
+
+#[derive(Serialize)]
+pub struct FunctionChunk {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub arguments: String,
 }
 
 #[derive(Serialize)]
@@ -208,4 +273,6 @@ pub struct ChunkDelta {
     pub role: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCallChunk>>,
 }

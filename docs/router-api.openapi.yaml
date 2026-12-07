@@ -4,7 +4,7 @@ info:
   version: 0.1.0
   description: >
     OpenAI compatible chat completions with owner headers and credit errors.
-    Text only for now: tools and images answer 400.
+    Text and tool calls (tools, tool_choice, parallel tool calls, streamed too). Images answer 400.
 
 
     Two kinds of caller. A **service** (a Studio server) sends one of the static router tokens and
@@ -165,9 +165,19 @@ components:
             type: object
             required: [role]
             properties:
-              role: { type: string, enum: [system, developer, user, assistant] }
+              role: { type: string, enum: [system, developer, user, assistant, tool] }
               content:
-                description: 'A string, or an array of text parts'
+                nullable: true
+                description: >
+                  A string, or an array of text parts. null for an assistant message that only
+                  made tool calls. For role tool it is the result of the call, as text.
+              tool_calls:
+                type: array
+                description: The calls an assistant message made (role assistant)
+                items: { $ref: '#/components/schemas/ToolCall' }
+              tool_call_id:
+                type: string
+                description: The id of the call a role tool message answers. It must be a call made earlier in the conversation.
         max_tokens: { type: integer }
         max_completion_tokens: { type: integer }
         temperature: { type: number }
@@ -179,6 +189,27 @@ components:
             Only read to know whether JSON is wanted (json_object or json_schema). It is not
             passed to the provider; for a routed request a non JSON answer from a cheap tier is
             redone one tier up.
+        tools:
+          type: array
+          maxItems: 128
+          description: Functions the model may call. Names are unique, 1 to 64 of letters, digits, underscore, dash.
+          items:
+            type: object
+            required: [type, function]
+            properties:
+              type: { type: string, enum: [function] }
+              function:
+                type: object
+                required: [name]
+                properties:
+                  name: { type: string }
+                  description: { type: string }
+                  parameters: { type: object, description: JSON schema of the arguments (an object) }
+        tool_choice:
+          description: 'auto, none, required, or {"type": "function", "function": {"name": ...}}. Needs tools.'
+        parallel_tool_calls:
+          type: boolean
+          description: false asks for at most one call per answer
         stream: { type: boolean }
         stream_options:
           type: object
@@ -199,6 +230,16 @@ components:
           properties:
             reasoning_tokens: { type: integer }
         cache_write_tokens: { type: integer }
+    ToolCall:
+      type: object
+      properties:
+        id: { type: string }
+        type: { type: string, enum: [function] }
+        function:
+          type: object
+          properties:
+            name: { type: string }
+            arguments: { type: string, description: JSON text of an object }
     ChatCompletion:
       type: object
       properties:
@@ -216,6 +257,9 @@ components:
                 type: object
                 properties:
                   role: { type: string }
-                  content: { type: string }
-              finish_reason: { type: string, enum: [stop, length, content_filter] }
+                  content: { type: string, nullable: true, description: null when the answer is only tool calls }
+                  tool_calls:
+                    type: array
+                    items: { $ref: '#/components/schemas/ToolCall' }
+              finish_reason: { type: string, enum: [stop, length, content_filter, tool_calls] }
         usage: { $ref: '#/components/schemas/Usage' }

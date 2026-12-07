@@ -11,7 +11,7 @@ use futures_util::StreamExt;
 
 use super::{
     Credentials, EventStream, FinishReason, NormalizedRequest, NormalizedResponse, Provider,
-    ProviderError, StreamEvent, Usage,
+    ProviderError, StreamEvent, ToolCall, ToolCallDelta, Usage,
 };
 
 /// What one call does.
@@ -22,6 +22,18 @@ pub enum Script {
         pieces: Vec<String>,
         usage: Usage,
         finish: FinishReason,
+    },
+    /// Answer with these tool calls (and perhaps some text first). Streamed, each call comes
+    /// as an opening piece with its id and name and then its arguments in pieces of at most
+    /// `chunk` characters, so a test sees arguments that arrive bit by bit.
+    ToolCalls {
+        text: Vec<String>,
+        calls: Vec<ToolCall>,
+        chunk: usize,
+        usage: Usage,
+        /// Break the stream with this after the calls were sent, instead of finishing it
+        /// (a call cut off in the middle).
+        fail_after: Option<MockFailure>,
     },
     /// Fail before any token.
     FailEarly(MockFailure),
@@ -79,6 +91,7 @@ struct Inner {
     calls: AtomicUsize,
     cancelled: AtomicBool,
     last_key: Mutex<Option<String>>,
+    last_request: Mutex<Option<NormalizedRequest>>,
     down: Mutex<Option<MockFailure>>,
 }
 
@@ -104,6 +117,7 @@ impl MockProvider {
                 calls: AtomicUsize::new(0),
                 cancelled: AtomicBool::new(false),
                 last_key: Mutex::new(None),
+                last_request: Mutex::new(None),
                 down: Mutex::new(None),
             }),
         }
@@ -139,7 +153,15 @@ impl MockProvider {
         self.inner.last_key.lock().ok().and_then(|k| k.clone())
     }
 
+    /// The request the last call carried, as the router handed it to the provider.
+    pub fn last_request(&self) -> Option<NormalizedRequest> {
+        self.inner.last_request.lock().ok().and_then(|r| r.clone())
+    }
+
     fn next_script(&self, req: &NormalizedRequest) -> Script {
+        if let Ok(mut last) = self.inner.last_request.lock() {
+            *last = Some(req.clone());
+        }
         let queued = self.inner.queue.lock().ok().and_then(|mut q| q.pop_front());
         let down = self.inner.down.lock().ok().and_then(|d| *d);
         if let (None, Some(failure)) = (&queued, down) {
@@ -211,7 +233,22 @@ impl Provider for MockProvider {
                 id: "mock-msg".into(),
                 model: req.model.clone(),
                 text: pieces.concat(),
+                tool_calls: Vec::new(),
                 finish,
+                usage,
+            }),
+            Script::ToolCalls {
+                fail_after: Some(f),
+                ..
+            } => Err(f.error()),
+            Script::ToolCalls {
+                text, calls, usage, ..
+            } => Ok(NormalizedResponse {
+                id: "mock-msg".into(),
+                model: req.model.clone(),
+                text: text.concat(),
+                tool_calls: calls,
+                finish: FinishReason::ToolCalls,
                 usage,
             }),
             Script::FailEarly(f) | Script::FailMidStream { failure: f, .. } => Err(f.error()),
@@ -219,6 +256,7 @@ impl Provider for MockProvider {
                 id: "mock-msg".into(),
                 model: req.model.clone(),
                 text: pieces.concat(),
+                tool_calls: Vec::new(),
                 finish: FinishReason::Stop,
                 usage,
             }),
@@ -228,6 +266,7 @@ impl Provider for MockProvider {
                     id: "mock-msg".into(),
                     model: req.model.clone(),
                     text: pieces.concat(),
+                    tool_calls: Vec::new(),
                     finish: FinishReason::Stop,
                     usage,
                 })
@@ -256,6 +295,41 @@ impl Provider for MockProvider {
                 v.extend(pieces.into_iter().map(|p| Ok(StreamEvent::Delta(p))));
                 v.push(Ok(StreamEvent::Usage(usage)));
                 v.push(Ok(StreamEvent::Finish(finish)));
+                items = v;
+            }
+            Script::ToolCalls {
+                text,
+                calls,
+                chunk,
+                usage,
+                fail_after,
+            } => {
+                let mut v = vec![Ok(StreamEvent::Usage(Usage { output: 0, ..usage }))];
+                v.extend(text.into_iter().map(|p| Ok(StreamEvent::Delta(p))));
+                for (i, call) in calls.into_iter().enumerate() {
+                    let index = u32::try_from(i).unwrap_or(u32::MAX);
+                    v.push(Ok(StreamEvent::ToolCall(ToolCallDelta {
+                        index,
+                        id: Some(call.id),
+                        name: Some(call.name),
+                        arguments: String::new(),
+                    })));
+                    let chars: Vec<char> = call.arguments.chars().collect();
+                    for part in chars.chunks(chunk.max(1)) {
+                        v.push(Ok(StreamEvent::ToolCall(ToolCallDelta {
+                            index,
+                            id: None,
+                            name: None,
+                            arguments: part.iter().collect(),
+                        })));
+                    }
+                }
+                if let Some(f) = fail_after {
+                    v.push(Err(f.error()));
+                } else {
+                    v.push(Ok(StreamEvent::Usage(usage)));
+                    v.push(Ok(StreamEvent::Finish(FinishReason::ToolCalls)));
+                }
                 items = v;
             }
             Script::FailEarly(f) => return Err(f.error()),
