@@ -8,13 +8,16 @@ and reports exactly what was used (input, output, cache read, cache write, reaso
 It knows nothing about money. Whether a request is paid for is decided by a `Meter`:
 
 - `NoopMeter` charges nobody. This is the default, so the router runs on its own.
-- `BillingMeter` (phase 4) is a thin HTTP client for a billing service that implements
+- `BillingMeter` is a thin HTTP client for a billing service that implements
   [`docs/billing-contract.md`](docs/billing-contract.md). The billing service is not part of this repo.
 
 ## Status
 
 Phase 3: one provider (Anthropic) behind the `Provider` trait, a scriptable mock provider for
 tests, streaming, full usage, logging without prompts, `NoopMeter`.
+
+Phase 4: `BillingMeter`. Reserve before the provider call, commit after, release on failure,
+402 when credit is short, expired holds, a stream that breaks halfway, retries that charge once.
 
 Not there yet: tool calling (answered with 400), images, other providers, model routing by tier,
 fallback between providers, rate limits, real accounts and JWT (a static service token guards the
@@ -51,6 +54,9 @@ off (never use it on a public address).
 | `ROUTER_MAX_STREAM_SECS` | 600 | A stream running longer is cut |
 | `ROUTER_KEEPALIVE_SECS` | 15 | SSE keepalive comment interval |
 | `ROUTER_CONFIRM_THRESHOLD_PCT` | 25 | See "Expensive requests" |
+| `BILLING_URL` | none | Base URL of a billing service. Setting it turns on `BillingMeter`; without it the router uses `NoopMeter` |
+| `BILLING_SERVICE_TOKEN` | none | Bearer token for the billing service. Required with `BILLING_URL` |
+| `ROUTER_HOLD_TTL_SECS` | 900 | How long an unsettled hold lives. Must be longer than `ROUTER_MAX_STREAM_SECS` |
 
 ## Who is asking
 
@@ -113,6 +119,39 @@ threshold to 100 switches this off.
 5. The client hangs up: the provider call is cancelled at once and the known usage is committed.
 6. A hold nobody settles (router crash) expires in the billing service.
 
+## Billing
+
+With `BILLING_URL` set the router calls the billing service for every request that is not BYOK:
+
+- Every call carries `Idempotency-Key`: `hold:<request id>`, `commit:<request id>`, `release:<request id>`.
+  A call that fails on the network or with a 5xx is tried again (3 tries, 100 ms then 200 ms), and the
+  key makes a retry after a lost answer charge once. A client that retries a request with the same
+  `Idempotency-Key` header gets the same keys, so billing charges once for it too (the provider is
+  called again, that cost is ours).
+- If billing cannot be reached for the hold, the answer is 503 `billing_unavailable` and no provider
+  is called. If it cannot be reached for the commit, the answer is still delivered, the failure is
+  logged, and the hold expires on its own (a small loss we accept and watch).
+- A hold the billing service already expired answers 409 on commit. The router logs it and the
+  answer is not touched.
+- The commit `outcome` is `ok`, `partial` or `client_disconnected`, with `+estimated` when the
+  numbers are the router's own count. The router sends token counts only, never amounts.
+
+Try it against the real billing API with a throw away database (the `dev_seed` example in
+graphrt-billing seeds prices and two wallets):
+
+```sh
+# in graphrt-billing
+export DATABASE_URL=postgres://...
+cargo run -p graphrt-billing-api --example dev_seed
+BILLING_SERVICE_TOKEN=dev-svc cargo run -p graphrt-billing-api
+# in graphrt-router
+BILLING_URL=http://127.0.0.1:8081 BILLING_SERVICE_TOKEN=dev-svc \
+  ROUTER_ENABLE_MOCK=1 ROUTER_SERVICE_TOKENS=t cargo run
+curl -si localhost:8080/v1/chat/completions -H 'authorization: Bearer t' -H 'x-graphrt-user: alice' \
+  -H 'content-type: application/json' \
+  -d '{"model":"mock-small","messages":[{"role":"user","content":"hi"}]}'
+```
+
 ## Logs
 
 One line per request, metadata only: request id, owner and actor ids, provider, model, token
@@ -124,7 +163,7 @@ fails if any canary shows up.
 ## Layout
 
 - `src/provider/`: `Provider` trait, Anthropic adapter, SSE decoder, mock provider.
-- `src/meter/`: `Meter` trait, `NoopMeter`.
+- `src/meter/`: `Meter` trait, `NoopMeter`, `BillingMeter`.
 - `src/app.rs`: routes, token check, the request flow.
 - `docs/`: API contracts (OpenAPI) for the router and for a billing service.
 
@@ -136,7 +175,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-No test calls a real provider or a paid model.
+No test calls a real provider or a paid model. The billing tests run the router against an in-memory
+fake of the contract (`tests/common/billing_fake.rs`) over real HTTP; this repo never imports billing code.
 
 ## License
 

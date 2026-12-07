@@ -1,0 +1,260 @@
+//! `BillingMeter`: a thin HTTP client for a billing service that implements
+//! `docs/billing-contract.openapi.yaml`. No price, margin or rate lives here.
+
+use std::time::Duration;
+
+use async_trait::async_trait;
+use reqwest::{Client, Method, StatusCode};
+use serde_json::{Value, json};
+
+use super::{CommitRequest, Meter, MeterError, OwnerKind, Reservation, ReserveRequest, Settlement};
+
+#[derive(Debug, Clone)]
+pub struct BillingSettings {
+    /// Base URL of the billing service, no trailing path.
+    pub base_url: String,
+    pub service_token: String,
+    /// How long a hold lives when nobody settles it. Longer than the longest stream.
+    pub hold_ttl_secs: i64,
+    /// Tries per call (first try included) for network errors and 5xx.
+    pub attempts: u32,
+    /// Wait before the second try. It doubles for each further try.
+    pub retry_delay: Duration,
+    /// Time limit for one HTTP call.
+    pub timeout: Duration,
+}
+
+impl BillingSettings {
+    pub fn new(base_url: impl Into<String>, service_token: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into().trim_end_matches('/').to_owned(),
+            service_token: service_token.into(),
+            hold_ttl_secs: 900,
+            attempts: 3,
+            retry_delay: Duration::from_millis(100),
+            timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+pub struct BillingMeter {
+    http: Client,
+    settings: BillingSettings,
+}
+
+/// What one HTTP exchange came to.
+enum Answer {
+    Ok(Value),
+    /// The call reached billing and billing said no.
+    Refused {
+        status: StatusCode,
+        body: Value,
+    },
+    /// Network error, timeout or 5xx. Worth another try.
+    Transient,
+}
+
+impl BillingMeter {
+    pub fn new(settings: BillingSettings) -> Result<Self, reqwest::Error> {
+        let http = Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(settings.timeout)
+            .build()?;
+        Ok(Self { http, settings })
+    }
+
+    async fn once(&self, path: &str, key: &str, body: Option<&Value>) -> Answer {
+        let url = format!("{}{}", self.settings.base_url, path);
+        let mut req = self
+            .http
+            .request(Method::POST, url)
+            .bearer_auth(&self.settings.service_token)
+            .header("idempotency-key", key);
+        if let Some(body) = body {
+            req = req.json(body);
+        } else {
+            req = req.header("content-type", "application/json").body("{}");
+        }
+        let Ok(res) = req.send().await else {
+            return Answer::Transient;
+        };
+        let status = res.status();
+        if status.is_server_error() {
+            return Answer::Transient;
+        }
+        // An unreadable body from a 2xx is treated as empty and fails later where it matters.
+        let body: Value = res.json().await.unwrap_or(Value::Null);
+        if status.is_success() {
+            Answer::Ok(body)
+        } else {
+            Answer::Refused { status, body }
+        }
+    }
+
+    /// POST with retries. Every write carries an idempotency key, so a retry after a lost
+    /// answer replays the first result instead of charging twice.
+    async fn call(&self, path: &str, key: &str, body: Option<&Value>) -> Result<Value, Refusal> {
+        let mut delay = self.settings.retry_delay;
+        for attempt in 1..=self.settings.attempts.max(1) {
+            match self.once(path, key, body).await {
+                Answer::Ok(v) => return Ok(v),
+                Answer::Refused { status, body } => return Err(Refusal::Refused { status, body }),
+                Answer::Transient => {
+                    if attempt < self.settings.attempts {
+                        tokio::time::sleep(delay).await;
+                        delay = delay.saturating_mul(2);
+                    }
+                }
+            }
+        }
+        Err(Refusal::Unavailable)
+    }
+}
+
+enum Refusal {
+    Refused { status: StatusCode, body: Value },
+    Unavailable,
+}
+
+fn error_code(body: &Value) -> &str {
+    body["error"]["code"].as_str().unwrap_or("unknown")
+}
+
+fn int(v: &Value, field: &str) -> i64 {
+    v[field].as_i64().unwrap_or(0)
+}
+
+/// Translate a refusal of `POST /v1/holds`.
+fn reserve_refusal(status: StatusCode, body: &Value) -> MeterError {
+    let e = &body["error"];
+    match (status, error_code(body)) {
+        (StatusCode::PAYMENT_REQUIRED, "insufficient_credit") => MeterError::InsufficientCredit {
+            requested_micro: int(e, "requested_micro"),
+            available_micro: int(e, "available_micro"),
+            resumable: e["resumable"].as_bool().unwrap_or(true),
+        },
+        (StatusCode::PAYMENT_REQUIRED, "trial_hold_limit_exceeded") => MeterError::TrialLimit {
+            requested_micro: int(e, "requested_micro"),
+            limit_micro: int(e, "limit_micro"),
+        },
+        (StatusCode::UNPROCESSABLE_ENTITY, "model_not_priced") => MeterError::ModelNotPriced,
+        (StatusCode::FORBIDDEN, "wallet_frozen") => MeterError::WalletFrozen,
+        (_, code) => MeterError::Rejected(format!("{} {code}", status.as_u16())),
+    }
+}
+
+fn closed_or_rejected(status: StatusCode, body: &Value) -> MeterError {
+    match (status, error_code(body)) {
+        (StatusCode::CONFLICT, "hold_not_open") | (StatusCode::NOT_FOUND, "hold_not_found") => {
+            MeterError::HoldClosed
+        }
+        (_, code) => MeterError::Rejected(format!("{} {code}", status.as_u16())),
+    }
+}
+
+#[async_trait]
+impl Meter for BillingMeter {
+    fn charges(&self) -> bool {
+        true
+    }
+
+    async fn reserve(&self, req: &ReserveRequest) -> Result<Reservation, MeterError> {
+        let p = &req.principal;
+        let mut body = json!({
+            "owner_kind": p.kind.as_str(),
+            "owner_ref": p.owner_ref,
+            "actor_account_id": p.actor,
+            "request_id": req.request_id,
+            "ttl_seconds": self.settings.hold_ttl_secs,
+            "estimate": {
+                "provider": req.provider,
+                "model": req.model,
+                "input_tokens": req.input_tokens,
+                "max_output_tokens": req.max_output_tokens,
+            },
+        });
+        if let Some(obj) = body.as_object_mut() {
+            if p.kind == OwnerKind::Team {
+                obj.insert("context_team_id".into(), json!(p.owner_ref));
+            }
+            if let Some(run) = &req.run_id {
+                obj.insert("run_id".into(), json!(run));
+            }
+        }
+        let key = format!("hold:{}", req.request_id);
+        match self.call("/v1/holds", &key, Some(&body)).await {
+            Ok(v) => {
+                let hold_id = v["hold_id"]
+                    .as_str()
+                    .ok_or_else(|| MeterError::Rejected("hold without id".into()))?
+                    .to_owned();
+                Ok(Reservation {
+                    hold_id: Some(hold_id),
+                    request_id: req.request_id.clone(),
+                    held_micro: int(&v, "held_micro"),
+                    available_after_micro: v["available_micro"].as_i64(),
+                })
+            }
+            Err(Refusal::Refused { status, body }) => Err(reserve_refusal(status, &body)),
+            Err(Refusal::Unavailable) => Err(MeterError::Unavailable),
+        }
+    }
+
+    async fn commit(
+        &self,
+        reservation: &Reservation,
+        commit: &CommitRequest,
+    ) -> Result<Settlement, MeterError> {
+        let Some(hold_id) = &reservation.hold_id else {
+            return Ok(Settlement {
+                available_micro: None,
+            });
+        };
+        let u = commit.usage;
+        let outcome = if commit.usage_estimated {
+            format!("{}+estimated", commit.outcome)
+        } else {
+            commit.outcome.to_owned()
+        };
+        let body = json!({
+            "primary": {
+                "provider": commit.provider,
+                "model": commit.model,
+                "tokens": {
+                    "input": u.input,
+                    "output": u.output,
+                    "cache_read": u.cache_read,
+                    "cache_write": u.cache_write,
+                    "reasoning": u.reasoning,
+                },
+            },
+            "outcome": outcome,
+        });
+        let key = format!("commit:{}", reservation.request_id);
+        match self
+            .call(&format!("/v1/holds/{hold_id}/commit"), &key, Some(&body))
+            .await
+        {
+            Ok(v) => Ok(Settlement {
+                available_micro: v["available_micro"].as_i64(),
+            }),
+            Err(Refusal::Refused { status, body }) => Err(closed_or_rejected(status, &body)),
+            Err(Refusal::Unavailable) => Err(MeterError::Unavailable),
+        }
+    }
+
+    async fn release(&self, reservation: &Reservation) -> Result<(), MeterError> {
+        let Some(hold_id) = &reservation.hold_id else {
+            return Ok(());
+        };
+        let key = format!("release:{}", reservation.request_id);
+        match self
+            .call(&format!("/v1/holds/{hold_id}/release"), &key, None)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(Refusal::Refused { status, body }) => Err(closed_or_rejected(status, &body)),
+            Err(Refusal::Unavailable) => Err(MeterError::Unavailable),
+        }
+    }
+}

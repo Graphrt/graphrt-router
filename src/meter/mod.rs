@@ -9,8 +9,10 @@ use thiserror::Error;
 
 use crate::provider::Usage;
 
+mod billing;
 mod noop;
 
+pub use billing::{BillingMeter, BillingSettings};
 pub use noop::NoopMeter;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

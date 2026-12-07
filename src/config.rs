@@ -54,7 +54,16 @@ pub struct Config {
     pub anthropic_base_url: String,
     pub anthropic_api_key: Option<String>,
     pub enable_mock_provider: bool,
+    /// Billing service. Without it the router runs with `NoopMeter`.
+    pub billing: Option<BillingConfig>,
     pub limits: Limits,
+}
+
+#[derive(Clone)]
+pub struct BillingConfig {
+    pub url: String,
+    pub service_token: String,
+    pub hold_ttl_secs: i64,
 }
 
 impl std::fmt::Debug for Config {
@@ -66,6 +75,7 @@ impl std::fmt::Debug for Config {
             .field("anthropic_base_url", &self.anthropic_base_url)
             .field("anthropic_api_key", &self.anthropic_api_key.is_some())
             .field("enable_mock_provider", &self.enable_mock_provider)
+            .field("billing_url", &self.billing.as_ref().map(|b| &b.url))
             .field("limits", &self.limits)
             .finish()
     }
@@ -126,6 +136,29 @@ impl Config {
                 reason: "must be at least 1".into(),
             });
         }
+        let billing = match get("BILLING_URL").filter(|u| !u.trim().is_empty()) {
+            None => None,
+            Some(url) => {
+                let service_token = get("BILLING_SERVICE_TOKEN")
+                    .filter(|t| !t.trim().is_empty())
+                    .ok_or(ConfigError::Invalid {
+                        name: "BILLING_SERVICE_TOKEN",
+                        reason: "required when BILLING_URL is set".into(),
+                    })?;
+                let hold_ttl_secs = number(&get, "ROUTER_HOLD_TTL_SECS", 900_i64)?;
+                if hold_ttl_secs <= i64::try_from(limits.max_stream_secs).unwrap_or(i64::MAX) {
+                    return Err(ConfigError::Invalid {
+                        name: "ROUTER_HOLD_TTL_SECS",
+                        reason: "must be longer than ROUTER_MAX_STREAM_SECS".into(),
+                    });
+                }
+                Some(BillingConfig {
+                    url,
+                    service_token,
+                    hold_ttl_secs,
+                })
+            }
+        };
         Ok(Self {
             bind,
             service_tokens,
@@ -134,6 +167,7 @@ impl Config {
                 .unwrap_or_else(|| "https://api.anthropic.com".into()),
             anthropic_api_key: get("ANTHROPIC_API_KEY").filter(|k| !k.trim().is_empty()),
             enable_mock_provider: flag(get("ROUTER_ENABLE_MOCK")),
+            billing,
             limits,
         })
     }
@@ -172,6 +206,38 @@ mod tests {
         .expect("config parses");
         assert_eq!(cfg.service_tokens, vec!["a", "b"]);
         assert_eq!(cfg.limits.default_max_tokens, 100);
+    }
+
+    #[test]
+    fn billing_needs_its_token_and_a_ttl_longer_than_streams() {
+        let base = [("ROUTER_SERVICE_TOKENS", "a"), ("BILLING_URL", "http://b")];
+        assert!(matches!(
+            Config::from_lookup(lookup(&base)),
+            Err(ConfigError::Invalid {
+                name: "BILLING_SERVICE_TOKEN",
+                ..
+            })
+        ));
+        let mut ok = base.to_vec();
+        ok.push(("BILLING_SERVICE_TOKEN", "svc"));
+        let cfg = Config::from_lookup(lookup(&ok)).expect("config parses");
+        assert_eq!(cfg.billing.as_ref().map(|b| b.hold_ttl_secs), Some(900));
+        assert!(!format!("{cfg:?}").contains("svc"));
+        let mut short = ok.clone();
+        short.push(("ROUTER_HOLD_TTL_SECS", "600"));
+        assert!(matches!(
+            Config::from_lookup(lookup(&short)),
+            Err(ConfigError::Invalid {
+                name: "ROUTER_HOLD_TTL_SECS",
+                ..
+            })
+        ));
+        assert!(
+            Config::from_lookup(lookup(&[("ROUTER_SERVICE_TOKENS", "a")]))
+                .expect("config parses")
+                .billing
+                .is_none()
+        );
     }
 
     #[test]
