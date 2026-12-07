@@ -190,7 +190,26 @@ pub fn fingerprint(req: &NormalizedRequest) -> String {
     for m in &req.messages {
         field("role", m.role.as_str());
         field("text", &m.text);
+        for c in &m.tool_calls {
+            field("call", &c.id);
+            field("call_name", &c.name);
+            field("call_args", &c.arguments);
+        }
+        for r in &m.tool_results {
+            field("result_for", &r.call_id);
+            field("result", &r.content);
+        }
     }
+    for t in &req.tools {
+        field("tool", &t.name);
+        field("tool_description", t.description.as_deref().unwrap_or(""));
+        field("tool_schema", &t.parameters.to_string());
+    }
+    field("tool_choice", &format!("{:?}", req.tool_choice));
+    field(
+        "parallel_tool_calls",
+        &format!("{:?}", req.parallel_tool_calls),
+    );
     field("max_tokens", &req.max_tokens.to_string());
     field("temperature", &format!("{:?}", req.temperature));
     field("top_p", &format!("{:?}", req.top_p));
@@ -281,5 +300,68 @@ mod tests {
             confirmer(true).check("true", &who("a"), "fp"),
             Err(Rejected::Invalid)
         );
+    }
+
+    fn request() -> NormalizedRequest {
+        use crate::provider::{NormMessage, Role};
+        NormalizedRequest {
+            model: "m".into(),
+            system: None,
+            messages: vec![NormMessage::text(Role::User, "hi")],
+            max_tokens: 10,
+            temperature: None,
+            top_p: None,
+            stop: Vec::new(),
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: None,
+        }
+    }
+
+    #[test]
+    fn the_fingerprint_follows_tools_calls_and_results() {
+        use crate::provider::{ToolCall, ToolChoice, ToolDef, ToolResult};
+        let base = fingerprint(&request());
+        assert_eq!(base, fingerprint(&request()));
+        let tool = |name: &str, schema: serde_json::Value| ToolDef {
+            name: name.into(),
+            description: None,
+            parameters: schema,
+        };
+        let mut a = request();
+        a.tools
+            .push(tool("clock", serde_json::json!({"type": "object"})));
+        assert_ne!(fingerprint(&a), base, "adding a tool is another request");
+        let mut b = request();
+        b.tools.push(tool(
+            "clock",
+            serde_json::json!({"type": "object", "properties": {"tz": {}}}),
+        ));
+        assert_ne!(fingerprint(&a), fingerprint(&b), "another schema");
+        let mut c = a.clone();
+        c.tool_choice = Some(ToolChoice::Required);
+        assert_ne!(fingerprint(&a), fingerprint(&c));
+        let mut d = a.clone();
+        d.parallel_tool_calls = Some(false);
+        assert_ne!(fingerprint(&a), fingerprint(&d));
+        let mut e = request();
+        e.messages[0].tool_calls.push(ToolCall {
+            id: "c".into(),
+            name: "f".into(),
+            arguments: "{}".into(),
+        });
+        let mut f = e.clone();
+        f.messages[0].tool_calls[0].arguments = "{\"x\":1}".into();
+        assert_ne!(fingerprint(&e), base);
+        assert_ne!(fingerprint(&e), fingerprint(&f));
+        let mut g = request();
+        g.messages[0].tool_results.push(ToolResult {
+            call_id: "c".into(),
+            name: "f".into(),
+            content: "one".into(),
+        });
+        let mut h = g.clone();
+        h.messages[0].tool_results[0].content = "two".into();
+        assert_ne!(fingerprint(&g), fingerprint(&h));
     }
 }
