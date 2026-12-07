@@ -8,8 +8,13 @@ use futures_util::Stream;
 use thiserror::Error;
 
 pub mod anthropic;
+pub mod breaker;
+pub mod fallback;
+pub mod gemini;
 pub mod mock;
+pub mod openai;
 pub mod sse;
+mod stream;
 
 /// Token usage as the provider reported it. Every kind is its own number so billing can
 /// price them separately. `input` does not include cache tokens.
@@ -162,6 +167,10 @@ pub enum ProviderError {
     /// No key is configured for this provider and the caller brought none.
     #[error("provider has no api key configured")]
     NotConfigured,
+    /// The circuit breaker is open: the provider failed again and again and is being left
+    /// alone for a while. No call was made.
+    #[error("provider is paused after repeated failures")]
+    CircuitOpen { retry_after_secs: u64 },
 }
 
 #[async_trait]

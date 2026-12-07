@@ -1,0 +1,84 @@
+# Providers, fallback and circuit breakers
+
+Three providers are built in. Each is an adapter behind the same `Provider` trait and reports
+usage as separate numbers (input, output, cache read, cache write, reasoning) so billing never
+counts a token twice.
+
+| Provider | Key | Models | Notes |
+|---|---|---|---|
+| `anthropic` | `ANTHROPIC_API_KEY` | `claude-*` | |
+| `openai` | `OPENAI_API_KEY` (`OPENAI_BASE_URL`) | `gpt-*`, `chatgpt-*`, `o1*`, `o3*`, `o4*` | `prompt_tokens` includes cached tokens and `completion_tokens` includes reasoning, so both are split out. `temperature`, `top_p` and `stop` are not sent to reasoning models (`o*`, `gpt-5*`): they answer 400 to them |
+| `gemini` | `GEMINI_API_KEY` (`GEMINI_BASE_URL`) | `gemini-*` | The key goes in a header, not the URL. Thinking tokens are reported apart from the answer, and are billed as `reasoning`. Use a key from a **paid** project: on the free tier Google reads and learns from prompts |
+
+A provider without a key is still there; its turn in a fallback list is just skipped.
+
+## Fallback
+
+Only a routed request (`graphrt-auto`) falls back. Each tier lists its models in the routing
+config: `[first choice, backup 1, backup 2]`. A request that names a model is never moved to
+another one.
+
+A provider is passed over when it times out, cannot be reached, answers 429 or 5xx/529, sends
+something unreadable, or the router's own key for it is refused. Before that, a 429 (when its
+`Retry-After` is at most one second) or an upstream error is **tried once more on the same
+provider** after a short random wait (`ROUTER_FALLBACK_RETRY_MS`, 150 ms, up to half as much
+again is added). A `4xx` that is the caller's doing (bad input) is the answer, it is not sent
+elsewhere, unless a provider has already failed (then it may be that backup's own objection and
+the next one is tried). If nobody answers the client gets the error of the first failure.
+
+A normal call gets `ROUTER_ATTEMPT_TIMEOUT_SECS` (120). Past it the call counts as a timeout, so
+a provider that accepts the connection and then says nothing does not hold the request for
+minutes. A very long answer (tens of thousands of tokens) can need more: raise it.
+
+A stream is read up to its first token inside the router. An error, an end or a silence of more
+than `ROUTER_FIRST_TOKEN_TIMEOUT_SECS` (30) before that goes to the next provider, nothing
+having reached the client. After the first token the stream stays with its provider: if it
+breaks, the client gets the terminal error event and what was delivered is charged. Another
+model is never joined into the middle of a sentence.
+
+## What the user pays
+
+The price is **locked per tier**. The hold is made for the first model of the tier, and the
+commit names that same model, with the token counts of whoever answered. So a fallback never
+raises the price, and the hold is an upper bound as it always was. The commit adds
+`served_by` (the provider and model that really answered) so the real cost can be reported.
+`docs/billing-contract.md` has the detail.
+
+**Guard.** The config refuses, when it is loaded, a backup that would lose money. Billing sells a
+tier at `provider cost / (1 - margin - fee - ppn)`; `pricing_guard` in the routing config holds
+those shares (basis points, default 3000, 150, 991 as in the plan) and each backup's price per
+million input and output tokens has to be at or under the tier model's price divided by what is
+left (about 1.71 times). The error names the tier, the backup, the price and the limit. Keep
+`pricing_guard` equal to what billing really uses. The guard compares prices per token only: it
+does not know how many tokens another provider counts for the same text, nor the cost of Jev.
+
+What follows from that: when a backup is more expensive than the model it replaces, the
+difference is ours. Keep backups at about the same price (the default config does), and watch
+`fallback_hops` in the logs and `served_by` in billing.
+
+## Circuit breaker
+
+One per provider. After `ROUTER_BREAKER_FAILURES` (5) failed calls in a row, all inside
+`ROUTER_BREAKER_WINDOW_SECS` (30), the provider is paused: its calls are not made for
+`ROUTER_BREAKER_OPEN_SECS` (20), so a dead provider costs no time and the next provider is tried
+at once. Then **one** request is let through as a probe. If it works the breaker closes, if it
+fails the pause starts over. A success resets the count.
+
+- What counts as a failure: timeout, connection error, 429, 5xx, an unreadable answer, a
+  refused router key. A 4xx for a bad request means the provider is alive and counts as a
+  success. A missing key counts as nothing.
+- A stream that breaks after its first token counts as a failure too.
+- A request with its own provider key (`x-graphrt-provider-key`) never touches a breaker: their
+  key being wrong says nothing about the provider.
+- A request that names a model and finds its provider paused is answered at once with
+  `503 provider_unavailable` and a `Retry-After`. A routed request just goes on to the next
+  provider; if all are paused it gets the same 503.
+
+The log line of a routed request has `fallback_hops` (0 = first choice) and `passed_over` (why
+each earlier provider was skipped: `unavailable`, `rate_limited`, `circuit_open`, `auth`,
+`protocol`, `not_configured`). Breaker changes are logged at `info` and `warn` with the provider
+name.
+
+## Not here yet
+
+Breakers per model (they are per provider).

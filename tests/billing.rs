@@ -195,6 +195,8 @@ async fn unpriced_model_is_404_and_nothing_is_held() {
 #[tokio::test]
 async fn provider_failure_releases_the_hold_and_the_balance_is_back() {
     let r = rig().await;
+    // The router tries once more on the same provider before it gives up.
+    r.mock.push(Script::FailEarly(MockFailure::Unavailable));
     r.mock.push(Script::FailEarly(MockFailure::Unavailable));
     let res = send(&r.router, post(&chat_request(json!({})), &alice())).await;
     assert_eq!(res.status, 502);
@@ -482,11 +484,14 @@ async fn stream_dropped_halfway_charges_what_was_produced() {
 #[tokio::test]
 async fn stream_that_breaks_before_any_token_releases_the_hold() {
     let r = rig().await;
-    r.mock.push(Script::FailMidStream {
-        pieces: vec![],
-        usage: None,
-        failure: MockFailure::Unavailable,
-    });
+    // The router tries once more on the same provider before it gives up.
+    for _ in 0..2 {
+        r.mock.push(Script::FailMidStream {
+            pieces: vec![],
+            usage: None,
+            failure: MockFailure::Unavailable,
+        });
+    }
     let res = send(
         &r.router,
         post(&chat_request(json!({"stream": true})), &alice()),

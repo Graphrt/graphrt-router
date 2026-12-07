@@ -20,6 +20,7 @@ use tower::ServiceExt;
 
 pub mod billing_fake;
 pub mod fake;
+pub mod http_fake;
 pub mod jev_fake;
 
 pub const TOKEN: &str = "test-token";

@@ -133,10 +133,12 @@ impl From<&Usage> for UsageBody {
             .input
             .saturating_add(u.cache_read)
             .saturating_add(u.cache_write);
+        // OpenAI counts reasoning tokens inside completion_tokens too.
+        let completion = u.output.saturating_add(u.reasoning);
         Self {
             prompt_tokens: prompt,
-            completion_tokens: u.output,
-            total_tokens: prompt.saturating_add(u.output),
+            completion_tokens: completion,
+            total_tokens: prompt.saturating_add(completion),
             prompt_tokens_details: PromptDetails {
                 cached_tokens: u.cache_read,
             },

@@ -86,6 +86,14 @@ pub struct AuxUsage {
     pub usage: Usage,
 }
 
+/// The provider and model that really answered, when it is not the one the request is priced
+/// as (a fallback). Billing may record it; the price is not changed by it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServedBy {
+    pub provider: String,
+    pub model: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct CommitRequest {
     pub provider: String,
@@ -94,6 +102,7 @@ pub struct CommitRequest {
     /// The tier that served the request, when it was routed.
     pub route_tier: Option<&'static str>,
     pub auxiliary: Vec<AuxUsage>,
+    pub served_by: Option<ServedBy>,
     /// How the request ended: `ok`, `partial` (the provider broke off after tokens went out),
     /// `client_disconnected`.
     pub outcome: &'static str,

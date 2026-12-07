@@ -25,8 +25,12 @@ configuration that reloads without a deploy. One escalation when a cheap answer 
 check. See [`docs/routing.md`](docs/routing.md) and what goes to Jev in
 [`docs/jev-privacy.md`](docs/jev-privacy.md).
 
-Not there yet: tool calling (answered with 400), images, other providers, fallback between
-providers, rate limits, real accounts and JWT (a static service token guards the API for now).
+Phase 7: OpenAI and Gemini behind the same `Provider` trait, a circuit breaker per provider and
+fallback between providers for a routed request (price locked per tier). See
+[`docs/fallback.md`](docs/fallback.md).
+
+Not there yet: tool calling (answered with 400), images, rate limits, real accounts and JWT (a
+static service token guards the API for now).
 
 ## Run it
 
@@ -62,6 +66,14 @@ off (never use it on a public address).
 | `BILLING_URL` | none | Base URL of a billing service. Setting it turns on `BillingMeter`; without it the router uses `NoopMeter` |
 | `BILLING_SERVICE_TOKEN` | none | Bearer token for the billing service. Required with `BILLING_URL` |
 | `ROUTER_HOLD_TTL_SECS` | 900 | How long an unsettled hold lives. Must be longer than `ROUTER_MAX_STREAM_SECS` |
+| `OPENAI_API_KEY` | none | The router's own OpenAI key. `OPENAI_BASE_URL` (default `https://api.openai.com`) |
+| `GEMINI_API_KEY` | none | The router's own Gemini key, from a paid project. `GEMINI_BASE_URL` (default `https://generativelanguage.googleapis.com`) |
+| `ROUTER_BREAKER_FAILURES` | 5 | Failed calls in a row that pause a provider |
+| `ROUTER_BREAKER_WINDOW_SECS` | 30 | The failures have to fall inside this long a stretch |
+| `ROUTER_BREAKER_OPEN_SECS` | 20 | How long a paused provider is left alone before one request probes it |
+| `ROUTER_FALLBACK_RETRY_MS` | 150 | Wait before the one retry on the same provider after a 429 or 5xx |
+| `ROUTER_ATTEMPT_TIMEOUT_SECS` | 120 | One normal (not streamed) provider call gets this long, then it counts as failed and the next provider is tried |
+| `ROUTER_FIRST_TOKEN_TIMEOUT_SECS` | 30 | A stream with no first token by then goes to the next provider |
 | `ROUTER_ROUTING_CONFIG` | built in | Path of the routing JSON (tiers, models, provider prices, rules). Read again while running |
 | `ROUTER_ROUTING_RELOAD_SECS` | 30 | How often that file is checked. 0 never |
 | `JEV_API_KEY` | none | Turns on the hosted scorer (Jev). Without it only the rules score |
@@ -117,6 +129,7 @@ Errors use the OpenAI envelope `{"error": {"message", "type", "code", ...}}`.
 | 404 | `model_not_found` / `model_not_available` | Unknown model, or no price for it |
 | 429 | `provider_rate_limited` | With `Retry-After` |
 | 502 | `provider_unavailable`, `provider_auth_failed`, `provider_protocol_error`, `billing_error` | Upstream trouble |
+| 503 | `provider_unavailable` | The provider failed repeatedly and is paused for a moment. Has `Retry-After`. A routed request only gets this when every provider of its tier is paused |
 | 503 | `billing_unavailable` | The meter cannot be reached. Requests with credit stop (fail closed). A request with its own key is not affected |
 
 ### Expensive requests
@@ -192,7 +205,7 @@ fails if any canary shows up.
 
 ## Layout
 
-- `src/provider/`: `Provider` trait, Anthropic adapter, SSE decoder, mock provider.
+- `src/provider/`: `Provider` trait, Anthropic, OpenAI and Gemini adapters, circuit breaker, fallback, SSE decoder, mock provider.
 - `src/meter/`: `Meter` trait, `NoopMeter`, `BillingMeter`.
 - `src/routing/`: tiers, the rule scorer, `JevScorer`, the planner, the config store, the answer check.
 - `config/routing.default.json`: the routing configuration that ships with the router.

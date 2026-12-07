@@ -194,6 +194,16 @@ components:
         route_tier:
           type: string
           description: lite, standard or pro, for a routed request
+        served_by:
+          type: object
+          description: >
+            Only when a backup provider answered. The price stays the one of `primary` (the
+            model of the tier), so the user pays the same whoever served the request; this is
+            the provider and model that really did, for cost reports. Optional to read.
+          required: [provider, model]
+          properties:
+            provider: { type: string }
+            model: { type: string }
         outcome:
           type: string
           description: ok, partial, client_disconnected. The router adds +estimated when it counted the tokens itself.

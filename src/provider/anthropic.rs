@@ -9,6 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::sse::SseDecoder;
+use super::stream::spawn_stream;
 use super::{
     Credentials, EventStream, FinishReason, NormalizedRequest, NormalizedResponse, Provider,
     ProviderError, StreamEvent, Usage,
@@ -230,7 +231,7 @@ impl Provider for AnthropicProvider {
     ) -> Result<EventStream, ProviderError> {
         let res = self.send(req, creds, true).await?;
         let mut bytes = res.bytes_stream();
-        let stream = async_stream_like(move |tx| async move {
+        let stream = spawn_stream(move |tx| async move {
             let mut decoder = SseDecoder::new();
             loop {
                 // Stop at once when the consumer is gone, so the provider call is cancelled
@@ -318,33 +319,5 @@ fn translate(event: Option<&str>, data: &str) -> Result<Vec<StreamEvent>, Provid
             }),
         },
         _ => Ok(Vec::new()),
-    }
-}
-
-/// Build an `EventStream` from a producer task. Dropping the stream drops the receiver, the
-/// producer's next send fails, and it returns, which drops the upstream HTTP body and so
-/// cancels the provider call.
-fn async_stream_like<F, Fut>(producer: F) -> EventStream
-where
-    F: FnOnce(tokio::sync::mpsc::Sender<Result<StreamEvent, ProviderError>>) -> Fut,
-    Fut: std::future::Future<Output = ()> + Send + 'static,
-{
-    let (tx, rx) = tokio::sync::mpsc::channel(16);
-    tokio::spawn(producer(tx));
-    Box::pin(ReceiverStream { rx })
-}
-
-struct ReceiverStream {
-    rx: tokio::sync::mpsc::Receiver<Result<StreamEvent, ProviderError>>,
-}
-
-impl futures_util::Stream for ReceiverStream {
-    type Item = Result<StreamEvent, ProviderError>;
-
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        self.rx.poll_recv(cx)
     }
 }

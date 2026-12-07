@@ -20,7 +20,11 @@ use crate::config::Config;
 use crate::meter::{BillingMeter, BillingSettings, Meter, NoopMeter};
 use crate::provider::Registry;
 use crate::provider::anthropic::AnthropicProvider;
+use crate::provider::breaker::BreakerSettings;
+use crate::provider::fallback::FallbackSettings;
+use crate::provider::gemini::GeminiProvider;
 use crate::provider::mock::MockProvider;
+use crate::provider::openai::OpenAiProvider;
 use crate::routing::{JevScorer, JevSettings, Planner, RoutingStore, Scorer};
 
 /// Providers and meter described by the configuration.
@@ -30,7 +34,21 @@ pub fn build_state(config: &Config) -> anyhow::Result<app::AppState> {
         config.anthropic_api_key.clone(),
     )
     .context("could not build the anthropic client")?;
-    let mut registry = Registry::new().with(Arc::new(anthropic));
+    let openai = OpenAiProvider::new(
+        config.openai_base_url.clone(),
+        config.openai_api_key.clone(),
+    )
+    .context("could not build the openai client")?;
+    let gemini = GeminiProvider::new(
+        config.gemini_base_url.clone(),
+        config.gemini_api_key.clone(),
+    )
+    .context("could not build the gemini client")?;
+    // A provider with no key is still listed: it is skipped when its turn comes.
+    let mut registry = Registry::new()
+        .with(Arc::new(anthropic))
+        .with(Arc::new(openai))
+        .with(Arc::new(gemini));
     if config.enable_mock_provider {
         registry = registry.with(Arc::new(MockProvider::new()));
     }
@@ -42,7 +60,19 @@ pub fn build_state(config: &Config) -> anyhow::Result<app::AppState> {
             Arc::new(BillingMeter::new(settings).context("could not build the billing client")?)
         }
     };
-    let state = app::AppState::new(registry, meter, config);
+    let r = config.resilience;
+    let state = app::AppState::new(registry, meter, config).with_resilience(
+        BreakerSettings {
+            failure_threshold: r.breaker_failures,
+            window: std::time::Duration::from_secs(r.breaker_window_secs),
+            open_for: std::time::Duration::from_secs(r.breaker_open_secs),
+        },
+        FallbackSettings {
+            retry_delay: std::time::Duration::from_millis(r.retry_delay_ms),
+            first_token_timeout: std::time::Duration::from_secs(r.first_token_timeout_secs),
+            attempt_timeout: std::time::Duration::from_secs(r.attempt_timeout_secs),
+        },
+    );
     let registry = state.registry();
     let store = match &config.routing.config_path {
         Some(path) => RoutingStore::from_file(path, registry)

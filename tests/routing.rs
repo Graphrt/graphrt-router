@@ -509,6 +509,8 @@ async fn pro_has_nowhere_to_go_and_neither_do_streams_or_a_disabled_config() {
 async fn when_the_higher_tier_fails_the_first_answer_is_delivered_and_its_hold_released() {
     let b = billed(&routing_json(1), None).await;
     b.rig.mock.push(blank());
+    // The second call is tried again once before it counts as failed.
+    b.rig.mock.push(Script::FailEarly(MockFailure::Unavailable));
     b.rig.mock.push(Script::FailEarly(MockFailure::Unavailable));
     let res = send(
         &b.rig.router,
@@ -790,4 +792,48 @@ async fn a_router_does_not_start_on_a_broken_config() {
         .err()
         .expect("refused");
     assert!(err.to_string().contains("tier pro has no model"), "{err}");
+}
+
+// --- retries with the same Idempotency-Key ----------------------------------------------
+
+#[tokio::test]
+async fn a_retry_with_the_same_key_keeps_the_first_tier_even_if_jev_changes_its_mind() {
+    let jev = FakeJev::start(JevMode::Answer {
+        weights: [0.9, 0.05, 0.05],
+        confidence: 0.9,
+    })
+    .await;
+    let b = billed(&routing_json(1), Some(jev_scorer(&jev.url, 2_000, 100))).await;
+    let mut h = hint("extract").to_vec();
+    h.push(("idempotency-key", "retry-me-1"));
+    let first = send(&b.rig.router, post(&auto_request(json!({})), &h)).await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(first.headers["x-graphrt-tier"], "lite");
+
+    jev.set(JevMode::Answer {
+        weights: [0.0, 0.0, 1.0],
+        confidence: 0.9,
+    });
+    let again = send(&b.rig.router, post(&auto_request(json!({})), &h)).await;
+    assert_eq!(again.status, 200, "no 409 from billing: {}", again.body);
+    assert_eq!(again.headers["x-graphrt-tier"], "lite");
+    assert_eq!(
+        jev.bodies().len(),
+        1,
+        "jev is not asked again for the same key"
+    );
+    // Billing saw the same hold twice and charged it once.
+    assert_eq!(b.billing.holds().len(), 1);
+
+    // Another key, or none, is decided afresh.
+    let mut other = hint("extract").to_vec();
+    other.push(("idempotency-key", "retry-me-2"));
+    let r = send(&b.rig.router, post(&auto_request(json!({})), &other)).await;
+    assert_eq!(r.headers["x-graphrt-tier"], "pro");
+    let r = send(
+        &b.rig.router,
+        post(&auto_request(json!({})), &hint("extract")),
+    )
+    .await;
+    assert_eq!(r.headers["x-graphrt-tier"], "pro");
 }

@@ -47,6 +47,7 @@ pub enum MockFailure {
     RateLimited,
     Rejected,
     Auth,
+    NotConfigured,
 }
 
 impl MockFailure {
@@ -61,6 +62,7 @@ impl MockFailure {
                 message: "mock rejected the request".into(),
             },
             MockFailure::Auth => ProviderError::Auth,
+            MockFailure::NotConfigured => ProviderError::NotConfigured,
         }
     }
 }
@@ -68,6 +70,8 @@ impl MockFailure {
 #[derive(Clone)]
 pub struct MockProvider {
     inner: Arc<Inner>,
+    id: &'static str,
+    prefix: &'static str,
 }
 
 struct Inner {
@@ -75,6 +79,7 @@ struct Inner {
     calls: AtomicUsize,
     cancelled: AtomicBool,
     last_key: Mutex<Option<String>>,
+    down: Mutex<Option<MockFailure>>,
 }
 
 impl Default for MockProvider {
@@ -85,12 +90,21 @@ impl Default for MockProvider {
 
 impl MockProvider {
     pub fn new() -> Self {
+        Self::with_identity("mock", "mock-")
+    }
+
+    /// A mock that is a provider of its own: it has this id and serves the models that start
+    /// with this prefix. Lets a test have several providers to fall back between.
+    pub fn with_identity(id: &'static str, prefix: &'static str) -> Self {
         Self {
+            id,
+            prefix,
             inner: Arc::new(Inner {
                 queue: Mutex::new(VecDeque::new()),
                 calls: AtomicUsize::new(0),
                 cancelled: AtomicBool::new(false),
                 last_key: Mutex::new(None),
+                down: Mutex::new(None),
             }),
         }
     }
@@ -100,6 +114,14 @@ impl MockProvider {
     pub fn push(&self, script: Script) {
         if let Ok(mut q) = self.inner.queue.lock() {
             q.push_back(script);
+        }
+    }
+
+    /// Make every call that has no queued script fail with this, until set back to `None`.
+    /// A provider that is down, or that comes back.
+    pub fn set_down(&self, failure: Option<MockFailure>) {
+        if let Ok(mut d) = self.inner.down.lock() {
+            *d = failure;
         }
     }
 
@@ -119,6 +141,10 @@ impl MockProvider {
 
     fn next_script(&self, req: &NormalizedRequest) -> Script {
         let queued = self.inner.queue.lock().ok().and_then(|mut q| q.pop_front());
+        let down = self.inner.down.lock().ok().and_then(|d| *d);
+        if let (None, Some(failure)) = (&queued, down) {
+            return Script::FailEarly(failure);
+        }
         queued.unwrap_or_else(|| {
             let chars: usize = req.messages.iter().map(|m| m.text.chars().count()).sum();
             Script::Reply {
@@ -163,11 +189,11 @@ impl Drop for CancelGuard {
 #[async_trait]
 impl Provider for MockProvider {
     fn id(&self) -> &'static str {
-        "mock"
+        self.id
     }
 
     fn supports(&self, model: &str) -> bool {
-        model.starts_with("mock-")
+        model.starts_with(self.prefix)
     }
 
     async fn chat(

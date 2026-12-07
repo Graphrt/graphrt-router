@@ -70,6 +70,15 @@ A request routed by tier (`docs/routing.md`) uses the same three calls:
   separate hold with the request id `<request_id>:esc` (keys `hold:<id>:esc`, `commit:<id>:esc`).
   The first hold is committed for what the cheap attempt used.
 
+### Fallback between providers
+
+When the first provider of a tier is down and a backup answers, the commit is **priced as the
+tier's own model**: `primary.provider` and `primary.model` are the first model of the tier (the
+one the hold was made for), with the token counts the backup reported. The user pays the same
+whoever served the request, and the hold is an upper bound by construction. The commit adds
+`served_by: {provider, model}` with who really answered, so the real cost can be reported; a
+billing service that does not know the field can ignore it.
+
 ### `POST /v1/holds/{id}/release`
 
 For a provider failure before any token. `200 {hold_id, status}`, repeatable.

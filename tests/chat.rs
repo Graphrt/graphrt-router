@@ -40,8 +40,9 @@ async fn non_stream_reply_has_full_usage_in_openai_shape() {
     assert_eq!(v["choices"][0]["message"]["content"], "hi you");
     assert_eq!(v["choices"][0]["finish_reason"], "stop");
     assert_eq!(v["usage"]["prompt_tokens"], 450);
-    assert_eq!(v["usage"]["completion_tokens"], 20);
-    assert_eq!(v["usage"]["total_tokens"], 470);
+    // Like OpenAI, completion_tokens includes the reasoning tokens (20 + 7).
+    assert_eq!(v["usage"]["completion_tokens"], 27);
+    assert_eq!(v["usage"]["total_tokens"], 477);
     assert_eq!(v["usage"]["prompt_tokens_details"]["cached_tokens"], 300);
     assert_eq!(
         v["usage"]["completion_tokens_details"]["reasoning_tokens"],
@@ -193,6 +194,10 @@ async fn provider_failures_map_to_http_errors() {
         (MockFailure::Auth, 502, "provider_auth_failed"),
     ] {
         mock.push(Script::FailEarly(failure));
+        if matches!(failure, MockFailure::Unavailable) {
+            // The router tries a failing provider a second time before it gives up.
+            mock.push(Script::FailEarly(failure));
+        }
         let r = send(&router, post(&chat_request(json!({})), &[])).await;
         assert_eq!(r.status, status, "{}", r.body);
         assert_eq!(r.json()["error"]["code"], code);
@@ -205,7 +210,7 @@ async fn provider_failures_map_to_http_errors() {
 #[tokio::test]
 async fn stream_failing_before_a_token_is_an_http_error() {
     let (router, mock) = mock_router(Arc::new(NoopMeter));
-    mock.push(Script::FailEarly(MockFailure::Unavailable));
+    mock.set_down(Some(MockFailure::Unavailable));
     let r = send(&router, post(&chat_request(json!({"stream": true})), &[])).await;
     assert_eq!(r.status, 502);
 }
@@ -353,7 +358,7 @@ async fn personal_request_is_its_own_actor() {
 async fn provider_error_releases_the_reservation() {
     let meter = TestMeter::new();
     let (router, mock) = mock_router(meter.clone());
-    mock.push(Script::FailEarly(MockFailure::Unavailable));
+    mock.set_down(Some(MockFailure::Unavailable));
     let r = send(
         &router,
         post(&chat_request(json!({})), &[("x-graphrt-user", "u")]),
@@ -524,11 +529,14 @@ async fn stream_broken_after_tokens_commits_what_was_sent() {
 async fn stream_broken_before_any_token_releases() {
     let meter = TestMeter::new();
     let (router, mock) = mock_router(meter.clone());
-    mock.push(Script::FailMidStream {
-        pieces: vec![],
-        usage: None,
-        failure: MockFailure::Unavailable,
-    });
+    // Twice: the router tries a failing provider a second time before it gives up.
+    for _ in 0..2 {
+        mock.push(Script::FailMidStream {
+            pieces: vec![],
+            usage: None,
+            failure: MockFailure::Unavailable,
+        });
+    }
     let r = send(
         &router,
         post(
