@@ -36,7 +36,7 @@ use crate::openai::{
     UsageBody,
 };
 use crate::provider::{
-    Credentials, EventStream, FinishReason, NormalizedRequest, ProviderError, Registry,
+    Credentials, EventStream, FinishReason, NormalizedRequest, Provider, ProviderError, Registry,
     StreamEvent, Usage,
 };
 
@@ -478,6 +478,49 @@ async fn chat_completions(
     let norm = normalize(req, &state.limits).map_err(|e| ctx.fail(e))?;
     let creds = Credentials { api_key: byok_key };
 
+    // The rest runs in its own task. A client that hangs up drops this handler, and the
+    // reservation must still be settled, so nothing after the reserve may be cancelled with it.
+    let job = tokio::spawn(execute(
+        Arc::clone(&state.meter),
+        Arc::clone(&state.limits),
+        provider,
+        norm,
+        creds,
+        ctx,
+        Job {
+            principal,
+            run_id: header_str(&headers, HEADER_RUN)
+                .filter(|v| valid_id(v))
+                .map(str::to_owned),
+            confirmed: header_str(&headers, HEADER_CONFIRM) == Some("true"),
+        },
+    ));
+    job.await.map_err(|_| ApiError::internal())?
+}
+
+/// What the handler hands to the task that owns the request from the reserve on.
+struct Job {
+    principal: Option<Principal>,
+    run_id: Option<String>,
+    confirmed: bool,
+}
+
+async fn execute(
+    meter: Arc<dyn Meter>,
+    limits: Arc<Limits>,
+    provider: Arc<dyn Provider>,
+    norm: NormalizedRequest,
+    creds: Credentials,
+    ctx: Ctx,
+    job: Job,
+) -> Result<Response, ApiError> {
+    let Job {
+        principal,
+        run_id,
+        confirmed,
+    } = job;
+    let byok = ctx.byok;
+    let stream = ctx.stream;
     let settler = if byok {
         None
     } else {
@@ -488,28 +531,24 @@ async fn chat_completions(
                 actor: "anonymous".into(),
             }),
             request_id: ctx.request_id.clone(),
-            run_id: header_str(&headers, HEADER_RUN)
-                .filter(|v| valid_id(v))
-                .map(str::to_owned),
+            run_id,
             provider: ctx.provider_id.to_owned(),
             model: ctx.model.clone(),
             input_tokens: estimate::input_tokens(&norm),
             max_output_tokens: norm.max_tokens,
         };
-        let reservation = state
-            .meter
+        let reservation = meter
             .reserve(&reserve)
             .await
             .map_err(|e| ctx.fail(meter_error(&e)))?;
         let settler = Settler {
-            meter: Arc::clone(&state.meter),
+            meter: Arc::clone(&meter),
             reservation,
             provider: ctx.provider_id.to_owned(),
             model: ctx.model.clone(),
             request_id: ctx.request_id.clone(),
         };
-        let confirmed = header_str(&headers, HEADER_CONFIRM) == Some("true");
-        if let Some(err) = needs_confirmation(&settler.reservation, &state.limits, confirmed) {
+        if let Some(err) = needs_confirmation(&settler.reservation, &limits, confirmed) {
             settler.release().await;
             return Err(ctx.fail(err));
         }
@@ -523,7 +562,7 @@ async fn chat_completions(
     let rid = ctx.request_id.clone();
     let mut response = if stream {
         match provider.chat_stream(&norm, &creds).await {
-            Ok(events) => stream_response(events, norm, settler, ctx, &state.limits),
+            Ok(events) => stream_response(events, norm, settler, ctx, &limits),
             Err(err) => {
                 if let Some(s) = &settler {
                     s.release().await;

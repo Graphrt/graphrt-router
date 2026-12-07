@@ -686,3 +686,35 @@ async fn provider_without_usage_is_estimated_and_marked() {
         other => panic!("expected commit, got {other:?}"),
     }
 }
+
+#[tokio::test]
+async fn client_hanging_up_on_a_plain_request_still_settles() {
+    use tower::ServiceExt;
+
+    let meter = TestMeter::new();
+    let (router, mock) = mock_router(meter.clone());
+    mock.push(Script::Slow {
+        pieces: vec!["late".into()],
+        usage: usage(9, 2),
+        gap: std::time::Duration::from_millis(120),
+    });
+    let req = post(&chat_request(json!({})), &[("x-graphrt-user", "u")]);
+    // The client gives up long before the provider answers.
+    let gave_up = tokio::time::timeout(
+        std::time::Duration::from_millis(30),
+        router.clone().oneshot(req),
+    )
+    .await;
+    assert!(gave_up.is_err(), "the request was still running");
+
+    let events = meter.wait_for(2).await;
+    assert_eq!(
+        events[1],
+        Event::Commit {
+            outcome: "ok",
+            usage: usage(9, 2),
+            estimated: false
+        },
+        "the hold is committed, not left to expire"
+    );
+}
