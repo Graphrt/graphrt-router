@@ -32,6 +32,28 @@ pub struct Limits {
     pub confirm_threshold_pct: u32,
 }
 
+/// How an expensive request is confirmed (`confirm.rs`).
+#[derive(Clone)]
+pub struct ConfirmConfig {
+    /// Key that signs confirm tokens. Set the same one on every router task. Without it a
+    /// random key is made at start and tokens only work on that task.
+    pub secret: Option<String>,
+    /// How long a confirm token lives, in seconds.
+    pub ttl_secs: u64,
+    /// Refuse the bare `x-graphrt-confirm: true`; only a token from a 402 confirms.
+    pub require_token: bool,
+}
+
+impl std::fmt::Debug for ConfirmConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfirmConfig")
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .field("ttl_secs", &self.ttl_secs)
+            .field("require_token", &self.require_token)
+            .finish()
+    }
+}
+
 impl Default for Limits {
     fn default() -> Self {
         Self {
@@ -61,6 +83,7 @@ pub struct Config {
     /// Billing service. Without it the router runs with `NoopMeter`.
     pub billing: Option<BillingConfig>,
     pub limits: Limits,
+    pub confirm: ConfirmConfig,
     pub routing: RoutingEnv,
     pub resilience: Resilience,
     pub collab: Option<CollabConfig>,
@@ -171,6 +194,7 @@ impl std::fmt::Debug for Config {
             .field("enable_mock_provider", &self.enable_mock_provider)
             .field("billing_url", &self.billing.as_ref().map(|b| &b.url))
             .field("limits", &self.limits)
+            .field("confirm", &self.confirm)
             .field("routing_config", &self.routing.config_path)
             .field("collab", &self.collab)
             .field("rate", &self.rate)
@@ -246,6 +270,17 @@ impl Config {
                 d.confirm_threshold_pct,
             )?,
         };
+        let confirm = ConfirmConfig {
+            secret: get("ROUTER_CONFIRM_SECRET").filter(|v| !v.trim().is_empty()),
+            ttl_secs: number(&get, "ROUTER_CONFIRM_TTL_SECS", 120_u64)?,
+            require_token: flag(get("ROUTER_CONFIRM_REQUIRE_TOKEN")),
+        };
+        if confirm.secret.as_deref().is_some_and(|s| s.len() < 16) {
+            return Err(ConfigError::Invalid {
+                name: "ROUTER_CONFIRM_SECRET",
+                reason: "must be at least 16 characters".into(),
+            });
+        }
         if limits.keepalive_secs == 0 {
             return Err(ConfigError::Invalid {
                 name: "ROUTER_KEEPALIVE_SECS",
@@ -352,6 +387,7 @@ impl Config {
             enable_mock_provider: flag(get("ROUTER_ENABLE_MOCK")),
             billing,
             limits,
+            confirm,
             routing,
             resilience,
             collab,

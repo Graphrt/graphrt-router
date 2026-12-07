@@ -7,7 +7,10 @@ use async_trait::async_trait;
 use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
 
-use super::{CommitRequest, Meter, MeterError, OwnerKind, Reservation, ReserveRequest, Settlement};
+use super::{
+    CommitRequest, Meter, MeterError, OwnerKind, Reservation, ReserveRequest, Settlement,
+    TrialInfo, WalletInfo,
+};
 use crate::provider::Usage;
 
 #[derive(Debug, Clone)]
@@ -282,6 +285,35 @@ impl Meter for BillingMeter {
                 available_micro: v["available_micro"].as_i64(),
             }),
             Err(Refusal::Refused { status, body }) => Err(closed_or_rejected(status, &body)),
+            Err(Refusal::Unavailable) => Err(MeterError::Unavailable),
+        }
+    }
+
+    async fn wallet(&self, kind: OwnerKind, owner_ref: &str) -> Result<WalletInfo, MeterError> {
+        let body = json!({ "owner_kind": kind.as_str(), "owner_ref": owner_ref });
+        // Billing does not use the key for this call: asking for a wallet is safe to repeat.
+        let key = format!("wallet:{}:{owner_ref}", kind.as_str());
+        match self.call("/v1/wallets", &key, Some(&body)).await {
+            Ok(v) => {
+                let b = &v["balance"];
+                Ok(WalletInfo {
+                    wallet_id: v["wallet_id"].as_str().unwrap_or_default().to_owned(),
+                    available_micro: int(b, "available_micro"),
+                    paid_micro: int(b, "paid_micro"),
+                    trial_micro: int(b, "trial_micro"),
+                    held_micro: int(b, "held_micro"),
+                    trial: v["trial"]["status"].as_str().map(|status| TrialInfo {
+                        status: status.to_owned(),
+                        expires_at: v["trial"]["expires_at"].as_str().map(str::to_owned),
+                    }),
+                    low_balance: v["low_balance"].as_bool(),
+                })
+            }
+            Err(Refusal::Refused { status, body }) => Err(MeterError::Rejected(format!(
+                "{} {}",
+                status.as_u16(),
+                error_code(&body)
+            ))),
             Err(Refusal::Unavailable) => Err(MeterError::Unavailable),
         }
     }

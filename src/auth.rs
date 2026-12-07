@@ -42,6 +42,8 @@ pub struct Identity {
     pub roles: HashMap<String, TeamRole>,
     /// Unix seconds when the token stops being valid.
     pub expires_at: i64,
+    /// The workspace the token is scoped to (`ws` claim of a scoped collab token), if any.
+    pub team_scope: Option<String>,
 }
 
 impl Identity {
@@ -82,6 +84,8 @@ fn now_secs() -> i64 {
 struct Claims {
     iat: i64,
     exp: i64,
+    #[serde(default)]
+    ws: Option<String>,
 }
 
 fn peek(token: &str) -> Option<Claims> {
@@ -174,6 +178,7 @@ impl AccountVerifier for CollabVerifier {
             account_id: me.account.id,
             roles: me.workspaces.into_iter().map(|w| (w.id, w.role)).collect(),
             expires_at: claims.exp,
+            team_scope: claims.ws.filter(|w| !w.is_empty()),
         })
     }
 }
@@ -275,6 +280,7 @@ mod tests {
             account_id: "acct_1".into(),
             roles: HashMap::new(),
             expires_at: now_secs() + valid_secs,
+            team_scope: None,
         }
     }
 

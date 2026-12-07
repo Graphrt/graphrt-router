@@ -110,6 +110,28 @@ pub struct CommitRequest {
     pub usage_estimated: bool,
 }
 
+/// What a wallet looks like to its owner. All amounts are micro credits.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalletInfo {
+    pub wallet_id: String,
+    pub available_micro: i64,
+    pub paid_micro: i64,
+    pub trial_micro: i64,
+    pub held_micro: i64,
+    /// Only for a personal wallet: where the free credit stands.
+    pub trial: Option<TrialInfo>,
+    /// Only for a team wallet: the balance is under the level the owner set.
+    pub low_balance: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrialInfo {
+    /// `unclaimed`, `active`, `used_up` or `expired`.
+    pub status: String,
+    /// When the free credit expires, once it was granted.
+    pub expires_at: Option<String>,
+}
+
 #[derive(Debug, Error)]
 pub enum MeterError {
     #[error("not enough credit")]
@@ -152,4 +174,10 @@ pub trait Meter: Send + Sync {
     ) -> Result<Settlement, MeterError>;
 
     async fn release(&self, reservation: &Reservation) -> Result<(), MeterError>;
+
+    /// The wallet of an owner, created on first look. A meter that keeps no wallets
+    /// (`NoopMeter`) says `Unavailable`.
+    async fn wallet(&self, _kind: OwnerKind, _owner_ref: &str) -> Result<WalletInfo, MeterError> {
+        Err(MeterError::Unavailable)
+    }
 }

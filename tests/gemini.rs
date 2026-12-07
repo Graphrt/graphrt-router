@@ -184,7 +184,7 @@ async fn errors_map_and_a_bad_key_is_auth_even_though_google_says_400() {
     let r = send(&router, post(&body(json!({})), &[])).await;
     assert_eq!(
         (r.status.as_u16(), r.json()["error"]["message"].as_str()),
-        (400, Some("bad input"))
+        (400, Some("provider_rejected: bad input"))
     );
     fake.set(Answer::Status(
         404,

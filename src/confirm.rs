@@ -1,0 +1,285 @@
+//! Confirmation of an expensive request, tied to who confirms and to what they confirm.
+//!
+//! A request whose hold is a large part of the balance is answered `402 confirm_required`. The
+//! answer carries a `confirm_token`. Sending the SAME request again with
+//! `x-graphrt-confirm: <confirm_token>` goes ahead. The token:
+//!
+//! - is bound to the owner wallet, to the **actor** (the member that asked) and to a
+//!   fingerprint of the request (model, messages, tools, limits). Another member, another wallet
+//!   or a changed request cannot use it;
+//! - lives a short time (`ROUTER_CONFIRM_TTL_SECS`, 120 by default) and works **once**;
+//! - is signed (HMAC-SHA256) and carries its own claims, so whoever asks for confirmation (a
+//!   Studio server for its web users) stores nothing per token.
+//!
+//! "Once" is remembered in this process. With several router tasks, set the same
+//! `ROUTER_CONFIRM_SECRET` on all of them (tokens then work on any task) and know that a
+//! replay of a token within its short life can succeed on a different task. The worst a replay
+//! can do is let the same member send the same request again.
+//!
+//! The older `x-graphrt-confirm: true` is still accepted unless `ROUTER_CONFIRM_REQUIRE_TOKEN=1`.
+//! It confirms any request by anyone who sends it, so a deployment that wants the binding
+//! turns it off once its clients send the token.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::meter::Principal;
+use crate::provider::NormalizedRequest;
+
+const PREFIX: &str = "gcf1.";
+
+/// Why a confirmation was not accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Rejected {
+    /// Not a token of this router (damaged, another key, or the bare word with tokens required).
+    Invalid,
+    Expired,
+    /// A token of someone else, or of another request.
+    NotForThis,
+    /// Already used.
+    Used,
+}
+
+impl Rejected {
+    pub fn code(self) -> &'static str {
+        match self {
+            Rejected::Invalid => "invalid",
+            Rejected::Expired => "expired",
+            Rejected::NotForThis => "not_for_this_request",
+            Rejected::Used => "already_used",
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Claims {
+    exp: u64,
+    /// `user` or `team`.
+    k: String,
+    o: String,
+    a: String,
+    f: String,
+}
+
+pub struct Confirmer {
+    key: Vec<u8>,
+    ttl: Duration,
+    require_token: bool,
+    used: Mutex<HashMap<[u8; 32], u64>>,
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+impl Confirmer {
+    /// `secret` of at least 16 bytes. `None` makes a random one for this process, so tokens do
+    /// not survive a restart and do not work across tasks.
+    pub fn new(secret: Option<&str>, ttl: Duration, require_token: bool) -> Self {
+        let key = match secret {
+            Some(s) if s.len() >= 16 => s.as_bytes().to_vec(),
+            _ => [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()]
+                .iter()
+                .flat_map(|u| u.as_bytes().to_vec())
+                .collect(),
+        };
+        Self {
+            key,
+            ttl,
+            require_token,
+            used: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn ttl(&self) -> Duration {
+        self.ttl
+    }
+
+    fn mac(&self, signed: &str) -> Option<Hmac<Sha256>> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(&self.key).ok()?;
+        mac.update(signed.as_bytes());
+        Some(mac)
+    }
+
+    /// A token for this owner, actor and request.
+    pub fn issue(&self, who: &Principal, fingerprint: &str) -> Option<String> {
+        let claims = Claims {
+            exp: now_secs().saturating_add(self.ttl.as_secs()),
+            k: who.kind.as_str().to_owned(),
+            o: who.owner_ref.clone(),
+            a: who.actor.clone(),
+            f: fingerprint.to_owned(),
+        };
+        let payload = b64(&serde_json::to_vec(&claims).ok()?);
+        let signed = format!("{PREFIX}{payload}");
+        let tag = self.mac(&signed)?.finalize().into_bytes();
+        Some(format!("{signed}.{}", b64(&tag)))
+    }
+
+    /// Accept or refuse what the client sent in `x-graphrt-confirm`. A token that is accepted
+    /// is used up.
+    pub fn check(
+        &self,
+        presented: &str,
+        who: &Principal,
+        fingerprint: &str,
+    ) -> Result<(), Rejected> {
+        if presented == "true" && !self.require_token {
+            return Ok(());
+        }
+        let rest = presented.strip_prefix(PREFIX).ok_or(Rejected::Invalid)?;
+        let (payload, tag) = rest.rsplit_once('.').ok_or(Rejected::Invalid)?;
+        let tag = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(tag)
+            .map_err(|_| Rejected::Invalid)?;
+        self.mac(&format!("{PREFIX}{payload}"))
+            .ok_or(Rejected::Invalid)?
+            .verify_slice(&tag)
+            .map_err(|_| Rejected::Invalid)?;
+        let claims: Claims = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload)
+            .ok()
+            .and_then(|b| serde_json::from_slice(&b).ok())
+            .ok_or(Rejected::Invalid)?;
+        let now = now_secs();
+        if claims.exp < now {
+            return Err(Rejected::Expired);
+        }
+        let kind_ok = claims.k == who.kind.as_str();
+        if !(kind_ok
+            && claims.o == who.owner_ref
+            && claims.a == who.actor
+            && claims.f == fingerprint)
+        {
+            return Err(Rejected::NotForThis);
+        }
+        let id: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
+        let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        used.retain(|_, exp| *exp >= now);
+        if used.contains_key(&id) {
+            return Err(Rejected::Used);
+        }
+        used.insert(id, claims.exp);
+        Ok(())
+    }
+}
+
+/// A fingerprint of everything the client asked for, so a token confirms this request and
+/// not a bigger one. Length prefixed so two requests cannot hash alike by moving a boundary.
+pub fn fingerprint(req: &NormalizedRequest) -> String {
+    let mut h = Sha256::new();
+    let mut field = |tag: &str, value: &str| {
+        h.update(tag.as_bytes());
+        h.update((value.len() as u64).to_le_bytes());
+        h.update(value.as_bytes());
+    };
+    field("model", &req.model);
+    field("system", req.system.as_deref().unwrap_or(""));
+    for m in &req.messages {
+        field("role", m.role.as_str());
+        field("text", &m.text);
+    }
+    field("max_tokens", &req.max_tokens.to_string());
+    field("temperature", &format!("{:?}", req.temperature));
+    field("top_p", &format!("{:?}", req.top_p));
+    for s in &req.stop {
+        field("stop", s);
+    }
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use crate::meter::OwnerKind;
+
+    fn who(actor: &str) -> Principal {
+        Principal {
+            kind: OwnerKind::Team,
+            owner_ref: "ws_acme".into(),
+            actor: actor.into(),
+        }
+    }
+
+    fn confirmer(require: bool) -> Confirmer {
+        Confirmer::new(
+            Some("0123456789abcdef-secret"),
+            Duration::from_secs(120),
+            require,
+        )
+    }
+
+    #[test]
+    fn a_token_works_once_for_the_actor_and_request_it_was_made_for() {
+        let c = confirmer(false);
+        let t = c.issue(&who("alice"), "fp1").expect("issues");
+        assert_eq!(c.check(&t, &who("bob"), "fp1"), Err(Rejected::NotForThis));
+        assert_eq!(c.check(&t, &who("alice"), "fp2"), Err(Rejected::NotForThis));
+        let other_wallet = Principal {
+            owner_ref: "ws_other".into(),
+            ..who("alice")
+        };
+        assert_eq!(c.check(&t, &other_wallet, "fp1"), Err(Rejected::NotForThis));
+        // Refusals did not use it up.
+        assert_eq!(c.check(&t, &who("alice"), "fp1"), Ok(()));
+        assert_eq!(c.check(&t, &who("alice"), "fp1"), Err(Rejected::Used));
+    }
+
+    #[test]
+    fn damaged_foreign_and_expired_tokens_are_refused() {
+        let c = confirmer(false);
+        let t = c.issue(&who("alice"), "fp").expect("issues");
+        let mut broken = t.clone();
+        broken.push('x');
+        assert_eq!(
+            c.check(&broken, &who("alice"), "fp"),
+            Err(Rejected::Invalid)
+        );
+        assert_eq!(
+            c.check("gcf1.e30.AAAA", &who("alice"), "fp"),
+            Err(Rejected::Invalid)
+        );
+        assert_eq!(
+            c.check("nonsense", &who("alice"), "fp"),
+            Err(Rejected::Invalid)
+        );
+        // Another key (another deployment) cannot mint one.
+        let foreign = Confirmer::new(
+            Some("another-secret-0123456"),
+            Duration::from_secs(120),
+            false,
+        );
+        let ft = foreign.issue(&who("alice"), "fp").expect("issues");
+        assert_eq!(c.check(&ft, &who("alice"), "fp"), Err(Rejected::Invalid));
+        // Expired: a token that lived 0 seconds is over one second later.
+        let short = Confirmer::new(Some("0123456789abcdef-secret"), Duration::ZERO, false);
+        let st = short.issue(&who("alice"), "fp").expect("issues");
+        std::thread::sleep(Duration::from_millis(1100));
+        assert_eq!(
+            short.check(&st, &who("alice"), "fp"),
+            Err(Rejected::Expired)
+        );
+    }
+
+    #[test]
+    fn the_bare_word_is_accepted_only_when_tokens_are_not_required() {
+        assert_eq!(confirmer(false).check("true", &who("a"), "fp"), Ok(()));
+        assert_eq!(
+            confirmer(true).check("true", &who("a"), "fp"),
+            Err(Rejected::Invalid)
+        );
+    }
+}

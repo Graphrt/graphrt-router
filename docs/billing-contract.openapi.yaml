@@ -53,6 +53,46 @@ paths:
               schema: { $ref: '#/components/schemas/Committed' }
         '404': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
+  /v1/wallets:
+    post:
+      summary: Get or create the wallet of an owner, with its balance (service token)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [owner_kind, owner_ref]
+              properties:
+                owner_kind: { type: string, enum: [user, team] }
+                owner_ref: { type: string }
+      responses:
+        '200':
+          description: >
+            The wallet. A user wallet has trial (status unclaimed, active, used_up or expired, and
+            when it expires); a team wallet has low_balance, true when under the level its owner set.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  wallet_id: { type: string, format: uuid }
+                  owner_kind: { type: string }
+                  owner_ref: { type: string }
+                  balance:
+                    type: object
+                    properties:
+                      trial_micro: { type: integer, format: int64 }
+                      paid_micro: { type: integer, format: int64 }
+                      held_micro: { type: integer, format: int64 }
+                      available_micro: { type: integer, format: int64 }
+                      trial_expires_at: { type: string, format: date-time, nullable: true }
+                  trial:
+                    type: object
+                    properties:
+                      status: { type: string, enum: [unclaimed, active, used_up, expired] }
+                      expires_at: { type: string, format: date-time, nullable: true }
+                  low_balance: { type: boolean }
   /v1/trial/budget:
     get:
       summary: Where today's free credit claim budget stands (service token)

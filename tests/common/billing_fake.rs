@@ -57,6 +57,9 @@ struct State_ {
     failures: Vec<Failure>,
     trial_limit_micro: Option<i64>,
     next_id: u64,
+    /// owner ref -> (status, expires_at)
+    trials: HashMap<String, (String, Option<String>)>,
+    low_balance: HashMap<String, bool>,
 }
 
 #[derive(Clone)]
@@ -69,6 +72,7 @@ impl FakeBilling {
     pub async fn start() -> Self {
         let inner = Arc::new(Mutex::new(State_::default()));
         let app = Router::new()
+            .route("/v1/wallets", post(ensure_wallet))
             .route("/v1/holds", post(create_hold))
             .route("/v1/holds/{id}/commit", post(commit))
             .route("/v1/holds/{id}/release", post(release))
@@ -81,12 +85,36 @@ impl FakeBilling {
         Self { inner, url }
     }
 
+    /// A fake that was never started: a router wired to something else can still own one.
+    pub fn unstarted() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(State_::default())),
+            url: String::new(),
+        }
+    }
+
     pub fn set_balance(&self, kind: &str, owner: &str, micro: i64) {
         self.inner
             .lock()
             .unwrap()
             .wallets
             .insert((kind.to_owned(), owner.to_owned()), micro);
+    }
+
+    /// What `POST /v1/wallets` reports as the trial of a personal wallet.
+    pub fn set_trial(&self, owner: &str, status: &str, expires_at: Option<&str>) {
+        self.inner.lock().unwrap().trials.insert(
+            owner.to_owned(),
+            (status.to_owned(), expires_at.map(str::to_owned)),
+        );
+    }
+
+    pub fn set_low_balance(&self, team: &str, low: bool) {
+        self.inner
+            .lock()
+            .unwrap()
+            .low_balance
+            .insert(team.to_owned(), low);
     }
 
     pub fn set_trial_limit(&self, micro: i64) {
@@ -204,6 +232,52 @@ fn prelude(
         body: body.clone(),
     });
     Ok(key)
+}
+
+async fn ensure_wallet(
+    State(st): State<Arc<Mutex<State_>>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut s = st.lock().unwrap();
+    if let Err(r) = prelude(&mut s, &headers, "/v1/wallets", &body) {
+        return r;
+    }
+    if let Some((status, _)) = take_failure(&mut s, "/v1/wallets") {
+        return respond(err(status, "internal_error", json!({})));
+    }
+    let kind = body["owner_kind"].as_str().unwrap_or("").to_owned();
+    let owner = body["owner_ref"].as_str().unwrap_or("").to_owned();
+    let key = (kind.clone(), owner.clone());
+    let total = s.wallets.get(&key).copied().unwrap_or(0);
+    let avail = available(&s, &key);
+    let mut v = json!({
+        "wallet_id": format!("wal-{kind}-{owner}"),
+        "owner_kind": kind,
+        "owner_ref": owner,
+        "balance": {
+            "wallet_id": format!("wal-{kind}-{owner}"),
+            "trial_micro": 0, "paid_micro": total, "held_micro": total - avail,
+            "available_micro": avail, "trial_expires_at": null,
+        },
+    });
+    if let Some(o) = v.as_object_mut() {
+        if kind == "user" {
+            let (status, exp) = s
+                .trials
+                .get(&owner)
+                .cloned()
+                .unwrap_or_else(|| ("unclaimed".into(), None));
+            o.insert(
+                "trial".into(),
+                json!({ "status": status, "expires_at": exp }),
+            );
+        } else {
+            let low = s.low_balance.get(&owner).copied().unwrap_or(false);
+            o.insert("low_balance".into(), json!(low));
+        }
+    }
+    respond((200, v))
 }
 
 fn take_failure(s: &mut State_, path: &str) -> Option<(u16, bool)> {

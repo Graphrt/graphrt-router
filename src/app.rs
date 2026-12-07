@@ -26,6 +26,7 @@ use uuid::Uuid;
 
 use crate::auth::{AccountVerifier, AuthError, Caller, TeamRole};
 use crate::config::{Config, Limits};
+use crate::confirm::{self, Confirmer};
 use crate::error::ApiError;
 use crate::estimate;
 use crate::log::{RequestLog, RouteInfo};
@@ -77,6 +78,7 @@ pub struct AppState {
     health: Arc<Health>,
     fallback: FallbackSettings,
     verifier: Option<Arc<dyn AccountVerifier>>,
+    confirmer: Arc<Confirmer>,
     account_limit: Arc<RateLimiter>,
     team_limit: Arc<RateLimiter>,
     ip_limit: Arc<RateLimiter>,
@@ -95,6 +97,11 @@ impl AppState {
             health: Arc::new(Health::default()),
             fallback: FallbackSettings::default(),
             verifier: None,
+            confirmer: Arc::new(Confirmer::new(
+                config.confirm.secret.as_deref(),
+                Duration::from_secs(config.confirm.ttl_secs),
+                config.confirm.require_token,
+            )),
             account_limit: Arc::new(RateLimiter::new(
                 config.rate.account_per_min,
                 config.rate.account_burst,
@@ -146,6 +153,7 @@ pub fn app(state: AppState) -> Router {
     let limit = state.limits.max_body_bytes;
     let v1 = Router::new()
         .route("/chat/completions", post(chat_completions))
+        .route("/wallet", get(wallet_balance))
         .route_layer(middleware::from_fn_with_state(state.clone(), guard));
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
@@ -743,6 +751,15 @@ fn candidates(registry: &Registry, target: &Target) -> Vec<Candidate> {
         .collect()
 }
 
+/// `GET /v1/wallet`: the caller's balance (and its team's), asked of the meter.
+async fn wallet_balance(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    crate::wallet::wallet(state.meter.as_ref(), &caller, &headers).await
+}
+
 async fn chat_completions(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
@@ -823,6 +840,8 @@ async fn chat_completions(
     let principal = principal(&headers, &caller, charged).map_err(|e| ctx.fail(e))?;
     ctx.principal.clone_from(&principal);
     let mut norm = normalize(req, &state.limits).map_err(|e| ctx.fail(e))?;
+    // What a confirmation is for: the request as the client sent it, before routing picks a model.
+    let fingerprint = confirm::fingerprint(&norm);
 
     let (chain, route) = match (named, planner) {
         (Some(only), _) => (vec![only], None),
@@ -885,7 +904,12 @@ async fn chat_completions(
             run_id: header_str(&headers, HEADER_RUN)
                 .filter(|v| valid_id(v))
                 .map(str::to_owned),
-            confirmed: header_str(&headers, HEADER_CONFIRM) == Some("true"),
+            confirm: ConfirmCtx {
+                header: header_str(&headers, HEADER_CONFIRM).map(str::to_owned),
+                fingerprint,
+                confirmer: Arc::clone(&state.confirmer),
+                accepted: std::sync::atomic::AtomicBool::new(false),
+            },
             route,
             health: (!byok).then(|| Arc::clone(&state.health)),
             fallback: state.fallback,
@@ -894,11 +918,22 @@ async fn chat_completions(
     job.await.map_err(|_| ApiError::internal())?
 }
 
+/// What it takes to decide whether an expensive request is confirmed.
+struct ConfirmCtx {
+    /// `x-graphrt-confirm` as the client sent it.
+    header: Option<String>,
+    /// Of the request as sent, for binding a token to it.
+    fingerprint: String,
+    confirmer: Arc<Confirmer>,
+    /// Set once a confirmation was accepted: it covers the escalation of the same request too.
+    accepted: std::sync::atomic::AtomicBool,
+}
+
 /// What the handler hands to the task that owns the request from the reserve on.
 struct Job {
     principal: Option<Principal>,
     run_id: Option<String>,
-    confirmed: bool,
+    confirm: ConfirmCtx,
     route: Option<Route>,
     /// Circuit breakers. Not used for a request with its own key: that key failing says
     /// nothing about the provider.
@@ -1014,7 +1049,7 @@ async fn escalate(
             auxiliary: Vec::new(),
             served_by: None,
         };
-        if needs_confirmation(&s.reservation, limits, job.confirmed).is_some() {
+        if needs_confirmation(&s.reservation, limits, job).is_some() {
             s.release().await;
             return None;
         }
@@ -1102,7 +1137,7 @@ async fn execute(
             auxiliary,
             served_by: None,
         };
-        if let Some(err) = needs_confirmation(&settler.reservation, &limits, job.confirmed) {
+        if let Some(err) = needs_confirmation(&settler.reservation, &limits, &job) {
             settler.release().await;
             return Err(ctx.fail(err));
         }
@@ -1233,25 +1268,58 @@ fn chars(text: &str) -> u64 {
     u64::try_from(text.chars().count()).unwrap_or(u64::MAX)
 }
 
-fn needs_confirmation(r: &Reservation, limits: &Limits, confirmed: bool) -> Option<ApiError> {
-    if confirmed || limits.confirm_threshold_pct >= 100 || r.hold_id.is_none() {
+/// A request that could use a large part of the balance waits for a confirmation. The
+/// confirmation is a token from the 402 of the same request, made for this actor (see
+/// `confirm.rs`); a bare `true` still works unless tokens are required.
+fn needs_confirmation(r: &Reservation, limits: &Limits, job: &Job) -> Option<ApiError> {
+    if limits.confirm_threshold_pct >= 100 || r.hold_id.is_none() {
         return None;
     }
     let balance = r.balance_before_micro()?;
     // held / balance > pct / 100, without floats.
     let over = i128::from(r.held_micro) * 100
         > i128::from(balance) * i128::from(limits.confirm_threshold_pct);
-    over.then(|| {
-        ApiError::new(
-            StatusCode::PAYMENT_REQUIRED,
-            "billing_error",
-            "confirm_required",
-            "this request could use a large part of your balance; send it again with x-graphrt-confirm: true to go ahead",
-        )
-        .with_extra("estimate_micro", json!(r.held_micro))
-        .with_extra("balance_micro", json!(balance))
-        .with_extra("threshold_pct", json!(limits.confirm_threshold_pct))
-    })
+    if !over {
+        return None;
+    }
+    let c = &job.confirm;
+    if c.accepted.load(std::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
+    let who = job.principal.clone().unwrap_or_else(|| Principal {
+        kind: OwnerKind::User,
+        owner_ref: "anonymous".into(),
+        actor: "anonymous".into(),
+    });
+    let mut rejected = None;
+    if let Some(presented) = &c.header {
+        match c.confirmer.check(presented, &who, &c.fingerprint) {
+            Ok(()) => {
+                c.accepted.store(true, std::sync::atomic::Ordering::SeqCst);
+                return None;
+            }
+            Err(why) => rejected = Some(why),
+        }
+    }
+    let mut err = ApiError::new(
+        StatusCode::PAYMENT_REQUIRED,
+        "billing_error",
+        "confirm_required",
+        "this request could use a large part of your balance; send the same request again with x-graphrt-confirm set to the confirm_token to go ahead",
+    )
+    .with_extra("estimate_micro", json!(r.held_micro))
+    .with_extra("balance_micro", json!(balance))
+    .with_extra("threshold_pct", json!(limits.confirm_threshold_pct));
+    if let Some(token) = c.confirmer.issue(&who, &c.fingerprint) {
+        err = err.with_extra("confirm_token", json!(token)).with_extra(
+            "confirm_expires_in_secs",
+            json!(c.confirmer.ttl().as_secs()),
+        );
+    }
+    if let Some(why) = rejected {
+        err = err.with_extra("confirm_rejected", json!(why.code()));
+    }
+    Some(err)
 }
 
 fn sse_data(value: &impl serde::Serialize) -> Bytes {

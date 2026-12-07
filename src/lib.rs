@@ -4,6 +4,7 @@
 pub mod app;
 pub mod auth;
 pub mod config;
+pub mod confirm;
 pub mod error;
 pub mod estimate;
 pub mod log;
@@ -13,6 +14,7 @@ pub mod openai;
 pub mod provider;
 pub mod ratelimit;
 pub mod routing;
+pub mod wallet;
 
 use std::sync::Arc;
 
