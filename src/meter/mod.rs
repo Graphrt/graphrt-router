@@ -1,0 +1,132 @@
+//! The meter is how the router talks about credit. The router holds no money logic: it asks
+//! the meter to reserve before a provider call and reports raw usage after it.
+//!
+//! `NoopMeter` lets the router run alone (self host). `BillingMeter` is a thin HTTP client for
+//! a billing service that implements `docs/billing-contract.openapi.yaml`.
+
+use async_trait::async_trait;
+use thiserror::Error;
+
+use crate::provider::Usage;
+
+mod noop;
+
+pub use noop::NoopMeter;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OwnerKind {
+    User,
+    Team,
+}
+
+impl OwnerKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            OwnerKind::User => "user",
+            OwnerKind::Team => "team",
+        }
+    }
+}
+
+/// Whose wallet pays. A team request always names the member that caused it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Principal {
+    pub kind: OwnerKind,
+    /// User id, or the team workspace id (`ws_...`).
+    pub owner_ref: String,
+    /// The account that caused the request. For a personal wallet this is the owner.
+    pub actor: String,
+}
+
+/// Worst case of a request in tokens. The meter turns it into an amount, the router never
+/// knows a price.
+#[derive(Debug, Clone)]
+pub struct ReserveRequest {
+    pub principal: Principal,
+    pub request_id: String,
+    pub run_id: Option<String>,
+    pub provider: String,
+    pub model: String,
+    pub input_tokens: u64,
+    pub max_output_tokens: u64,
+}
+
+/// A reservation. With `NoopMeter` there is no `hold_id` and nothing to settle.
+#[derive(Debug, Clone)]
+pub struct Reservation {
+    pub hold_id: Option<String>,
+    pub request_id: String,
+    pub held_micro: i64,
+    /// What the wallet could spend right after the reservation, when the meter knows.
+    pub available_after_micro: Option<i64>,
+}
+
+impl Reservation {
+    /// Balance the request started with, when known.
+    pub fn balance_before_micro(&self) -> Option<i64> {
+        self.available_after_micro
+            .map(|a| a.saturating_add(self.held_micro))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Settlement {
+    /// What the wallet can spend after the charge, when the meter knows.
+    pub available_micro: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CommitRequest {
+    pub provider: String,
+    pub model: String,
+    pub usage: Usage,
+    /// How the request ended: `ok`, `partial` (the provider broke off after tokens went out),
+    /// `client_disconnected`.
+    pub outcome: &'static str,
+    /// True when the numbers are the router's own count, not the provider's.
+    pub usage_estimated: bool,
+}
+
+#[derive(Debug, Error)]
+pub enum MeterError {
+    #[error("not enough credit")]
+    InsufficientCredit {
+        requested_micro: i64,
+        available_micro: i64,
+        resumable: bool,
+    },
+    #[error("request too large for a trial wallet")]
+    TrialLimit {
+        requested_micro: i64,
+        limit_micro: i64,
+    },
+    #[error("model has no price")]
+    ModelNotPriced,
+    #[error("wallet is frozen")]
+    WalletFrozen,
+    /// The hold is no longer open: it was released or swept after it expired.
+    #[error("hold is not open")]
+    HoldClosed,
+    /// The billing service could not be reached or failed.
+    #[error("billing unavailable")]
+    Unavailable,
+    /// Billing answered with something the router cannot act on (bad request, conflict, ...).
+    #[error("billing rejected the call: {0}")]
+    Rejected(String),
+}
+
+#[async_trait]
+pub trait Meter: Send + Sync {
+    /// Whether this meter charges anybody. A request needs an owner only when it does.
+    fn charges(&self) -> bool;
+
+    async fn reserve(&self, req: &ReserveRequest) -> Result<Reservation, MeterError>;
+
+    async fn commit(
+        &self,
+        reservation: &Reservation,
+        commit: &CommitRequest,
+    ) -> Result<Settlement, MeterError>;
+
+    async fn release(&self, reservation: &Reservation) -> Result<(), MeterError>;
+}

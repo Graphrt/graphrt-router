@@ -1,0 +1,196 @@
+//! Configuration from environment variables. Parsing takes a lookup function so tests do not
+//! touch the process environment.
+
+use std::net::SocketAddr;
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("{name} is not valid: {reason}")]
+    Invalid { name: &'static str, reason: String },
+    #[error(
+        "no router token configured: set ROUTER_SERVICE_TOKENS, or ROUTER_INSECURE_NO_AUTH=1 for local development"
+    )]
+    NoAuth,
+}
+
+#[derive(Debug, Clone)]
+pub struct Limits {
+    /// Largest request body, in bytes.
+    pub max_body_bytes: usize,
+    /// `max_tokens` used when the client sends none.
+    pub default_max_tokens: u64,
+    /// Largest `max_tokens` a request may ask for.
+    pub max_output_tokens: u64,
+    /// Longest a stream may run, in seconds.
+    pub max_stream_secs: u64,
+    /// Seconds of silence after which a keepalive comment goes to the client.
+    pub keepalive_secs: u64,
+    /// A request whose hold is above this percent of the balance needs `x-graphrt-confirm`.
+    /// 100 or more switches the check off.
+    pub confirm_threshold_pct: u32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_body_bytes: 2 * 1024 * 1024,
+            default_max_tokens: 4096,
+            max_output_tokens: 32_000,
+            max_stream_secs: 600,
+            keepalive_secs: 15,
+            confirm_threshold_pct: 25,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Config {
+    pub bind: SocketAddr,
+    /// Static service tokens. Each one is a full access bearer token.
+    pub service_tokens: Vec<String>,
+    pub insecure_no_auth: bool,
+    pub anthropic_base_url: String,
+    pub anthropic_api_key: Option<String>,
+    pub enable_mock_provider: bool,
+    pub limits: Limits,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("bind", &self.bind)
+            .field("service_tokens", &self.service_tokens.len())
+            .field("insecure_no_auth", &self.insecure_no_auth)
+            .field("anthropic_base_url", &self.anthropic_base_url)
+            .field("anthropic_api_key", &self.anthropic_api_key.is_some())
+            .field("enable_mock_provider", &self.enable_mock_provider)
+            .field("limits", &self.limits)
+            .finish()
+    }
+}
+
+fn flag(v: Option<String>) -> bool {
+    matches!(v.as_deref(), Some("1" | "true" | "yes"))
+}
+
+fn number<T: std::str::FromStr>(
+    get: &impl Fn(&str) -> Option<String>,
+    name: &'static str,
+    default: T,
+) -> Result<T, ConfigError> {
+    match get(name) {
+        None => Ok(default),
+        Some(v) => v.trim().parse().map_err(|_| ConfigError::Invalid {
+            name,
+            reason: "expected a number".into(),
+        }),
+    }
+}
+
+impl Config {
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
+        let bind = get("ROUTER_BIND").unwrap_or_else(|| "127.0.0.1:8080".into());
+        let bind = bind.parse().map_err(|_| ConfigError::Invalid {
+            name: "ROUTER_BIND",
+            reason: "expected host:port".into(),
+        })?;
+        let service_tokens: Vec<String> = get("ROUTER_SERVICE_TOKENS")
+            .unwrap_or_default()
+            .split(',')
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let insecure_no_auth = flag(get("ROUTER_INSECURE_NO_AUTH"));
+        if service_tokens.is_empty() && !insecure_no_auth {
+            return Err(ConfigError::NoAuth);
+        }
+        let d = Limits::default();
+        let limits = Limits {
+            max_body_bytes: number(&get, "ROUTER_MAX_BODY_BYTES", d.max_body_bytes)?,
+            default_max_tokens: number(&get, "ROUTER_DEFAULT_MAX_TOKENS", d.default_max_tokens)?,
+            max_output_tokens: number(&get, "ROUTER_MAX_OUTPUT_TOKENS", d.max_output_tokens)?,
+            max_stream_secs: number(&get, "ROUTER_MAX_STREAM_SECS", d.max_stream_secs)?,
+            keepalive_secs: number(&get, "ROUTER_KEEPALIVE_SECS", d.keepalive_secs)?,
+            confirm_threshold_pct: number(
+                &get,
+                "ROUTER_CONFIRM_THRESHOLD_PCT",
+                d.confirm_threshold_pct,
+            )?,
+        };
+        if limits.keepalive_secs == 0 {
+            return Err(ConfigError::Invalid {
+                name: "ROUTER_KEEPALIVE_SECS",
+                reason: "must be at least 1".into(),
+            });
+        }
+        Ok(Self {
+            bind,
+            service_tokens,
+            insecure_no_auth,
+            anthropic_base_url: get("ANTHROPIC_BASE_URL")
+                .unwrap_or_else(|| "https://api.anthropic.com".into()),
+            anthropic_api_key: get("ANTHROPIC_API_KEY").filter(|k| !k.trim().is_empty()),
+            enable_mock_provider: flag(get("ROUTER_ENABLE_MOCK")),
+            limits,
+        })
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn lookup(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        move |k| map.get(k).cloned()
+    }
+
+    #[test]
+    fn needs_a_token_unless_insecure_mode_is_explicit() {
+        assert!(matches!(
+            Config::from_lookup(lookup(&[])),
+            Err(ConfigError::NoAuth)
+        ));
+        assert!(Config::from_lookup(lookup(&[("ROUTER_INSECURE_NO_AUTH", "1")])).is_ok());
+    }
+
+    #[test]
+    fn reads_tokens_and_limits() {
+        let cfg = Config::from_lookup(lookup(&[
+            ("ROUTER_SERVICE_TOKENS", " a , b,,"),
+            ("ROUTER_DEFAULT_MAX_TOKENS", "100"),
+        ]))
+        .expect("config parses");
+        assert_eq!(cfg.service_tokens, vec!["a", "b"]);
+        assert_eq!(cfg.limits.default_max_tokens, 100);
+    }
+
+    #[test]
+    fn rejects_bad_numbers() {
+        let err = Config::from_lookup(lookup(&[
+            ("ROUTER_SERVICE_TOKENS", "a"),
+            ("ROUTER_MAX_STREAM_SECS", "soon"),
+        ]));
+        assert!(matches!(err, Err(ConfigError::Invalid { .. })));
+    }
+
+    #[test]
+    fn debug_output_has_no_secrets() {
+        let cfg = Config::from_lookup(lookup(&[
+            ("ROUTER_SERVICE_TOKENS", "tok-secret"),
+            ("ANTHROPIC_API_KEY", "sk-secret"),
+        ]))
+        .expect("config parses");
+        let text = format!("{cfg:?}");
+        assert!(!text.contains("tok-secret") && !text.contains("sk-secret"));
+    }
+}

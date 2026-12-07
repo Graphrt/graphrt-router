@@ -1,0 +1,159 @@
+openapi: 3.0.3
+info:
+  title: Graphrt router API
+  version: 0.1.0
+  description: >
+    OpenAI compatible chat completions with owner headers and credit errors.
+    Text only for now: tools and images answer 400.
+paths:
+  /healthz:
+    get:
+      summary: Liveness
+      security: []
+      responses:
+        '200': { description: ok }
+  /v1/chat/completions:
+    post:
+      summary: Chat completion, optionally streamed (server sent events)
+      security:
+        - routerToken: []
+      parameters:
+        - { name: x-graphrt-team, in: header, schema: { type: string }, description: 'Team workspace id (ws_...). Charge the team wallet. Needs x-graphrt-actor.' }
+        - { name: x-graphrt-actor, in: header, schema: { type: string }, description: Account id of the member that caused the request }
+        - { name: x-graphrt-user, in: header, schema: { type: string }, description: Account id. Charge the personal wallet. Do not combine with x-graphrt-team. }
+        - { name: x-graphrt-run-id, in: header, schema: { type: string } }
+        - { name: x-graphrt-provider-key, in: header, schema: { type: string }, description: Your own provider key. The request is not charged. }
+        - { name: x-graphrt-confirm, in: header, schema: { type: string, enum: ['true'] }, description: Go ahead with a request that answered confirm_required }
+        - { name: Idempotency-Key, in: header, schema: { type: string, maxLength: 128 }, description: Used as the request id }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChatRequest' }
+      responses:
+        '200':
+          description: Completion, or an event stream when stream is true
+          headers:
+            x-graphrt-balance:
+              description: >
+                Balance in micro credits when a meter is charging. After the charge for a normal
+                response, at the start of the request for a stream.
+              schema: { type: integer, format: int64 }
+            x-request-id: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChatCompletion' }
+            text/event-stream:
+              schema: { type: string }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '402':
+          description: insufficient_credit, trial_hold_limit_exceeded or confirm_required
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PaymentRequired' }
+        '404': { $ref: '#/components/responses/Error' }
+        '413': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+        '502': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
+components:
+  securitySchemes:
+    routerToken:
+      type: http
+      scheme: bearer
+  responses:
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [message, type, code]
+          properties:
+            message: { type: string }
+            type: { type: string }
+            code: { type: string }
+    PaymentRequired:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [message, type, code]
+          properties:
+            message: { type: string }
+            type: { type: string }
+            code: { type: string, enum: [insufficient_credit, trial_hold_limit_exceeded, confirm_required] }
+            resumable: { type: boolean, description: 'True for insufficient_credit (after a top up the same step can be sent again), false for trial_hold_limit_exceeded' }
+            requested_micro: { type: integer, format: int64 }
+            available_micro: { type: integer, format: int64 }
+            limit_micro: { type: integer, format: int64 }
+            estimate_micro: { type: integer, format: int64, description: Only for confirm_required }
+            balance_micro: { type: integer, format: int64, description: Only for confirm_required }
+            threshold_pct: { type: integer, description: Only for confirm_required }
+    ChatRequest:
+      type: object
+      required: [model, messages]
+      properties:
+        model: { type: string }
+        messages:
+          type: array
+          items:
+            type: object
+            required: [role]
+            properties:
+              role: { type: string, enum: [system, developer, user, assistant] }
+              content:
+                description: 'A string, or an array of text parts'
+        max_tokens: { type: integer }
+        max_completion_tokens: { type: integer }
+        temperature: { type: number }
+        top_p: { type: number }
+        stop: {}
+        stream: { type: boolean }
+        stream_options:
+          type: object
+          properties:
+            include_usage: { type: boolean }
+    Usage:
+      type: object
+      properties:
+        prompt_tokens: { type: integer, description: Input including cache reads and writes }
+        completion_tokens: { type: integer }
+        total_tokens: { type: integer }
+        prompt_tokens_details:
+          type: object
+          properties:
+            cached_tokens: { type: integer }
+        completion_tokens_details:
+          type: object
+          properties:
+            reasoning_tokens: { type: integer }
+        cache_write_tokens: { type: integer }
+    ChatCompletion:
+      type: object
+      properties:
+        id: { type: string }
+        object: { type: string }
+        created: { type: integer }
+        model: { type: string }
+        choices:
+          type: array
+          items:
+            type: object
+            properties:
+              index: { type: integer }
+              message:
+                type: object
+                properties:
+                  role: { type: string }
+                  content: { type: string }
+              finish_reason: { type: string, enum: [stop, length, content_filter] }
+        usage: { $ref: '#/components/schemas/Usage' }

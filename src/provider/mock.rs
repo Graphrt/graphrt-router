@@ -1,0 +1,288 @@
+//! A scriptable provider for tests and local runs. It never leaves the process.
+
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures_util::StreamExt;
+
+use super::{
+    Credentials, EventStream, FinishReason, NormalizedRequest, NormalizedResponse, Provider,
+    ProviderError, StreamEvent, Usage,
+};
+
+/// What one call does.
+#[derive(Debug, Clone)]
+pub enum Script {
+    /// Answer with these text pieces and report this usage.
+    Reply {
+        pieces: Vec<String>,
+        usage: Usage,
+        finish: FinishReason,
+    },
+    /// Fail before any token.
+    FailEarly(MockFailure),
+    /// Send these pieces and usage, then break the stream.
+    FailMidStream {
+        pieces: Vec<String>,
+        usage: Option<Usage>,
+        failure: MockFailure,
+    },
+    /// Send the pieces and usage, then stop without a stop reason.
+    EndWithoutFinish { pieces: Vec<String>, usage: Usage },
+    /// Send the pieces, one every `gap`, and never finish unless the consumer goes away.
+    Slow {
+        pieces: Vec<String>,
+        usage: Usage,
+        gap: Duration,
+    },
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum MockFailure {
+    Unavailable,
+    RateLimited,
+    Rejected,
+    Auth,
+}
+
+impl MockFailure {
+    fn error(self) -> ProviderError {
+        match self {
+            MockFailure::Unavailable => ProviderError::Unavailable("upstream"),
+            MockFailure::RateLimited => ProviderError::RateLimited {
+                retry_after_secs: Some(2),
+            },
+            MockFailure::Rejected => ProviderError::Rejected {
+                status: 400,
+                message: "mock rejected the request".into(),
+            },
+            MockFailure::Auth => ProviderError::Auth,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct MockProvider {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    queue: Mutex<VecDeque<Script>>,
+    calls: AtomicUsize,
+    cancelled: AtomicBool,
+    last_key: Mutex<Option<String>>,
+}
+
+impl Default for MockProvider {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MockProvider {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                queue: Mutex::new(VecDeque::new()),
+                calls: AtomicUsize::new(0),
+                cancelled: AtomicBool::new(false),
+                last_key: Mutex::new(None),
+            }),
+        }
+    }
+
+    /// Queue the behaviour of the next call. With an empty queue a call answers with a
+    /// short fixed reply and usage taken from the request size.
+    pub fn push(&self, script: Script) {
+        if let Ok(mut q) = self.inner.queue.lock() {
+            q.push_back(script);
+        }
+    }
+
+    pub fn calls(&self) -> usize {
+        self.inner.calls.load(Ordering::SeqCst)
+    }
+
+    /// True once a stream was dropped before it finished.
+    pub fn was_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// The api key the last call carried (a BYOK key), for tests.
+    pub fn last_key(&self) -> Option<String> {
+        self.inner.last_key.lock().ok().and_then(|k| k.clone())
+    }
+
+    fn next_script(&self, req: &NormalizedRequest) -> Script {
+        let queued = self.inner.queue.lock().ok().and_then(|mut q| q.pop_front());
+        queued.unwrap_or_else(|| {
+            let chars: usize = req.messages.iter().map(|m| m.text.chars().count()).sum();
+            Script::Reply {
+                pieces: vec!["mock ".into(), "reply".into()],
+                usage: Usage {
+                    input: u64::try_from(chars / 4 + 1).unwrap_or(1),
+                    output: 2,
+                    ..Usage::default()
+                },
+                finish: FinishReason::Stop,
+            }
+        })
+    }
+
+    fn record(&self, creds: &Credentials) {
+        self.inner.calls.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut k) = self.inner.last_key.lock() {
+            k.clone_from(&creds.api_key);
+        }
+    }
+}
+
+struct CancelGuard {
+    inner: Arc<Inner>,
+    done: bool,
+}
+
+impl CancelGuard {
+    fn finish(mut self) {
+        self.done = true;
+    }
+}
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        if !self.done {
+            self.inner.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+#[async_trait]
+impl Provider for MockProvider {
+    fn id(&self) -> &'static str {
+        "mock"
+    }
+
+    fn supports(&self, model: &str) -> bool {
+        model.starts_with("mock-")
+    }
+
+    async fn chat(
+        &self,
+        req: &NormalizedRequest,
+        creds: &Credentials,
+    ) -> Result<NormalizedResponse, ProviderError> {
+        self.record(creds);
+        match self.next_script(req) {
+            Script::Reply {
+                pieces,
+                usage,
+                finish,
+            } => Ok(NormalizedResponse {
+                id: "mock-msg".into(),
+                model: req.model.clone(),
+                text: pieces.concat(),
+                finish,
+                usage,
+            }),
+            Script::FailEarly(f) | Script::FailMidStream { failure: f, .. } => Err(f.error()),
+            Script::EndWithoutFinish { pieces, usage } => Ok(NormalizedResponse {
+                id: "mock-msg".into(),
+                model: req.model.clone(),
+                text: pieces.concat(),
+                finish: FinishReason::Stop,
+                usage,
+            }),
+            Script::Slow { pieces, usage, gap } => {
+                tokio::time::sleep(gap).await;
+                Ok(NormalizedResponse {
+                    id: "mock-msg".into(),
+                    model: req.model.clone(),
+                    text: pieces.concat(),
+                    finish: FinishReason::Stop,
+                    usage,
+                })
+            }
+        }
+    }
+
+    async fn chat_stream(
+        &self,
+        req: &NormalizedRequest,
+        creds: &Credentials,
+    ) -> Result<EventStream, ProviderError> {
+        self.record(creds);
+        let script = self.next_script(req);
+        let inner = Arc::clone(&self.inner);
+        let items: Vec<Result<StreamEvent, ProviderError>>;
+        let mut gap = None;
+        let mut hang = false;
+        match script {
+            Script::Reply {
+                pieces,
+                usage,
+                finish,
+            } => {
+                let mut v = vec![Ok(StreamEvent::Usage(Usage { output: 0, ..usage }))];
+                v.extend(pieces.into_iter().map(|p| Ok(StreamEvent::Delta(p))));
+                v.push(Ok(StreamEvent::Usage(usage)));
+                v.push(Ok(StreamEvent::Finish(finish)));
+                items = v;
+            }
+            Script::FailEarly(f) => return Err(f.error()),
+            Script::EndWithoutFinish { pieces, usage } => {
+                let mut v = vec![Ok(StreamEvent::Usage(usage))];
+                v.extend(pieces.into_iter().map(|p| Ok(StreamEvent::Delta(p))));
+                items = v;
+            }
+            Script::FailMidStream {
+                pieces,
+                usage,
+                failure,
+            } => {
+                let mut v: Vec<Result<StreamEvent, ProviderError>> = Vec::new();
+                if let Some(u) = usage {
+                    v.push(Ok(StreamEvent::Usage(u)));
+                }
+                v.extend(pieces.into_iter().map(|p| Ok(StreamEvent::Delta(p))));
+                v.push(Err(failure.error()));
+                items = v;
+            }
+            Script::Slow {
+                pieces,
+                usage,
+                gap: g,
+            } => {
+                let mut v = vec![Ok(StreamEvent::Usage(usage))];
+                v.extend(pieces.into_iter().map(|p| Ok(StreamEvent::Delta(p))));
+                items = v;
+                gap = Some(g);
+                hang = true;
+            }
+        }
+        let guard = CancelGuard { inner, done: false };
+        let stream = futures_util::stream::iter(items).then(move |item| async move {
+            if let Some(g) = gap {
+                tokio::time::sleep(g).await;
+            }
+            item
+        });
+        let stream = stream.chain(futures_util::stream::once(async move {
+            if hang {
+                // Never finishes by itself. The guard flags the cancel when the stream drops.
+                std::future::pending::<()>().await;
+            }
+            guard.finish();
+            Ok(StreamEvent::Usage(Usage::default()))
+        }));
+        Ok(Box::pin(stream.filter_map(|r| async move {
+            match r {
+                Ok(StreamEvent::Usage(u)) if u.is_empty() => None,
+                other => Some(other),
+            }
+        })))
+    }
+}
