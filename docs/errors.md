@@ -61,6 +61,19 @@ prose after the word may change. Errors inside a stream have the same shape (`da
 
 ## Confirming an expensive request
 
+**The token is also at the end of `error.message`**, for clients that only keep the message text:
+
+```
+confirm_required: <prose> confirm_token=<token>
+```
+
+The token is whatever follows the last ` confirm_token=` (a space, the key, `=`) up to the end of the
+message. It has no whitespace in it and nothing comes after it. This format is a stable contract, like the
+code words; the prose before it may change. The same value is in the JSON field `error.confirm_token`,
+which stays. No `confirm_token=` part means no token could be issued. Send the token as
+`x-graphrt-confirm`. The other errors with numbers (`requested_micro`, `limit_micro` and so on) stay in
+their JSON fields only; no client reads them from the message.
+
 The 402 `confirm_required` has a `confirm_token`. Send the **same request** again with the header
 `x-graphrt-confirm: <confirm_token>`. The token is bound to the wallet, to the actor (the member that
 asked) and to the request (a fingerprint of the model, the messages, the tools and the limits), lives

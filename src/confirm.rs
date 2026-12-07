@@ -34,6 +34,24 @@ use crate::provider::NormalizedRequest;
 
 const PREFIX: &str = "gcf1.";
 
+/// The key that carries the token at the end of the `confirm_required` message.
+const MESSAGE_KEY: &str = "confirm_token=";
+
+/// `message` with the token appended as ` confirm_token=<token>`, the last thing in the text.
+///
+/// A client that only keeps `error.message` reads the token back with [`token_in_message`].
+/// The format is a stable contract (see `docs/errors.md`). A token never has a space in it.
+pub fn message_with_token(message: &str, token: &str) -> String {
+    format!("{message} {MESSAGE_KEY}{token}")
+}
+
+/// The token at the end of a `confirm_required` message, if there is one: the text after the
+/// last ` confirm_token=`, up to the end, with no whitespace in it.
+pub fn token_in_message(message: &str) -> Option<&str> {
+    let (_, token) = message.rsplit_once(&format!(" {MESSAGE_KEY}"))?;
+    (!token.is_empty() && !token.contains(char::is_whitespace)).then_some(token)
+}
+
 /// Why a confirmation was not accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rejected {
@@ -239,6 +257,38 @@ mod tests {
             Duration::from_secs(120),
             require,
         )
+    }
+
+    #[test]
+    fn the_token_is_the_last_word_of_the_message_and_reads_back() {
+        let c = confirmer(false);
+        let t = c.issue(&who("alice"), "fp").expect("issues");
+        assert!(!t.contains(char::is_whitespace));
+        let m = message_with_token("confirm_required: send it again", &t);
+        assert_eq!(
+            m,
+            format!("confirm_required: send it again confirm_token={t}")
+        );
+        assert_eq!(token_in_message(&m), Some(t.as_str()));
+        assert_eq!(
+            c.check(token_in_message(&m).expect("token"), &who("alice"), "fp"),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_message_without_a_clean_token_gives_none() {
+        assert_eq!(token_in_message("confirm_required: nothing here"), None);
+        assert_eq!(token_in_message("confirm_required: x confirm_token="), None);
+        assert_eq!(
+            token_in_message("confirm_required: x confirm_token=a b"),
+            None
+        );
+        // The last one wins, so prose that mentions the key cannot hide the real token.
+        assert_eq!(
+            token_in_message("confirm_required: say confirm_token=old confirm_token=gcf1.x.y"),
+            Some("gcf1.x.y")
+        );
     }
 
     #[test]

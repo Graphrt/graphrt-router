@@ -1301,16 +1301,24 @@ fn needs_confirmation(r: &Reservation, limits: &Limits, job: &Job) -> Option<Api
             Err(why) => rejected = Some(why),
         }
     }
+    let token = c.confirmer.issue(&who, &c.fingerprint);
+    // The token is also the end of the message: a client that only keeps `error.message`
+    // (the graphrt-llm client) still gets it. Format in docs/errors.md.
+    let prose = "this request could use a large part of your balance; send the same request again with x-graphrt-confirm set to the confirm_token to go ahead";
+    let message = match &token {
+        Some(t) => crate::confirm::message_with_token(prose, t),
+        None => prose.to_owned(),
+    };
     let mut err = ApiError::new(
         StatusCode::PAYMENT_REQUIRED,
         "billing_error",
         "confirm_required",
-        "this request could use a large part of your balance; send the same request again with x-graphrt-confirm set to the confirm_token to go ahead",
+        message,
     )
     .with_extra("estimate_micro", json!(r.held_micro))
     .with_extra("balance_micro", json!(balance))
     .with_extra("threshold_pct", json!(limits.confirm_threshold_pct));
-    if let Some(token) = c.confirmer.issue(&who, &c.fingerprint) {
+    if let Some(token) = token {
         err = err.with_extra("confirm_token", json!(token)).with_extra(
             "confirm_expires_in_secs",
             json!(c.confirmer.ttl().as_secs()),
