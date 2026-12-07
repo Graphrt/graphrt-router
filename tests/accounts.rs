@@ -32,6 +32,7 @@ impl FakeCollab {
             account_id: account.into(),
             roles: roles.iter().map(|(t, r)| ((*t).to_owned(), *r)).collect(),
             expires_at: i64::MAX,
+            team_scope: None,
         };
         self.answers.lock().unwrap().insert(token.into(), Ok(who));
     }

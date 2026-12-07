@@ -122,7 +122,7 @@ signs the token, not the API shape:
 | `x-graphrt-user: <account id>` | Charge the personal wallet of this user (the user is the actor) |
 | `x-graphrt-run-id` | Optional, groups the steps of one agent run |
 | `x-graphrt-provider-key` | Bring your own provider key. The request is **not charged** and needs no owner. The key is used for this call only and never logged |
-| `x-graphrt-confirm: true` | Go ahead with an expensive request (below) |
+| `x-graphrt-confirm: <confirm_token>` | Go ahead with an expensive request: the token from the 402 `confirm_required` (below). The old `true` still works unless tokens are required |
 | `x-graphrt-task` | Optional hint for routing (`extract`, `summarize`, `analyze`...). Only read when the model is `graphrt-auto` |
 | `idempotency-key` | Optional. The router uses it as the request id, so a retry reuses the same billing keys. Otherwise a fresh id is made. Returned as `x-request-id` |
 
@@ -164,8 +164,43 @@ Errors use the OpenAI envelope `{"error": {"message", "type", "code", ...}}`.
 
 When a request would hold more than `ROUTER_CONFIRM_THRESHOLD_PCT` percent of the balance (25 by
 default), the router releases the hold and answers 402 `confirm_required` with the estimate. The
-client shows it and sends the same request again with `x-graphrt-confirm: true`. Setting the
-threshold to 100 switches this off.
+client shows it and sends the same request again with `x-graphrt-confirm: <confirm_token>`, the token
+that came with the 402. The token is bound to the wallet, the actor and the exact request, lives two
+minutes and works once ([`docs/errors.md`](docs/errors.md)). Setting the threshold to 100 switches this off.
+
+## Balance
+
+`GET /v1/wallet` answers what the caller has, so an app can show it without a model call:
+
+```json
+{"account_id": "acct_1",
+ "personal": {"wallet_id": "...", "available_micro": 8000000000, "paid_micro": 8000000000,
+              "trial_micro": 0, "held_micro": 0,
+              "trial": {"status": "active", "expires_at": "2027-01-06T00:00:00Z"}},
+ "team": {"team_id": "ws_acme", "role": "viewer", "can_use": false, "can_top_up": false,
+          "wallet": {"wallet_id": "...", "available_micro": 50000000000, "paid_micro": 50000000000,
+                     "trial_micro": 0, "held_micro": 0, "low_balance": true}}}
+```
+
+The router asks billing and keeps nothing. An account token always gets its own personal wallet; a team
+is added when the token is scoped to a workspace (`ws` claim) or `x-graphrt-team` names one, and only
+if the account is a member (else 404). A viewer sees the team balance but `can_use` is false. A service
+token names the owner itself (`x-graphrt-user`, `x-graphrt-team`) and gets no role. `trial.status` is
+`unclaimed`, `active`, `used_up` or `expired`. 503 `billing_unavailable` when there is no credit service.
+
+## Errors
+
+Every error message starts with its code word and `: `, so a client that only sees the text can tell
+cases apart. The list is in [`docs/errors.md`](docs/errors.md) and is a stable contract.
+
+## Who may name an owner
+
+A **service token** (`ROUTER_SERVICE_TOKENS`) is for server to server calls: a Studio server speaking for its
+members, an operator script. It is trusted to name the owner and the actor in headers. An **account token**
+(collab) is never believed about itself: the account id and the roles come from collab, so
+`x-graphrt-user` can only be your own id (403 `owner_mismatch`), `x-graphrt-actor` is ignored and
+`x-graphrt-team` only works for a team you belong to (404 / 403). Do not put a service token in a
+browser or a desktop app. Tested in `tests/wallet_confirm.rs` and `tests/accounts.rs`.
 
 ## Routing
 

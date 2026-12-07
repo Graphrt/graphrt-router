@@ -1,0 +1,72 @@
+# Errors: the code words
+
+Every error has `error.code`, and **`error.message` starts with the same word followed by `: `**:
+
+```json
+{"error": {"code": "insufficient_credit", "type": "billing_error",
+           "message": "insufficient_credit: not enough credit for this request", "resumable": true}}
+```
+
+A client that only gets the message text (a library that turns the error into a string, an error inside
+a stream) can read the word before the first `: ` and does not have to match prose. The code words
+below are a stable contract: a word is never reused for another meaning, new words may be added, the
+prose after the word may change. Errors inside a stream have the same shape (`data: {"error": ...}`).
+
+## Credit
+
+| Code word | Status | Meaning | Extra fields |
+|---|---|---|---|
+| `insufficient_credit` | 402 | Not enough credit for this request | `requested_micro`, `available_micro`, `resumable` (true: top up and send the same step again) |
+| `trial_hold_limit_exceeded` | 402 | Bigger than the per request limit of the free credit (12.000 credits). Topping up lifts it | `requested_micro`, `limit_micro`, `resumable: false` |
+| `member_cap_exceeded` | 402 | The team owner's monthly limit for this member is reached | `resumable: false` |
+| `confirm_required` | 402 | The request is a large part of the balance. Send the same request again with `x-graphrt-confirm: <confirm_token>` | `estimate_micro`, `balance_micro`, `threshold_pct`, `confirm_token`, `confirm_expires_in_secs`, `confirm_rejected` (why a token you sent was refused: `invalid`, `expired`, `not_for_this_request`, `already_used`) |
+| `wallet_frozen` | 403 | The wallet is frozen (for example a deleted team) | |
+| `model_not_available` | 404 | The model has no price, so it is not sold | |
+| `billing_unavailable` | 503 | The credit service cannot be reached (requests with credit stop, requests with your own provider key do not) | |
+| `billing_error` | 502 | The credit service answered something the router cannot act on | |
+
+## Who you are
+
+| Code word | Status | Meaning |
+|---|---|---|
+| `invalid_token` | 401 | Missing, wrong, expired or too long lived token |
+| `identity_unavailable` | 503 | The sign in service could not confirm the account token. Try again |
+| `owner_mismatch` | 403 | An account asked to spend another account's credit |
+| `viewer_cannot_call_models` | 403 | A viewer of a team cannot use its credit |
+| `team_not_found` | 404 | The account is not a member of that team (or it does not exist) |
+| `rate_limit_exceeded` | 429 | Too many requests, with `Retry-After` |
+| `invalid_provider_key` | 401 | The provider refused the key sent in `x-graphrt-provider-key` |
+
+## The request
+
+| Code word | Status | Meaning |
+|---|---|---|
+| `invalid_body`, `invalid_messages`, `invalid_max_tokens`, `max_tokens_too_large`, `request_too_large` | 400, 413 | The body is not valid |
+| `invalid_owner`, `owner_required`, `actor_required`, `ambiguous_owner`, `ambiguous_team` | 400 | The owner headers are missing, wrong or contradict each other |
+| `unsupported_feature`, `unsupported_content`, `unsupported_role` | 400 | Something the router does not serve (images, the legacy `functions` field, other roles) |
+| `routing_needs_credit` | 400 | The routed model cannot be used with your own provider key |
+| `invalid_tools`, `invalid_tool_choice`, `invalid_tool_calls`, `invalid_tool_message` | 400 | Tool calling input is wrong (see `tools.md`) |
+| `model_not_found` | 404 | No such model on this router |
+| `provider_rejected` | 400 | The provider refused the request as invalid |
+
+## The providers
+
+| Code word | Status | Meaning |
+|---|---|---|
+| `provider_rate_limited` | 429 | The provider is rate limiting |
+| `provider_unavailable` | 502, 503 | The provider failed (503 with `Retry-After` when it is paused after repeated failures) |
+| `provider_auth_failed`, `provider_not_configured`, `provider_protocol_error` | 502, 503 | The router could not use the provider |
+| `stream_timeout`, `stream_truncated` | 504, 502 | A stream ran too long or ended early (sent as an error event) |
+| `internal_error` | 500 | A bug on our side |
+
+## Confirming an expensive request
+
+The 402 `confirm_required` has a `confirm_token`. Send the **same request** again with the header
+`x-graphrt-confirm: <confirm_token>`. The token is bound to the wallet, to the actor (the member that
+asked) and to the request (a fingerprint of the model, the messages, the tools and the limits), lives
+`ROUTER_CONFIRM_TTL_SECS` (120) and works once. It is signed, so whoever relays it (a Studio server for its
+web users) keeps nothing per token. A refused token gets a fresh 402 with a new token and the reason in
+`confirm_rejected`. See `src/confirm.rs`. The old `x-graphrt-confirm: true` still works unless
+`ROUTER_CONFIRM_REQUIRE_TOKEN=1`; with it any request is confirmed by anyone who sends the word, so turn it
+off (require tokens) when the clients send the token. With several router tasks set the same
+`ROUTER_CONFIRM_SECRET` (16+ characters) on all of them.

@@ -86,8 +86,10 @@ impl ApiError {
 impl ApiError {
     /// The `{"error": {...}}` body, also used for errors inside an event stream.
     pub fn body(&self) -> Value {
+        // The message starts with the code word, so a client that only reads the message (a
+        // text error from a library) can still tell the cases apart without matching prose.
         let mut error = json!({
-            "message": self.message,
+            "message": format!("{}: {}", self.code, self.message),
             "type": self.kind,
             "code": self.code,
         });

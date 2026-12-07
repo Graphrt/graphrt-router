@@ -199,7 +199,7 @@ async fn upstream_errors_map_to_the_router_errors() {
     let r = send(&router, post(&body(json!({})), &[])).await;
     assert_eq!(
         (r.status.as_u16(), r.json()["error"]["message"].as_str()),
-        (400, Some("bad input"))
+        (400, Some("provider_rejected: bad input"))
     );
 }
 

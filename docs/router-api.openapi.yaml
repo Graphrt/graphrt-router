@@ -21,6 +21,30 @@ paths:
       security: []
       responses:
         '200': { description: ok }
+  /v1/wallet:
+    get:
+      summary: The balance of the caller (personal wallet, and the team of the token or x-graphrt-team)
+      security:
+        - routerToken: []
+        - accountToken: []
+      parameters:
+        - { name: x-graphrt-team, in: header, schema: { type: string }, description: 'Team wallet to include. An account must be a member (else 404). Must agree with the ws scope of the token.' }
+        - { name: x-graphrt-user, in: header, schema: { type: string }, description: Service callers only, the personal wallet to show. }
+      responses:
+        '200':
+          description: >
+            An account gets its own personal wallet and, with a team, the team wallet with the
+            account's role. A viewer sees the team balance but can_use is false. A service caller
+            gets what it names and no role.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Wallets' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { $ref: '#/components/responses/Error' }
+        '429': { $ref: '#/components/responses/Error' }
+        '502': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
   /v1/chat/completions:
     post:
       summary: Chat completion, optionally streamed (server sent events)
@@ -34,7 +58,7 @@ paths:
         - { name: x-graphrt-run-id, in: header, schema: { type: string } }
         - { name: x-graphrt-provider-key, in: header, schema: { type: string }, description: Your own provider key. The request is not charged. }
         - { name: x-graphrt-task, in: header, schema: { type: string, maxLength: 32 }, description: 'Task hint for routing, a lower case word such as extract, summarize or analyze. Only read when model is the routed model.' }
-        - { name: x-graphrt-confirm, in: header, schema: { type: string, enum: ['true'] }, description: Go ahead with a request that answered confirm_required }
+        - { name: x-graphrt-confirm, in: header, schema: { type: string }, description: 'The confirm_token of a 402 confirm_required, sent with the same request. Bound to the actor and the request, short lived, works once. The older value true is accepted unless the router requires tokens.' }
         - { name: Idempotency-Key, in: header, schema: { type: string, maxLength: 128 }, description: Used as the request id }
       requestBody:
         required: true
@@ -119,6 +143,35 @@ components:
         application/json:
           schema: { $ref: '#/components/schemas/Error' }
   schemas:
+    Wallet:
+      type: object
+      properties:
+        wallet_id: { type: string }
+        available_micro: { type: integer, format: int64 }
+        paid_micro: { type: integer, format: int64 }
+        trial_micro: { type: integer, format: int64 }
+        held_micro: { type: integer, format: int64 }
+        trial:
+          type: object
+          description: Personal wallet only
+          properties:
+            status: { type: string, enum: [unclaimed, active, used_up, expired] }
+            expires_at: { type: string, format: date-time, nullable: true }
+        low_balance: { type: boolean, description: Team wallet only, under the level the owner set }
+    Wallets:
+      type: object
+      properties:
+        account_id: { type: string, nullable: true }
+        personal: { allOf: [{ $ref: '#/components/schemas/Wallet' }], nullable: true }
+        team:
+          type: object
+          nullable: true
+          properties:
+            team_id: { type: string }
+            role: { type: string, enum: [viewer, operator, owner], nullable: true }
+            can_use: { type: boolean, nullable: true }
+            can_top_up: { type: boolean, nullable: true }
+            wallet: { $ref: '#/components/schemas/Wallet' }
     Error:
       type: object
       required: [error]
@@ -127,9 +180,15 @@ components:
           type: object
           required: [message, type, code]
           properties:
-            message: { type: string }
+            message:
+              type: string
+              description: >
+                Starts with the code word and ": ", for example "insufficient_credit: not enough
+                credit for this request". Stable list in docs/errors.md.
             type: { type: string }
-            code: { type: string }
+            code:
+              type: string
+              description: The code word. The stable list is in docs/errors.md.
     PaymentRequired:
       type: object
       required: [error]
@@ -140,7 +199,10 @@ components:
           properties:
             message: { type: string }
             type: { type: string }
-            code: { type: string, enum: [insufficient_credit, trial_hold_limit_exceeded, confirm_required] }
+            code: { type: string, enum: [insufficient_credit, trial_hold_limit_exceeded, member_cap_exceeded, confirm_required] }
+            confirm_token: { type: string, description: 'Only for confirm_required. Send it back as x-graphrt-confirm with the same request.' }
+            confirm_expires_in_secs: { type: integer, description: Only for confirm_required }
+            confirm_rejected: { type: string, enum: [invalid, expired, not_for_this_request, already_used], description: 'Only for confirm_required, when a token you sent was refused' }
             resumable: { type: boolean, description: 'True for insufficient_credit (after a top up the same step can be sent again), false for trial_hold_limit_exceeded' }
             requested_micro: { type: integer, format: int64 }
             available_micro: { type: integer, format: int64 }
