@@ -324,6 +324,34 @@ async fn a_service_is_limited_per_team_not_as_one_shared_token() {
 }
 
 #[tokio::test]
+async fn addresses_of_one_ipv6_64_share_one_allowance() {
+    let rig = rig(&[
+        ("ROUTER_IP_RATE_PER_MIN", "60"),
+        ("ROUTER_IP_RATE_BURST", "3"),
+        ("ROUTER_CLIENT_IP_HEADER", "X-Client-Ip"),
+    ]);
+    // A client that changes its address on every call, all inside one /64, is still one client.
+    for n in 0..3 {
+        let ip = format!("2001:db8:1:2:{n:x}::1");
+        let r = send(&rig.router, chat(Some("junk"), &[("x-client-ip", &ip)])).await;
+        assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+    }
+    let blocked = send(
+        &rig.router,
+        chat(Some("junk"), &[("x-client-ip", "2001:db8:1:2:ffff::9")]),
+    )
+    .await;
+    assert_eq!(blocked.status, StatusCode::TOO_MANY_REQUESTS);
+    // The next /64 is another network.
+    let other = send(
+        &rig.router,
+        chat(Some("junk"), &[("x-client-ip", "2001:db8:1:3::1")]),
+    )
+    .await;
+    assert_eq!(other.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn an_address_is_limited_before_any_token_is_looked_at() {
     let rig = rig(&[
         ("ROUTER_IP_RATE_PER_MIN", "60"),

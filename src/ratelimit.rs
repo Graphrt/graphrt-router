@@ -6,12 +6,30 @@
 //! Integer arithmetic only: tokens are counted in thousandths.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 use tokio::time::Instant;
 
 const MILLI: u64 = 1_000;
+
+/// The key an address is limited under: IPv4 as is, IPv6 cut to its /64 (one subscriber gets a
+/// whole /64, so per full address a client could rotate through 2^64 keys). Text that is not an
+/// address (or "unknown") shares one key, so junk in a header cannot create keys either.
+pub fn network_key(raw: &str) -> String {
+    match raw.trim().parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.to_string(),
+        Ok(IpAddr::V6(v6)) => match v6.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => {
+                let s = v6.segments();
+                format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+            }
+        },
+        Err(_) => "unknown".to_owned(),
+    }
+}
 
 pub struct RateLimiter {
     /// Thousandths of a token added per second.
@@ -49,7 +67,8 @@ impl RateLimiter {
             let full = self.capacity_milli;
             map.retain(|_, (tokens, at)| self.refilled(*tokens, *at, now) < full);
             if map.len() >= self.max_keys {
-                map.clear();
+                // Still full: drop the keys untouched for longest, not everybody's counts.
+                evict_idle(&mut map, (self.max_keys / 10).max(1));
             }
         }
         let entry = map
@@ -75,7 +94,28 @@ impl RateLimiter {
     }
 }
 
+/// Remove the `count` buckets that were touched longest ago.
+fn evict_idle(map: &mut HashMap<String, (u64, Instant)>, count: usize) {
+    let mut touched: Vec<Instant> = map.values().map(|(_, at)| *at).collect();
+    let count = count.min(touched.len());
+    if count == 0 {
+        return;
+    }
+    let (_, cutoff, _) = touched.select_nth_unstable(count - 1);
+    let cutoff = *cutoff;
+    let mut removed = 0;
+    map.retain(|_, (_, at)| {
+        if removed < count && *at <= cutoff {
+            removed += 1;
+            false
+        } else {
+            true
+        }
+    });
+}
+
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -107,5 +147,36 @@ mod tests {
         for _ in 0..1_000 {
             assert!(l.check("a").is_ok());
         }
+    }
+
+    #[test]
+    fn an_ipv6_subscriber_is_one_key() {
+        assert_eq!(network_key("203.0.113.7"), "203.0.113.7");
+        assert_eq!(network_key("::ffff:203.0.113.7"), "203.0.113.7");
+        let a = network_key("2001:db8:1:2:aaaa:bbbb:cccc:dddd");
+        assert_eq!(a, network_key("2001:DB8:1:2::1"));
+        assert_ne!(a, network_key("2001:db8:1:3::1"));
+        assert_eq!(network_key("not an address"), "unknown");
+        assert_eq!(network_key("unknown"), "unknown");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_full_map_forgets_the_idlest_keys_only() {
+        let mut l = RateLimiter::new(60, 1);
+        l.max_keys = 10;
+        for i in 0..10 {
+            assert!(l.check(&format!("k{i}")).is_ok());
+            tokio::time::advance(Duration::from_millis(10)).await;
+        }
+        // Every bucket is empty (burst 1). An eleventh key evicts the idlest one only.
+        assert!(l.check("new").is_ok());
+        assert!(l.check("k9").is_err(), "a recent key keeps its count");
+        assert!(l.check("k1").is_err(), "so does everyone but the oldest");
+        assert!(l.check("k0").is_ok(), "the idlest was forgotten");
+        // A flood of new keys never grows the map past its cap.
+        for i in 0..200 {
+            let _ = l.check(&format!("flood{i}"));
+        }
+        assert!(l.buckets.lock().unwrap().len() <= 10);
     }
 }
