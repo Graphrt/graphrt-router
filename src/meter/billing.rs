@@ -8,9 +8,9 @@ use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
 
 use super::{
-    CommitRequest, ConsoleError, KeyOwner, Meter, MeterError, OwnerKind, PricedAs, Reservation,
-    ReserveRequest, Settlement, TopupError, TopupInfo, TopupRequest, TopupWallet, TrialClaim,
-    TrialInfo, WalletInfo,
+    ByokWho, CommitRequest, ConsoleError, KeyOwner, Meter, MeterError, OwnerKind, PricedAs,
+    Reservation, ReserveRequest, Settlement, TopupError, TopupInfo, TopupRequest, TopupWallet,
+    TrialClaim, TrialInfo, WalletInfo,
 };
 use crate::provider::Usage;
 
@@ -252,6 +252,31 @@ impl BillingMeter {
         Err(ConsoleError::Unavailable)
     }
 
+    /// A BYOK console call. For a team the person's own credential goes along, so billing
+    /// checks the role itself instead of believing the router.
+    async fn byok_json(
+        &self,
+        method: Method,
+        path: String,
+        who: &ByokWho<'_>,
+        body: Option<Value>,
+    ) -> Result<Value, ConsoleError> {
+        let token = self.settings.service_token.clone();
+        let headers: Vec<(&str, &str)> = if who.team_id.is_some() {
+            vec![("x-graphrt-proof", who.proof)]
+        } else {
+            Vec::new()
+        };
+        let x = self
+            .console_exchange(method, &path, &token, &headers, body.as_ref(), true)
+            .await?;
+        if x.status.is_success() {
+            Ok(x.body)
+        } else {
+            Err(console_failure(&x))
+        }
+    }
+
     async fn service_json(
         &self,
         method: Method,
@@ -269,6 +294,23 @@ impl BillingMeter {
             Err(console_failure(&x))
         }
     }
+}
+
+/// `account_id` and, for a team, `team_id`, merged into the fields of a BYOK call.
+fn owner_body(who: &ByokWho<'_>, mut fields: Value) -> Value {
+    fields["account_id"] = json!(who.account_id);
+    if let Some(team) = who.team_id {
+        fields["team_id"] = json!(team);
+    }
+    fields
+}
+
+fn owner_query(who: &ByokWho<'_>) -> String {
+    let mut q = format!("account_id={}", encode(who.account_id));
+    if let Some(team) = who.team_id {
+        q.push_str(&format!("&team_id={}", encode(team)));
+    }
+    q
 }
 
 fn topup_failure(x: &Exchange) -> TopupError {
@@ -659,7 +701,7 @@ impl Meter for BillingMeter {
         Ok(models)
     }
 
-    async fn byok_resolve(&self, account_id: &str, proof: &str) -> Result<Value, ConsoleError> {
+    async fn byok_resolve(&self, who: &ByokWho<'_>) -> Result<Value, ConsoleError> {
         let token = self.settings.service_token.clone();
         // The proof travels in a header that is never logged.
         let x = self
@@ -667,8 +709,8 @@ impl Meter for BillingMeter {
                 Method::POST,
                 "/v1/service/byok/resolve",
                 &token,
-                &[("x-graphrt-proof", proof)],
-                Some(&json!({ "account_id": account_id })),
+                &[("x-graphrt-proof", who.proof)],
+                Some(&owner_body(who, json!({}))),
                 true,
             )
             .await?;
@@ -681,12 +723,11 @@ impl Meter for BillingMeter {
 
     async fn byok_record(
         &self,
-        account_id: &str,
+        who: &ByokWho<'_>,
         usage: &Value,
         key: &str,
     ) -> Result<Value, ConsoleError> {
-        let mut body = usage.clone();
-        body["account_id"] = json!(account_id);
+        let body = owner_body(who, usage.clone());
         let token = self.settings.service_token.clone();
         let x = self
             .console_exchange(
@@ -708,87 +749,84 @@ impl Meter for BillingMeter {
 
     async fn byok_put_key(
         &self,
-        account_id: &str,
+        who: &ByokWho<'_>,
         provider: &str,
         label: &str,
         api_key: &str,
         endpoint: Option<&str>,
         workspace_id: Option<&str>,
     ) -> Result<Value, ConsoleError> {
-        self.service_json(
+        self.byok_json(
             Method::PUT,
-            "/v1/service/byok/keys",
-            Some(&json!({
-                "account_id": account_id, "provider": provider, "label": label,
-                "api_key": api_key, "endpoint": endpoint, "workspace_id": workspace_id,
-            })),
-            true,
+            "/v1/service/byok/keys".to_owned(),
+            who,
+            Some(owner_body(
+                who,
+                json!({
+                    "provider": provider, "label": label,
+                    "api_key": api_key, "endpoint": endpoint, "workspace_id": workspace_id,
+                }),
+            )),
         )
         .await
     }
 
-    async fn byok_keys(&self, account_id: &str) -> Result<Value, ConsoleError> {
-        self.service_json(
+    async fn byok_keys(&self, who: &ByokWho<'_>) -> Result<Value, ConsoleError> {
+        self.byok_json(
             Method::GET,
-            &format!("/v1/service/byok/keys?account_id={}", encode(account_id)),
+            format!("/v1/service/byok/keys?{}", owner_query(who)),
+            who,
             None,
-            true,
         )
         .await
     }
 
-    async fn byok_delete_key(&self, account_id: &str, provider: &str) -> Result<(), ConsoleError> {
-        self.service_json(
+    async fn byok_delete_key(&self, who: &ByokWho<'_>, provider: &str) -> Result<(), ConsoleError> {
+        self.byok_json(
             Method::DELETE,
-            &format!(
-                "/v1/service/byok/keys/{}?account_id={}",
+            format!(
+                "/v1/service/byok/keys/{}?{}",
                 encode(provider),
-                encode(account_id)
+                owner_query(who)
             ),
+            who,
             None,
-            true,
         )
         .await
         .map(|_| ())
     }
 
-    async fn byok_settings(&self, account_id: &str) -> Result<Value, ConsoleError> {
-        self.service_json(
+    async fn byok_settings(&self, who: &ByokWho<'_>) -> Result<Value, ConsoleError> {
+        self.byok_json(
             Method::GET,
-            &format!(
-                "/v1/service/byok/settings?account_id={}",
-                encode(account_id)
-            ),
+            format!("/v1/service/byok/settings?{}", owner_query(who)),
+            who,
             None,
-            true,
         )
         .await
     }
 
     async fn byok_put_settings(
         &self,
-        account_id: &str,
+        who: &ByokWho<'_>,
         mode: &str,
         pool: &Value,
     ) -> Result<Value, ConsoleError> {
-        self.service_json(
+        self.byok_json(
             Method::PUT,
-            "/v1/service/byok/settings",
-            Some(&json!({ "account_id": account_id, "mode": mode, "pool": pool })),
-            true,
+            "/v1/service/byok/settings".to_owned(),
+            who,
+            Some(owner_body(who, json!({ "mode": mode, "pool": pool }))),
         )
         .await
     }
 
-    async fn usage_summary(&self, account_id: &str, days: u32) -> Result<Value, ConsoleError> {
-        self.service_json(
+    async fn usage_summary(&self, who: &ByokWho<'_>, days: u32) -> Result<Value, ConsoleError> {
+        self.byok_json(
             Method::GET,
-            &format!(
-                "/v1/service/usage/summary?account_id={}&days={days}",
-                encode(account_id)
-            ),
+            format!("/v1/service/usage/summary?{}&days={days}", owner_query(who)),
+            who,
             None,
-            true,
         )
         .await
     }

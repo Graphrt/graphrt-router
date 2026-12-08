@@ -16,7 +16,7 @@ use common::billing_fake::{FakeBilling, SERVICE_TOKEN};
 use common::fake::{Answer, Fake, sse, start_fake};
 use common::*;
 use graphrt_router::app::{AppState, app};
-use graphrt_router::auth::{AccountVerifier, AuthError, Identity};
+use graphrt_router::auth::{AccountVerifier, AuthError, Identity, TeamRole};
 use graphrt_router::meter::{BillingMeter, BillingSettings};
 use graphrt_router::provider::Registry;
 use graphrt_router::provider::anthropic::AnthropicProvider;
@@ -25,6 +25,11 @@ use serde_json::{Value, json};
 
 const USER_KEY: &str = "sk-ant-USERS-OWN-KEY-9f3a";
 const ROUTER_KEY: &str = "sk-ant-ROUTERS-KEY-0000";
+const TEAM: &str = "ws_acme";
+const TEAM_KEY: &str = "sk-ant-TEAMS-OWN-KEY-7c1d";
+/// The token of the team's Studio server (`team:ws_acme=...`), and one of another team.
+const STUDIO: &str = "studio-acme-token-0123456789abcdef";
+const STUDIO_OTHER: &str = "studio-other-token-0123456789abcdef";
 
 #[derive(Default)]
 struct Collab {
@@ -89,6 +94,26 @@ async fn rig() -> Rig {
             },
         );
     }
+    // The team ws_acme: olga owns it, omar operates, vera views, sam is a stranger. otto owns ws_other.
+    for (token, account, roles) in [
+        ("olga", "acct_olga", vec![(TEAM, TeamRole::Owner)]),
+        ("omar", "acct_omar", vec![(TEAM, TeamRole::Operator)]),
+        ("vera", "acct_vera", vec![(TEAM, TeamRole::Viewer)]),
+        ("sam", "acct_sam", vec![]),
+        ("otto", "acct_otto", vec![("ws_other", TeamRole::Owner)]),
+    ] {
+        collab.people.lock().unwrap().insert(
+            token.to_owned(),
+            Identity {
+                account_id: account.to_owned(),
+                roles: roles.into_iter().map(|(t, r)| (t.to_owned(), r)).collect(),
+                expires_at: i64::MAX,
+                team_scope: None,
+            },
+        );
+    }
+    billing.set_balance("team", TEAM, 1_000_000_000_000);
+    billing.set_balance("user", "acct_olga", 1_000_000_000_000);
     billing.set_balance("user", "acct_alice", 1_000_000_000_000);
     billing.set_balance("user", "acct_bob", 1_000_000_000_000);
     let (url, anthropic) = start_fake(Answer::Json(reply())).await;
@@ -97,7 +122,16 @@ async fn rig() -> Rig {
     let mut settings = BillingSettings::new(&billing.url, SERVICE_TOKEN);
     settings.retry_delay = std::time::Duration::from_millis(5);
     let meter = Arc::new(BillingMeter::new(settings).unwrap());
-    let state = AppState::new(registry, meter, &config(&[])).with_accounts(collab);
+    let tokens = format!("{TOKEN},team:{TEAM}={STUDIO},team:ws_other={STUDIO_OTHER}");
+    let state = AppState::new(
+        registry,
+        meter,
+        &config(&[
+            ("ROUTER_SERVICE_TOKENS", &tokens),
+            ("ROUTER_CORS_ORIGINS", "https://console.graphrt.com"),
+        ]),
+    )
+    .with_accounts(collab);
     let path = write_routing(&temp_dir(), &routing());
     let store = Arc::new(RoutingStore::from_file(&path, state.registry()).unwrap());
     let planner = Planner::new(store, None);
@@ -790,4 +824,314 @@ async fn a_billing_without_the_byok_calls_leaves_every_account_in_credit_mode() 
     assert_eq!(res.status, 200, "{}", res.text);
     assert_eq!(sent_keys(&r), [ROUTER_KEY]);
     assert!(hold_calls(&r) >= 1);
+}
+
+// ---------------------------------------------------------------- team wallets
+
+fn team(extra: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+    let mut v = vec![("x-graphrt-team", TEAM)];
+    v.extend_from_slice(extra);
+    v
+}
+
+/// The owner of the team stores a key and chooses the models, through the console calls.
+async fn team_byok(r: &Rig) {
+    let put = call(
+        r,
+        "PUT",
+        "/v1/byok/keys/anthropic",
+        "olga",
+        &team(&[]),
+        Some(json!({"api_key": TEAM_KEY, "label": "team key"})),
+    )
+    .await;
+    assert_eq!(put.status, 200, "{}", put.text);
+    let set = call(
+        r,
+        "PUT",
+        "/v1/byok/settings",
+        "olga",
+        &team(&[]),
+        Some(json!({"mode": "byok", "pool": {"lite": ["claude-haiku-5-5"]}})),
+    )
+    .await;
+    assert_eq!(set.status, 200, "{}", set.text);
+}
+
+#[tokio::test]
+async fn only_the_owner_changes_the_team_setup_everyone_else_reads_it() {
+    let r = rig().await;
+    team_byok(&r).await;
+    let key = || Some(json!({"api_key": "sk-ant-NOT-ALLOWED-0000", "label": "x"}));
+    let settings = || Some(json!({"mode": "credit", "pool": {}}));
+    for who in ["omar", "vera"] {
+        let put = call(&r, "PUT", "/v1/byok/keys/anthropic", who, &team(&[]), key()).await;
+        assert_eq!(put.status, 403, "{who} {}", put.text);
+        assert_eq!(put.body["error"]["code"], "forbidden_role");
+        let set = call(&r, "PUT", "/v1/byok/settings", who, &team(&[]), settings()).await;
+        assert_eq!(set.status, 403, "{who}");
+        let del = call(
+            &r,
+            "DELETE",
+            "/v1/byok/keys/anthropic",
+            who,
+            &team(&[]),
+            None,
+        )
+        .await;
+        assert_eq!(del.status, 403, "{who}");
+    }
+    // A stranger does not even learn that the team exists.
+    let put = call(
+        &r,
+        "PUT",
+        "/v1/byok/keys/anthropic",
+        "sam",
+        &team(&[]),
+        key(),
+    )
+    .await;
+    assert_eq!(put.status, 404);
+    let read = call(&r, "GET", "/v1/byok", "sam", &team(&[]), None).await;
+    assert_eq!(read.status, 404);
+    // The refused calls changed nothing: the team still has the owner's key and mode.
+    assert_eq!(r.billing.byok_keys_of_team(TEAM).len(), 1);
+    assert_eq!(r.billing.byok_keys_of_team(TEAM)[0].1, TEAM_KEY);
+    // Members read the page, last 4 only, and are told they cannot manage it.
+    for (who, manage) in [("olga", true), ("omar", false), ("vera", false)] {
+        let page = call(&r, "GET", "/v1/byok", who, &team(&[]), None).await;
+        assert_eq!(page.status, 200, "{who} {}", page.text);
+        assert_eq!(page.body["mode"], "byok");
+        assert_eq!(page.body["keys"][0]["last4"], "7c1d");
+        assert_eq!(page.body["can_manage"], manage, "{who}");
+        assert_eq!(page.body["team_id"], TEAM);
+        assert!(!page.text.contains("TEAMS-OWN-KEY"));
+    }
+    // Their own page is their own: nothing of the team shows there.
+    let mine = call(&r, "GET", "/v1/byok", "olga", &[], None).await;
+    assert_eq!(mine.body["keys"], json!([]));
+    assert_eq!(mine.body["mode"], "credit");
+    assert_eq!(mine.body["can_manage"], true);
+    // The owner's own token went along to billing, so billing could check the role itself.
+    let sent: Vec<_> = r
+        .billing
+        .calls()
+        .into_iter()
+        .filter(|c| c.path == "/v1/service/byok/keys" || c.path == "/v1/service/byok/settings")
+        .collect();
+    assert!(!sent.is_empty() && sent.iter().all(|c| c.key == "olga"));
+}
+
+#[tokio::test]
+async fn the_teams_server_token_uses_the_teams_key_and_the_member_is_recorded() {
+    let r = rig().await;
+    team_byok(&r).await;
+    let res = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        STUDIO,
+        &team(&[
+            ("x-graphrt-actor", "acct_omar"),
+            ("x-graphrt-task", "extract"),
+        ]),
+        Some(hi("graphrt-auto")),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.text);
+    assert_eq!(res.headers["x-graphrt-byok"], "true");
+    assert_eq!(
+        sent_keys(&r),
+        [TEAM_KEY],
+        "the team's key, not the router's"
+    );
+    assert_eq!(hold_calls(&r), 0, "no hold on the team wallet");
+    let used = r.billing.wait_for_byok_usage(1).await;
+    assert_eq!(used[0].1["team_id"], TEAM);
+    assert_eq!(
+        used[0].1["account_id"], "acct_omar",
+        "the member is the actor"
+    );
+    // Billing was shown the team's own token as proof, never a person's.
+    let resolves: Vec<_> = r
+        .billing
+        .calls()
+        .into_iter()
+        .filter(|c| c.path == "/v1/service/byok/resolve")
+        .collect();
+    assert_eq!(resolves.len(), 1);
+    assert_eq!(resolves[0].key, STUDIO);
+    assert_eq!(resolves[0].body["team_id"], TEAM);
+    assert!(!res.text.contains("TEAMS-OWN-KEY"));
+}
+
+#[tokio::test]
+async fn a_token_bound_to_no_team_never_reads_a_teams_keys() {
+    let r = rig().await;
+    team_byok(&r).await;
+    // The plain service token names the team and an actor, as before BYOK: it pays with credit.
+    let res = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        TOKEN,
+        &team(&[
+            ("x-graphrt-actor", "acct_omar"),
+            ("x-graphrt-task", "extract"),
+        ]),
+        Some(hi("graphrt-auto")),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.text);
+    assert!(res.headers.get("x-graphrt-byok").is_none());
+    assert_eq!(sent_keys(&r), [ROUTER_KEY]);
+    assert!(hold_calls(&r) > 0);
+    assert!(
+        r.billing
+            .calls()
+            .iter()
+            .all(|c| c.path != "/v1/service/byok/resolve")
+    );
+    // Another team's token cannot name this team at all.
+    let other = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        STUDIO_OTHER,
+        &team(&[("x-graphrt-actor", "acct_omar")]),
+        Some(hi("graphrt-auto")),
+    )
+    .await;
+    assert_eq!(other.status, 403);
+    assert_eq!(sent_keys(&r).len(), 1);
+}
+
+#[tokio::test]
+async fn an_operator_uses_the_team_key_a_viewer_and_a_stranger_do_not() {
+    let r = rig().await;
+    team_byok(&r).await;
+    let ask = |who: &'static str| {
+        let r = &r;
+        async move {
+            call(
+                r,
+                "POST",
+                "/v1/chat/completions",
+                who,
+                &team(&[("x-graphrt-task", "extract")]),
+                Some(hi("graphrt-auto")),
+            )
+            .await
+        }
+    };
+    let owner = ask("olga").await;
+    assert_eq!(owner.status, 200, "{}", owner.text);
+    let operator = ask("omar").await;
+    assert_eq!(operator.status, 200, "{}", operator.text);
+    assert_eq!(operator.headers["x-graphrt-byok"], "true");
+    let viewer = ask("vera").await;
+    assert_eq!(viewer.status, 403);
+    assert_eq!(viewer.body["error"]["code"], "viewer_cannot_call_models");
+    let stranger = ask("sam").await;
+    assert_eq!(stranger.status, 404);
+    assert_eq!(sent_keys(&r), [TEAM_KEY, TEAM_KEY]);
+    // Each member shows their own token as proof; the viewer and stranger never got that far.
+    let proofs: Vec<String> = r
+        .billing
+        .calls()
+        .into_iter()
+        .filter(|c| c.path == "/v1/service/byok/resolve")
+        .map(|c| c.key)
+        .collect();
+    assert!(!proofs.iter().any(|p| p == "vera" || p == "sam"));
+    let used = r.billing.wait_for_byok_usage(2).await;
+    let mut actors: Vec<_> = used
+        .iter()
+        .map(|u| u.1["account_id"].as_str().unwrap().to_owned())
+        .collect();
+    actors.sort();
+    assert_eq!(actors, ["acct_olga", "acct_omar"]);
+    // The owner's own, personal requests do not use the team's key.
+    let own = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        "olga",
+        &[("x-graphrt-task", "extract")],
+        Some(hi("graphrt-auto")),
+    )
+    .await;
+    assert_eq!(own.status, 200);
+    assert!(own.headers.get("x-graphrt-byok").is_none());
+}
+
+#[tokio::test]
+async fn teams_are_listed_with_the_role_and_the_usage_is_not_for_viewers() {
+    let r = rig().await;
+    let list = call(&r, "GET", "/v1/teams", "omar", &[], None).await;
+    assert_eq!(list.status, 200, "{}", list.text);
+    assert_eq!(
+        list.body["teams"],
+        json!([{"team_id": TEAM, "role": "operator", "can_manage": false, "can_use": true}])
+    );
+    let none = call(&r, "GET", "/v1/teams", "sam", &[], None).await;
+    assert_eq!(none.body["teams"], json!([]));
+    // An API key or a service token has no teams of its own.
+    assert_eq!(
+        call(&r, "GET", "/v1/teams", TOKEN, &[], None).await.status,
+        401
+    );
+    let op = call(
+        &r,
+        "GET",
+        "/v1/usage/summary?days=3",
+        "omar",
+        &team(&[]),
+        None,
+    )
+    .await;
+    assert_eq!(op.status, 200, "{}", op.text);
+    let viewer = call(
+        &r,
+        "GET",
+        "/v1/usage/summary?days=3",
+        "vera",
+        &team(&[]),
+        None,
+    )
+    .await;
+    assert_eq!(viewer.status, 403);
+    let stranger = call(
+        &r,
+        "GET",
+        "/v1/usage/summary?days=3",
+        "sam",
+        &team(&[]),
+        None,
+    )
+    .await;
+    assert_eq!(stranger.status, 404);
+}
+
+#[tokio::test]
+async fn a_browser_may_send_the_team_header() {
+    let r = rig().await;
+    let res = call(
+        &r,
+        "OPTIONS",
+        "/v1/byok",
+        "olga",
+        &[
+            ("origin", "https://console.graphrt.com"),
+            ("access-control-request-method", "PUT"),
+        ],
+        None,
+    )
+    .await;
+    let allowed = res
+        .headers
+        .get("access-control-allow-headers")
+        .map(|v| v.to_str().unwrap_or_default().to_owned())
+        .unwrap_or_default();
+    assert!(allowed.contains("x-graphrt-team"), "{allowed}");
 }

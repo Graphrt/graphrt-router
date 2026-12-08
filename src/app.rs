@@ -32,8 +32,8 @@ use crate::error::ApiError;
 use crate::estimate;
 use crate::log::{RequestLog, RouteInfo};
 use crate::meter::{
-    CommitRequest, Meter, MeterError, OwnerKind, Principal, Reservation, ReserveRequest, ServedBy,
-    Settlement,
+    ByokWho, CommitRequest, Meter, MeterError, OwnerKind, Principal, Reservation, ReserveRequest,
+    ServedBy, Settlement,
 };
 use crate::normalize::normalize;
 use crate::openai::{
@@ -206,6 +206,7 @@ pub fn app(state: AppState) -> Router {
         .route("/keys/{id}", axum::routing::delete(revoke_key))
         .route("/usage", get(usage))
         .route("/usage/summary", get(usage_summary))
+        .route("/teams", get(my_teams))
         .route("/byok", get(byok_overview))
         .route(
             "/byok/keys/{provider}",
@@ -287,6 +288,11 @@ fn auth_error(err: AuthError) -> ApiError {
         ),
     }
 }
+
+/// The team a service token is bound to (`team:<ws_id>=...`), set by the guard. A request with
+/// it may use that team's own provider keys; a token that is bound to no team may not.
+#[derive(Debug, Clone)]
+struct BoundTeam(String);
 
 /// A token labeled `team:<ws_id>=...` may only spend that team's wallet: it must name that
 /// team, and it may not name a user (the personal wallet) or another team.
@@ -372,6 +378,11 @@ async fn guard(
                 &state.account_limit
             };
             limiter.check(&key).map_err(rate_limited)?;
+        }
+        // A token bound to a team is proof for that team (billing checks the same entry).
+        if let Some(team) = bound_team {
+            let bound = BoundTeam(team.to_owned());
+            req.extensions_mut().insert(bound);
         }
         req.extensions_mut().insert(Caller::Service);
         return Ok(next.run(req).await);
@@ -1247,23 +1258,39 @@ fn byok_catalog(state: &AppState) -> Vec<crate::byok::CatalogEntry> {
 async fn usage_summary(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     axum::extract::Query(query): axum::extract::Query<crate::byok_console::SummaryQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    crate::byok_console::summary(state.meter.as_ref(), &caller, query).await
+    crate::byok_console::summary(state.meter.as_ref(), &caller, &headers, query).await
+}
+
+/// `GET /v1/teams`: the teams of the signed in person and their role, for the console.
+async fn my_teams(
+    Extension(caller): Extension<Caller>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    crate::byok_console::teams(&caller)
 }
 
 /// `GET /v1/byok`: mode, model pool, stored keys (last 4 only) and the models on offer.
 async fn byok_overview(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    crate::byok_console::overview(state.meter.as_ref(), &caller, &byok_catalog(&state)).await
+    crate::byok_console::overview(
+        state.meter.as_ref(),
+        &caller,
+        &headers,
+        &byok_catalog(&state),
+    )
+    .await
 }
 
 /// `PUT /v1/byok/keys/{provider}`: store the key of a provider (see `byok_console.rs`).
 async fn byok_put_key(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     axum::extract::Path(provider): axum::extract::Path<String>,
     ApiJson(body): ApiJson<crate::byok_console::KeyBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -1271,6 +1298,7 @@ async fn byok_put_key(
         state.meter.as_ref(),
         &state.byok_cache,
         &caller,
+        &headers,
         &provider,
         body,
     )
@@ -1281,22 +1309,31 @@ async fn byok_put_key(
 async fn byok_delete_key(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     axum::extract::Path(provider): axum::extract::Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    crate::byok_console::delete_key(state.meter.as_ref(), &state.byok_cache, &caller, &provider)
-        .await
+    crate::byok_console::delete_key(
+        state.meter.as_ref(),
+        &state.byok_cache,
+        &caller,
+        &headers,
+        &provider,
+    )
+    .await
 }
 
 /// `PUT /v1/byok/settings`: the mode and the models the router may use.
 async fn byok_put_settings(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     ApiJson(body): ApiJson<crate::byok_console::SettingsBody>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     crate::byok_console::put_settings(
         state.meter.as_ref(),
         &state.byok_cache,
         &caller,
+        &headers,
         &byok_catalog(&state),
         body,
     )
@@ -1345,7 +1382,9 @@ async fn cors(State(state): State<AppState>, req: Request, next: Next) -> Respon
         );
         h.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
-            header::HeaderValue::from_static("authorization, content-type, idempotency-key"),
+            header::HeaderValue::from_static(
+                "authorization, content-type, idempotency-key, x-graphrt-team",
+            ),
         );
         h.insert(
             header::ACCESS_CONTROL_MAX_AGE,
@@ -1370,6 +1409,7 @@ async fn cors(State(state): State<AppState>, req: Request, next: Next) -> Respon
 async fn chat_completions(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    bound: Option<Extension<BoundTeam>>,
     headers: HeaderMap,
     ApiJson(req): ApiJson<ChatRequest>,
 ) -> Result<Response, ApiError> {
@@ -1382,7 +1422,14 @@ async fn chat_completions(
     let byok_key = header_str(&headers, HEADER_PROVIDER_KEY).map(str::to_owned);
     let own_key = byok_key.is_some();
     // An account in `byok` mode uses the provider keys it stored in the console.
-    let hosted = hosted_byok(&state, &caller, &headers, own_key).await?;
+    let hosted = hosted_byok(
+        &state,
+        &caller,
+        bound.as_ref().map(|b| &b.0),
+        &headers,
+        own_key,
+    )
+    .await?;
     if let Some(res) = &hosted
         && !res.can_pay_route
     {
@@ -1622,6 +1669,19 @@ async fn chat_completions(
         workspace_id: None,
     };
 
+    // The member (the actor of a team request, the account otherwise) and the team wallet that
+    // pays the route fee of a hosted BYOK request.
+    let report = hosted.is_some().then(|| ByokReport {
+        meter: Arc::clone(&state.meter),
+        account_id: principal
+            .as_ref()
+            .map_or_else(|| caller_account(&caller), |p| p.actor.clone()),
+        team_id: principal
+            .as_ref()
+            .filter(|p| p.kind == OwnerKind::Team)
+            .map(|p| p.owner_ref.clone()),
+    });
+
     // The rest runs in its own task. A client that hangs up drops this handler, and the
     // reservation must still be settled, so nothing after the reserve may be cancelled with it.
     let job = tokio::spawn(execute(
@@ -1646,10 +1706,7 @@ async fn chat_completions(
             route,
             health: (!byok).then(|| Arc::clone(&state.health)),
             fallback: state.fallback,
-            report: hosted.is_some().then(|| ByokReport {
-                meter: Arc::clone(&state.meter),
-                account_id: caller_account(&caller),
-            }),
+            report,
         },
     ));
     job.await.map_err(|_| ApiError::internal())?
@@ -1697,7 +1754,10 @@ struct Job {
 #[derive(Clone)]
 struct ByokReport {
     meter: Arc<dyn Meter>,
+    /// The person who made the request (the member, for a team).
     account_id: String,
+    /// The team wallet that pays the route fee.
+    team_id: Option<String>,
 }
 
 impl ByokReport {
@@ -1722,9 +1782,15 @@ impl ByokReport {
         let key = byok_key(&ctx.request_id);
         let meter = Arc::clone(&self.meter);
         let account = self.account_id.clone();
+        let team = self.team_id.clone();
         let request_id = ctx.request_id.clone();
         tokio::spawn(async move {
-            if let Err(err) = meter.byok_record(&account, &body, &key).await {
+            let who = ByokWho {
+                account_id: &account,
+                team_id: team.as_deref(),
+                proof: "",
+            };
+            if let Err(err) = meter.byok_record(&who, &body, &key).await {
                 tracing::error!(%request_id, error = %err, "byok request not recorded, no route fee charged");
             }
         });
@@ -1793,39 +1859,69 @@ fn byok_candidates(
         .collect()
 }
 
-/// What billing says about the BYOK setup of the caller, when the request may use it: a person
-/// (or their API key) on their own wallet, not bringing a key in the header. Billing without
-/// BYOK counts as no BYOK. Billing failing is an error: the request would need it anyway.
+/// What billing says about the BYOK setup behind the request, when it may use it:
+/// - a person (or their API key) on their own wallet, not bringing a key in the header;
+/// - a team, for a member who is operator or owner (the role is checked here first, so a viewer
+///   keeps their usual refusal), or for a service holding the token bound to that team (Studio).
+///   A service token that is bound to no team never uses a team's keys.
+///
+/// Billing without BYOK counts as no BYOK. Billing failing is an error: the request would need it anyway.
 async fn hosted_byok(
     state: &AppState,
     caller: &Caller,
+    bound: Option<&BoundTeam>,
     headers: &HeaderMap,
     own_key: bool,
 ) -> Result<Option<Arc<byok::Resolution>>, ApiError> {
-    let (Caller::Account(who) | Caller::Key(who)) = caller else {
-        return Ok(None);
-    };
-    if own_key || !state.meter.charges() || header_str(headers, HEADER_TEAM).is_some() {
+    if own_key || !state.meter.charges() {
         return Ok(None);
     }
-    // Naming somebody else's wallet is refused later, by the owner check. Nothing is asked of
-    // billing for such a request.
-    if header_str(headers, HEADER_USER).is_some_and(|u| u != who.account_id) {
-        return Ok(None);
-    }
-    // What the person showed us (collab token or API key): billing checks it names this account
-    // before it returns any key, so a stolen service token alone cannot read stored keys.
+    // What the person showed us (collab token, API key or the team's token): billing checks it
+    // names this account (or team) before it returns any key, so a stolen service token of
+    // billing alone cannot read stored keys.
     let proof = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::trim)
         .unwrap_or_default();
-    match state
-        .byok_cache
-        .resolve(state.meter.as_ref(), &who.account_id, proof)
-        .await
-    {
+    let (account_id, team_id): (String, Option<String>) = match caller {
+        Caller::Service => {
+            let (Some(BoundTeam(team)), Some(actor)) = (
+                bound,
+                header_str(headers, HEADER_ACTOR).filter(|a| valid_id(a)),
+            ) else {
+                return Ok(None);
+            };
+            // The guard already made sure x-graphrt-team names this team.
+            (actor.to_owned(), Some(team.clone()))
+        }
+        Caller::Account(who) => match crate::wallet::account_team(who, headers)? {
+            Some(team) => {
+                // Not a member, or a viewer: the same refusal as for any model call.
+                account_principal(headers, who, true)?;
+                (who.account_id.clone(), Some(team.to_owned()))
+            }
+            None => (who.account_id.clone(), None),
+        },
+        Caller::Key(who) => {
+            if header_str(headers, HEADER_TEAM).is_some() {
+                return Ok(None);
+            }
+            (who.account_id.clone(), None)
+        }
+    };
+    // Naming somebody else's wallet is refused later, by the owner check. Nothing is asked of
+    // billing for such a request.
+    if team_id.is_none() && header_str(headers, HEADER_USER).is_some_and(|u| u != account_id) {
+        return Ok(None);
+    }
+    let who = ByokWho {
+        account_id: &account_id,
+        team_id: team_id.as_deref(),
+        proof,
+    };
+    match state.byok_cache.resolve(state.meter.as_ref(), &who).await {
         Ok(res) if res.mode == ByokMode::Byok => Ok(Some(res)),
         // A billing that has no BYOK (not configured, or an older version without the call, 404)
         // means every account is in credit mode, so a deploy of the router before billing is safe.

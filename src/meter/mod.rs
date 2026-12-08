@@ -16,6 +16,39 @@ mod noop;
 pub use billing::{BillingMeter, BillingSettings};
 pub use noop::NoopMeter;
 
+/// Whose BYOK setup (or usage) a call is about: an account's own, or a team's.
+#[derive(Debug, Clone, Copy)]
+pub struct ByokWho<'a> {
+    /// The person. For a team call, the member who made the request or the page.
+    pub account_id: &'a str,
+    /// The team wallet, `None` for the account's own.
+    pub team_id: Option<&'a str>,
+    /// The credential the person (or the team's service token) showed the router. Billing checks
+    /// it itself for a team; empty when there is none to show.
+    pub proof: &'a str,
+}
+
+impl<'a> ByokWho<'a> {
+    /// An account's own setup. Management calls of a person need no proof.
+    #[must_use]
+    pub fn personal(account_id: &'a str, proof: &'a str) -> Self {
+        Self {
+            account_id,
+            team_id: None,
+            proof,
+        }
+    }
+
+    /// The key of this owner in memory caches.
+    #[must_use]
+    pub fn cache_key(&self) -> String {
+        match self.team_id {
+            Some(team) => format!("team:{team}"),
+            None => self.account_id.to_owned(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OwnerKind {
     User,
@@ -333,19 +366,19 @@ pub trait Meter: Send + Sync {
         Err(ConsoleError::NotConfigured)
     }
 
-    /// What billing says about the BYOK setup of an account: mode, model pool, stored keys in
-    /// plaintext (only in `byok` mode) and what the route would cost. `proof` is the credential
-    /// the end user presented (collab access token or `grt_` key): billing checks that it belongs
-    /// to `account_id` before it hands out any key.
-    async fn byok_resolve(&self, _account_id: &str, _proof: &str) -> Result<Value, ConsoleError> {
+    /// What billing says about the BYOK setup of an account or a team: mode, model pool, stored
+    /// keys in plaintext (only in `byok` mode) and what the route would cost. `who.proof` is the
+    /// credential the end user presented (collab access token, `grt_` key, or the team's service
+    /// token): billing checks that it belongs to `who` before it hands out any key.
+    async fn byok_resolve(&self, _who: &ByokWho<'_>) -> Result<Value, ConsoleError> {
         Err(ConsoleError::NotConfigured)
     }
 
-    /// Report an answered BYOK request so billing records it and charges the route fee.
-    /// `key` makes a repeat charge once.
+    /// Report an answered BYOK request so billing records it and charges the route fee (to the
+    /// team wallet for a team, with `who.account_id` as the member). `key` makes a repeat charge once.
     async fn byok_record(
         &self,
-        _account_id: &str,
+        _who: &ByokWho<'_>,
         _usage: &Value,
         _key: &str,
     ) -> Result<Value, ConsoleError> {
@@ -355,7 +388,7 @@ pub trait Meter: Send + Sync {
     /// Store the key of one provider. The answer has the last 4 characters, never the key.
     async fn byok_put_key(
         &self,
-        _account_id: &str,
+        _who: &ByokWho<'_>,
         _provider: &str,
         _label: &str,
         _api_key: &str,
@@ -365,33 +398,34 @@ pub trait Meter: Send + Sync {
         Err(ConsoleError::NotConfigured)
     }
 
-    async fn byok_keys(&self, _account_id: &str) -> Result<Value, ConsoleError> {
+    async fn byok_keys(&self, _who: &ByokWho<'_>) -> Result<Value, ConsoleError> {
         Err(ConsoleError::NotConfigured)
     }
 
     async fn byok_delete_key(
         &self,
-        _account_id: &str,
+        _who: &ByokWho<'_>,
         _provider: &str,
     ) -> Result<(), ConsoleError> {
         Err(ConsoleError::NotConfigured)
     }
 
-    async fn byok_settings(&self, _account_id: &str) -> Result<Value, ConsoleError> {
+    async fn byok_settings(&self, _who: &ByokWho<'_>) -> Result<Value, ConsoleError> {
         Err(ConsoleError::NotConfigured)
     }
 
     async fn byok_put_settings(
         &self,
-        _account_id: &str,
+        _who: &ByokWho<'_>,
         _mode: &str,
         _pool: &Value,
     ) -> Result<Value, ConsoleError> {
         Err(ConsoleError::NotConfigured)
     }
 
-    /// Totals per day and per model, today and this month, for the dashboard.
-    async fn usage_summary(&self, _account_id: &str, _days: u32) -> Result<Value, ConsoleError> {
+    /// Totals per day and per model, today and this month, for the dashboard (of the team wallet
+    /// for a team, with a line per member).
+    async fn usage_summary(&self, _who: &ByokWho<'_>, _days: u32) -> Result<Value, ConsoleError> {
         Err(ConsoleError::NotConfigured)
     }
 

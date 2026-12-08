@@ -6,15 +6,15 @@
 //! the last 4 characters. A key is never returned, not even once.
 
 use axum::Json;
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::auth::Caller;
+use crate::auth::{Caller, TeamRole};
 use crate::byok::{self, ByokCache, CatalogEntry, PROVIDERS, Pool};
 use crate::console::{console_error, person};
 use crate::error::ApiError;
-use crate::meter::{ConsoleError, Meter};
+use crate::meter::{ByokWho, ConsoleError, Meter};
 
 const MAX_LABEL_CHARS: usize = 80;
 
@@ -35,6 +35,71 @@ fn failed(e: &ConsoleError) -> ApiError {
     }
 }
 
+/// What a person asks for in the console: their own setup, or the one of a team they belong to
+/// (`x-graphrt-team`, or the team a scoped token is bound to). The role comes from collab, not
+/// from the request. Billing checks it again from the person's token before it stores or reads
+/// anything of a team; this is the quick refusal in front of it and the source of `can_manage`.
+pub(crate) struct Scope<'a> {
+    pub who: ByokWho<'a>,
+    pub role: Option<TeamRole>,
+}
+
+impl Scope<'_> {
+    /// Only the owner of a team (or the person, on their own setup) changes keys, mode and pool.
+    fn may_manage(&self) -> bool {
+        self.who.team_id.is_none() || self.role == Some(TeamRole::Owner)
+    }
+
+    /// Usage of a team carries its money: operators and owners, not viewers.
+    fn may_read_usage(&self) -> bool {
+        self.who.team_id.is_none() || self.role.is_some_and(|r| r >= TeamRole::Operator)
+    }
+}
+
+pub(crate) fn scope<'a>(caller: &'a Caller, headers: &'a HeaderMap) -> Result<Scope<'a>, ApiError> {
+    let who = person(caller)?;
+    let proof = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or_default();
+    let team = crate::wallet::account_team(who, headers)?;
+    let role = match team {
+        None => None,
+        Some(t) => Some(
+            who.role_in(t)
+                .ok_or_else(|| console_error(&ConsoleError::NotFound))?,
+        ),
+    };
+    Ok(Scope {
+        who: ByokWho {
+            account_id: &who.account_id,
+            team_id: team,
+            proof,
+        },
+        role,
+    })
+}
+
+fn forbidden_role() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "permission_error",
+        "forbidden_role",
+        "only the owner of the team can change its keys, mode and models",
+    )
+}
+
+fn usage_forbidden() -> ApiError {
+    ApiError::new(
+        StatusCode::FORBIDDEN,
+        "permission_error",
+        "forbidden_role",
+        "a viewer of the team does not see its usage",
+    )
+}
+
 fn is_provider(p: &str) -> bool {
     PROVIDERS.contains(&p)
 }
@@ -43,16 +108,15 @@ fn is_provider(p: &str) -> bool {
 pub(crate) async fn overview(
     meter: &dyn Meter,
     caller: &Caller,
+    headers: &HeaderMap,
     catalog: &[CatalogEntry],
 ) -> Result<Json<Value>, ApiError> {
-    let who = person(caller)?;
+    let scope = scope(caller, headers)?;
     if catalog.is_empty() {
         return Err(not_available());
     }
-    let (settings, keys) = tokio::join!(
-        meter.byok_settings(&who.account_id),
-        meter.byok_keys(&who.account_id)
-    );
+    let (settings, keys) =
+        tokio::join!(meter.byok_settings(&scope.who), meter.byok_keys(&scope.who));
     let settings = settings.map_err(|e| failed(&e))?;
     let keys = keys.map_err(|e| failed(&e))?;
     Ok(Json(json!({
@@ -61,6 +125,9 @@ pub(crate) async fn overview(
         "keys": keys["keys"],
         "providers": PROVIDERS,
         "catalog": catalog,
+        "team_id": scope.who.team_id,
+        "role": scope.role.map(TeamRole::as_str),
+        "can_manage": scope.may_manage(),
     })))
 }
 
@@ -89,10 +156,14 @@ pub(crate) async fn put_key(
     meter: &dyn Meter,
     cache: &ByokCache,
     caller: &Caller,
+    headers: &HeaderMap,
     provider: &str,
     body: KeyBody,
 ) -> Result<Json<Value>, ApiError> {
-    let who = person(caller)?;
+    let scope = scope(caller, headers)?;
+    if !scope.may_manage() {
+        return Err(forbidden_role());
+    }
     if !is_provider(provider) {
         return Err(ApiError::invalid_request(
             "unknown_provider",
@@ -153,7 +224,7 @@ pub(crate) async fn put_key(
     }
     let info = meter
         .byok_put_key(
-            &who.account_id,
+            &scope.who,
             provider,
             label,
             &key,
@@ -162,7 +233,7 @@ pub(crate) async fn put_key(
         )
         .await
         .map_err(|e| failed(&e))?;
-    cache.forget(&who.account_id);
+    cache.forget(&scope.who);
     Ok(Json(info))
 }
 
@@ -171,17 +242,21 @@ pub(crate) async fn delete_key(
     meter: &dyn Meter,
     cache: &ByokCache,
     caller: &Caller,
+    headers: &HeaderMap,
     provider: &str,
 ) -> Result<StatusCode, ApiError> {
-    let who = person(caller)?;
+    let scope = scope(caller, headers)?;
+    if !scope.may_manage() {
+        return Err(forbidden_role());
+    }
     if !is_provider(provider) {
         return Err(console_error(&ConsoleError::NotFound));
     }
     meter
-        .byok_delete_key(&who.account_id, provider)
+        .byok_delete_key(&scope.who, provider)
         .await
         .map_err(|e| failed(&e))?;
-    cache.forget(&who.account_id);
+    cache.forget(&scope.who);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -197,10 +272,14 @@ pub(crate) async fn put_settings(
     meter: &dyn Meter,
     cache: &ByokCache,
     caller: &Caller,
+    headers: &HeaderMap,
     catalog: &[CatalogEntry],
     body: SettingsBody,
 ) -> Result<Json<Value>, ApiError> {
-    let who = person(caller)?;
+    let scope = scope(caller, headers)?;
+    if !scope.may_manage() {
+        return Err(forbidden_role());
+    }
     if catalog.is_empty() {
         return Err(not_available());
     }
@@ -214,10 +293,7 @@ pub(crate) async fn put_settings(
         .map_err(|why| ApiError::invalid_request("invalid_pool", why))?;
     if body.mode == "byok" {
         // Every model chosen needs the key of its provider, so a request never meets a model it cannot call.
-        let stored = meter
-            .byok_keys(&who.account_id)
-            .await
-            .map_err(|e| failed(&e))?;
+        let stored = meter.byok_keys(&scope.who).await.map_err(|e| failed(&e))?;
         let have: Vec<&str> = stored["keys"]
             .as_array()
             .map(|a| a.iter().filter_map(|k| k["provider"].as_str()).collect())
@@ -233,10 +309,10 @@ pub(crate) async fn put_settings(
         }
     }
     let saved = meter
-        .byok_put_settings(&who.account_id, &body.mode, &json!(pool))
+        .byok_put_settings(&scope.who, &body.mode, &json!(pool))
         .await
         .map_err(|e| failed(&e))?;
-    cache.forget(&who.account_id);
+    cache.forget(&scope.who);
     Ok(Json(saved))
 }
 
@@ -250,9 +326,13 @@ pub(crate) struct SummaryQuery {
 pub(crate) async fn summary(
     meter: &dyn Meter,
     caller: &Caller,
+    headers: &HeaderMap,
     query: SummaryQuery,
 ) -> Result<Json<Value>, ApiError> {
-    let who = person(caller)?;
+    let scope = scope(caller, headers)?;
+    if !scope.may_read_usage() {
+        return Err(usage_forbidden());
+    }
     let days = query.days.unwrap_or(30);
     if !(1..=90).contains(&days) {
         return Err(ApiError::invalid_request(
@@ -262,8 +342,30 @@ pub(crate) async fn summary(
     }
     Ok(Json(
         meter
-            .usage_summary(&who.account_id, days)
+            .usage_summary(&scope.who, days)
             .await
             .map_err(|e| console_error(&e))?,
+    ))
+}
+
+/// `GET /v1/teams`: the teams the signed in person belongs to, with their role, for the
+/// context picker of the console. Only what collab says; nothing is asked of billing.
+pub(crate) fn teams(caller: &Caller) -> Result<Json<Value>, ApiError> {
+    let who = person(caller)?;
+    let mut list: Vec<(&String, &TeamRole)> = who.roles.iter().collect();
+    list.sort_by(|a, b| a.0.cmp(b.0));
+    let teams: Vec<Value> = list
+        .into_iter()
+        .map(|(id, role)| {
+            json!({
+                "team_id": id,
+                "role": role.as_str(),
+                "can_manage": *role == TeamRole::Owner,
+                "can_use": *role >= TeamRole::Operator,
+            })
+        })
+        .collect();
+    Ok(Json(
+        json!({ "account_id": who.account_id, "teams": teams }),
     ))
 }

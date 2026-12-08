@@ -17,7 +17,7 @@ use serde::Serialize;
 use serde_json::Value;
 use tokio::time::Instant;
 
-use crate::meter::{ConsoleError, Meter};
+use crate::meter::{ByokWho, ConsoleError, Meter};
 use crate::provider::Credentials;
 use crate::routing::Tier;
 use crate::routing::config::RoutingConfig;
@@ -363,23 +363,26 @@ pub struct ByokCache {
 }
 
 impl ByokCache {
+    /// What billing says about the owner (an account, or a team). The caller has already
+    /// checked who may use this owner (the guard and `principal`); a hit skips billing's own
+    /// proof check for up to [`RESOLVE_TTL`].
     pub async fn resolve(
         &self,
         meter: &dyn Meter,
-        account_id: &str,
-        proof: &str,
+        who: &ByokWho<'_>,
     ) -> Result<Arc<Resolution>, ConsoleError> {
+        let slot = who.cache_key();
         {
             let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-            match map.get(account_id) {
+            match map.get(&slot) {
                 Some((until, hit)) if *until > Instant::now() => return Ok(Arc::clone(hit)),
                 Some(_) => {
-                    map.remove(account_id);
+                    map.remove(&slot);
                 }
                 None => {}
             }
         }
-        let value = meter.byok_resolve(account_id, proof).await?;
+        let value = meter.byok_resolve(who).await?;
         let res = Resolution::from_json(&value)
             .map(Arc::new)
             .ok_or_else(|| ConsoleError::Rejected("unreadable byok answer".into()))?;
@@ -391,18 +394,15 @@ impl ByokCache {
                 map.clear();
             }
         }
-        map.insert(
-            account_id.to_owned(),
-            (Instant::now() + RESOLVE_TTL, Arc::clone(&res)),
-        );
+        map.insert(slot, (Instant::now() + RESOLVE_TTL, Arc::clone(&res)));
         Ok(res)
     }
 
-    pub fn forget(&self, account_id: &str) {
+    pub fn forget(&self, who: &ByokWho<'_>) {
         self.entries
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(account_id);
+            .remove(&who.cache_key());
     }
 }
 
