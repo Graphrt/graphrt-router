@@ -208,6 +208,17 @@ pub fn fingerprint(req: &NormalizedRequest) -> String {
     for m in &req.messages {
         field("role", m.role.as_str());
         field("text", &m.text);
+        for i in &m.images {
+            field("image_at", &i.at.to_string());
+            match &i.source {
+                crate::provider::ImageSource::Data { mime, base64 } => {
+                    field("image_data", mime);
+                    field("image_bytes", base64);
+                }
+                crate::provider::ImageSource::Url(u) => field("image_url", u),
+            }
+            field("image_detail", i.detail.as_deref().unwrap_or(""));
+        }
         for c in &m.tool_calls {
             field("call", &c.id);
             field("call_name", &c.name);

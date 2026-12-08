@@ -17,9 +17,9 @@ use serde_json::{Value, json};
 use super::sse::SseDecoder;
 use super::stream::{ToolIndexer, error_for_status, retry_after, spawn_stream, transport_error};
 use super::{
-    Credentials, EventStream, FinishReason, NormMessage, NormalizedRequest, NormalizedResponse,
-    Provider, ProviderError, ResponseFormat, StreamEvent, ToolCall, ToolCallDelta, ToolChoice,
-    Usage,
+    Credentials, EventStream, FinishReason, Image, ImageSource, ImageSupport, NormMessage,
+    NormalizedRequest, NormalizedResponse, Provider, ProviderError, ResponseFormat, Segment,
+    StreamEvent, ToolCall, ToolCallDelta, ToolChoice, Usage,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com";
@@ -134,6 +134,71 @@ fn is_reasoning_model(model: &str) -> bool {
         .any(|p| model.starts_with(p))
 }
 
+/// The `content` of a user message that has pictures: text and `image_url` parts in order.
+fn content_parts(m: &NormMessage) -> Value {
+    let parts: Vec<Value> = m
+        .segments()
+        .into_iter()
+        .map(|seg| match seg {
+            Segment::Text(t) => json!({ "type": "text", "text": t }),
+            Segment::Image(i) => image_part(i),
+        })
+        .collect();
+    Value::Array(parts)
+}
+
+fn image_part(i: &Image) -> Value {
+    let url = match &i.source {
+        ImageSource::Data { mime, base64 } => format!("data:{mime};base64,{base64}"),
+        ImageSource::Url(u) => u.clone(),
+    };
+    let mut inner = json!({ "url": url });
+    if let (Some(o), Some(d)) = (inner.as_object_mut(), &i.detail) {
+        o.insert("detail".into(), json!(d));
+    }
+    json!({ "type": "image_url", "image_url": inner })
+}
+
+/// Models of OpenAI that take pictures. A model that is not listed here is refused with a clear
+/// 400 by the router, before any provider call.
+fn openai_vision(model: &str) -> bool {
+    const TEXT_ONLY: &[&str] = &[
+        "gpt-3.5",
+        "o1-mini",
+        "o1-preview",
+        "o3-mini",
+        "gpt-4-0",
+        "gpt-4-32k",
+        "gpt-4o-audio",
+        "gpt-4o-realtime",
+        "gpt-4o-transcribe",
+        "gpt-4o-mini-transcribe",
+        "gpt-4o-mini-tts",
+        "gpt-4o-mini-realtime",
+        "gpt-4o-mini-audio",
+    ];
+    if model == "gpt-4"
+        || TEXT_ONLY.iter().any(|p| model.starts_with(p))
+        || model.contains("instruct")
+    {
+        return false;
+    }
+    [
+        "gpt-4o",
+        "chatgpt-4o",
+        "gpt-4.1",
+        "gpt-4.5",
+        "gpt-4-turbo",
+        "gpt-4-vision",
+        "gpt-5",
+        "o1",
+        "o3",
+        "o4",
+    ]
+    .iter()
+    .any(|p| model.starts_with(p))
+}
+
 /// One normalized message as OpenAI messages. Tool results are their own `tool` messages,
 /// ahead of the user's text; an assistant message with calls has `content: null` when it
 /// said nothing (the shape OpenAI itself returns).
@@ -159,6 +224,8 @@ fn push_message(out: &mut Vec<Value>, m: &NormMessage) {
             json!(m.text)
         };
         out.push(json!({ "role": "assistant", "content": content, "tool_calls": calls }));
+    } else if !m.images.is_empty() {
+        out.push(json!({ "role": m.role.as_str(), "content": content_parts(m) }));
     } else if !m.text.is_empty() || m.tool_results.is_empty() {
         out.push(json!({ "role": m.role.as_str(), "content": m.text }));
     }
@@ -391,6 +458,16 @@ impl Provider for OpenAiProvider {
             Flavor::Azure { .. } => model
                 .strip_prefix(AZURE_PREFIX)
                 .is_some_and(|deployment| !deployment.is_empty()),
+        }
+    }
+
+    fn images(&self, model: &str) -> ImageSupport {
+        match self.flavor {
+            // The deployment name says nothing about the model; Azure answers a 400 for one that
+            // takes no pictures, and that answer is passed on.
+            Flavor::Azure { .. } => ImageSupport::InlineAndUrl,
+            Flavor::OpenAi if openai_vision(model) => ImageSupport::InlineAndUrl,
+            Flavor::OpenAi => ImageSupport::None,
         }
     }
 

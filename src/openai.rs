@@ -131,6 +131,10 @@ pub struct ContentPart {
     pub kind: String,
     #[serde(default)]
     pub text: Option<String>,
+    /// `{"url": "...", "detail": "low" | "high" | "auto"}` of an `image_url` part (a plain string
+    /// is also taken). Checked in `normalize`; never logged.
+    #[serde(default)]
+    pub image_url: Option<Value>,
     /// Prompt cache breakpoint after this part. Checked in `normalize`.
     #[serde(default)]
     pub cache_control: Option<Value>,

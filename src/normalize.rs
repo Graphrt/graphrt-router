@@ -6,9 +6,10 @@ use serde_json::{Value, json};
 
 use crate::config::Limits;
 use crate::error::ApiError;
+use crate::image;
 use crate::openai::{ChatMessage, ChatRequest, Content, Stop};
 use crate::provider::{
-    CacheHints, NormMessage, NormalizedRequest, ResponseFormat, Role, ToolCall, ToolChoice,
+    CacheHints, Image, NormMessage, NormalizedRequest, ResponseFormat, Role, ToolCall, ToolChoice,
     ToolDef, ToolResult,
 };
 
@@ -150,31 +151,45 @@ fn tool_breakpoints(raw: &Value) -> Result<Vec<usize>, ApiError> {
     Ok(out)
 }
 
-/// The text of a message.
-fn message_text(m: &ChatMessage) -> Result<String, ApiError> {
+/// The text of a message and its pictures. A picture records where in the text it sits.
+fn message_content(
+    m: &ChatMessage,
+    limits: &Limits,
+    images_so_far: usize,
+) -> Result<(String, Vec<Image>), ApiError> {
     Ok(match &m.content {
-        None => String::new(),
-        Some(Content::Text(t)) => t.clone(),
+        None => (String::new(), Vec::new()),
+        Some(Content::Text(t)) => (t.clone(), Vec::new()),
         Some(Content::Parts(parts)) => {
             let mut out = String::new();
+            let mut images: Vec<Image> = Vec::new();
             for p in parts {
                 match (p.kind.as_str(), &p.text) {
                     ("text", Some(t)) => out.push_str(t),
-                    ("image_url" | "input_image" | "image", _) => {
+                    ("image_url", _) => {
+                        if images_so_far + images.len() >= limits.max_images {
+                            return Err(ApiError::invalid_request(
+                                "too_many_images",
+                                format!("a request may have at most {} images", limits.max_images),
+                            ));
+                        }
+                        images.push(image::parse(p.image_url.as_ref(), out.len(), limits)?);
+                    }
+                    ("input_image" | "image", _) => {
                         return Err(unsupported(
                             "unsupported_content",
-                            "image input is not supported, only text content parts are",
+                            "send an image as {\"type\": \"image_url\", \"image_url\": {\"url\": ...}}",
                         ));
                     }
                     _ => {
                         return Err(unsupported(
                             "unsupported_content",
-                            "only text content parts are supported",
+                            "only text and image_url content parts are supported",
                         ));
                     }
                 }
             }
-            out
+            (out, images)
         }
     })
 }
@@ -342,8 +357,18 @@ pub fn normalize(req: ChatRequest, limits: &Limits) -> Result<NormalizedRequest,
     let mut messages: Vec<NormMessage> = Vec::new();
     // Calls made so far, by id: a tool message must answer one of them.
     let mut known_calls: HashMap<String, String> = HashMap::new();
+    let mut image_count = 0usize;
     for m in &req.messages {
-        let text = message_text(m)?;
+        let (text, images) = message_content(m, limits, image_count)?;
+        image_count += images.len();
+        // Pictures belong to the user's turn (graphrt-llm puts the pictures of a tool result in
+        // a user message after the tool messages).
+        if !images.is_empty() && m.role != "user" {
+            return Err(unsupported(
+                "unsupported_content",
+                "images are only accepted in user messages",
+            ));
+        }
         let (role, calls, results) = match m.role.as_str() {
             "system" | "developer" => {
                 if !text.is_empty() {
@@ -391,6 +416,7 @@ pub fn normalize(req: ChatRequest, limits: &Limits) -> Result<NormalizedRequest,
                     NormMessage {
                         role: Role::User,
                         text: String::new(),
+                        images: Vec::new(),
                         tool_calls: Vec::new(),
                         tool_results: vec![result],
                     },
@@ -410,6 +436,7 @@ pub fn normalize(req: ChatRequest, limits: &Limits) -> Result<NormalizedRequest,
             NormMessage {
                 role,
                 text,
+                images,
                 tool_calls: calls,
                 tool_results: results,
             },
@@ -485,12 +512,16 @@ fn note_breakpoint(cache: &mut CacheHints, count: usize, on: bool) {
 fn messages_push(messages: &mut Vec<NormMessage>, next: NormMessage) {
     match messages.last_mut() {
         Some(last) if last.role == next.role => {
-            if !next.text.is_empty() {
-                if !last.text.is_empty() {
-                    last.text.push_str("\n\n");
-                }
-                last.text.push_str(&next.text);
+            if !next.text.is_empty() && !last.text.is_empty() {
+                last.text.push_str("\n\n");
             }
+            // Pictures keep their place: their offsets move by what the message had before.
+            let base = last.text.len();
+            last.images.extend(next.images.into_iter().map(|mut i| {
+                i.at += base;
+                i
+            }));
+            last.text.push_str(&next.text);
             last.tool_calls.extend(next.tool_calls);
             last.tool_results.extend(next.tool_results);
         }
@@ -542,7 +573,7 @@ mod tests {
         );
         assert_eq!(
             code(parse(json!({"model": "m", "messages": [
-                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "x"}}]}
+                {"role": "user", "content": [{"type": "input_audio"}]}
             ]}))),
             "unsupported_content"
         );
@@ -561,6 +592,52 @@ mod tests {
                 json!({"model": "m", "messages": [{"role": "assistant", "content": "x"}]})
             )),
             "invalid_messages"
+        );
+    }
+
+    const PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+
+    #[test]
+    fn pictures_keep_their_place_between_texts_and_when_messages_merge() {
+        use crate::provider::Segment;
+        let n = parse(json!({"model": "m", "messages": [
+            {"role": "user", "content": "first"},
+            {"role": "user", "content": [
+                {"type": "text", "text": "a"},
+                {"type": "image_url", "image_url": {"url": PNG}},
+                {"type": "text", "text": "b"},
+                {"type": "image_url", "image_url": {"url": "https://img.example.com/x.png"}}
+            ]},
+            {"role": "user", "content": [{"type": "image_url", "image_url": PNG}]}
+        ]}))
+        .expect("valid");
+        assert_eq!(n.messages.len(), 1, "one turn");
+        let m = &n.messages[0];
+        assert_eq!(m.images.len(), 3);
+        let shape: Vec<String> = m
+            .segments()
+            .iter()
+            .map(|s| match s {
+                Segment::Text(t) => format!("t:{}", t.replace('\n', "|")),
+                Segment::Image(_) => "img".to_owned(),
+            })
+            .collect();
+        assert_eq!(shape, ["t:first||a", "img", "t:b", "img", "img"]);
+        assert_eq!(n.image_kinds(), (true, true));
+    }
+
+    #[test]
+    fn a_picture_only_in_a_user_message() {
+        let img = json!([{"type": "image_url", "image_url": {"url": PNG}}]);
+        assert_eq!(
+            code(parse(json!({"model": "m", "messages": [
+                {"role": "user", "content": "x"}, {"role": "assistant", "content": img}]}))),
+            "unsupported_content"
+        );
+        assert_eq!(
+            code(parse(json!({"model": "m", "messages": [
+                {"role": "system", "content": img}, {"role": "user", "content": "x"}]}))),
+            "unsupported_content"
         );
     }
 

@@ -1050,9 +1050,34 @@ async fn list_models(State(state): State<AppState>) -> Result<Json<serde_json::V
     }
     ids.sort();
     ids.dedup();
+    let auto = state.planner.as_ref().map(|p| p.auto_model());
+    let routing = state.planner.as_ref().map(|p| p.store().current());
     let data: Vec<serde_json::Value> = ids
         .into_iter()
-        .map(|id| serde_json::json!({ "id": id, "object": "model", "created": 0, "owned_by": "graphrt" }))
+        .map(|id| {
+            // graphrt-auto routes a request with pictures to a model that reads them.
+            let vision = auto.as_deref() == Some(id.as_str())
+                || routing
+                    .as_ref()
+                    .and_then(|c| c.models.get(&id))
+                    .and_then(|m| m.vision)
+                    .or_else(|| {
+                        state
+                            .registry
+                            .resolve(&id)
+                            .map(|p| p.images(&id) != crate::provider::ImageSupport::None)
+                    })
+                    .unwrap_or(false);
+            let input: &[&str] = if vision {
+                &["text", "image"]
+            } else {
+                &["text"]
+            };
+            serde_json::json!({
+                "id": id, "object": "model", "created": 0, "owned_by": "graphrt",
+                "vision": vision, "input_modalities": input,
+            })
+        })
         .collect();
     Ok(Json(serde_json::json!({ "object": "list", "data": data })))
 }
@@ -1298,6 +1323,7 @@ async fn chat_completions(
     // What a confirmation is for: the request as the client sent it, before routing picks a model.
     let fingerprint = confirm::fingerprint(&norm);
 
+    let has_images = norm.images().next().is_some();
     let (chain, route) = match (named, planner) {
         (Some(only), _) => {
             match &hosted {
@@ -1320,10 +1346,27 @@ async fn chat_completions(
             let rc = route_context(&headers, &norm, wants_json);
             // Only a key the client chose: a generated one never comes back.
             let client_key = header_str(&headers, "idempotency-key").filter(|k| valid_id(k));
+            let serves = |m: &str| {
+                state
+                    .registry
+                    .resolve(m)
+                    .is_some_and(|p| norm.served_by(&*p, m))
+            };
             let mut plan = planner
-                .plan(&rc, norm.max_tokens, client_key)
+                .plan_for(
+                    &rc,
+                    norm.max_tokens,
+                    client_key,
+                    has_images.then_some(&serves as &(dyn Fn(&str) -> bool + Sync)),
+                )
                 .await
-                .map_err(|_| ctx.fail(ApiError::internal()))?;
+                .map_err(|_| {
+                    ctx.fail(if has_images {
+                        no_vision(&norm, &norm.model)
+                    } else {
+                        ApiError::internal()
+                    })
+                })?;
             let (chain, escalation) = match &hosted {
                 None => {
                     let chain = candidates(&state.registry, &plan.target);
@@ -1399,6 +1442,17 @@ async fn chat_completions(
         }
         (None, None) => return Err(ctx.fail(ApiError::internal())),
     };
+    // Whatever way the chain was made, a model that cannot read the pictures is not in it. When
+    // that takes away the model the request is priced as, the request is refused with a clear
+    // error instead of failing at the provider.
+    let mut chain = chain;
+    if has_images {
+        let first = chain.first().map(|c| c.model.clone());
+        chain.retain(|c| norm.served_by(&*c.provider, &c.model));
+        if chain.first().map(|c| &c.model) != first.as_ref() || chain.is_empty() {
+            return Err(ctx.fail(no_vision(&norm, &norm.model)));
+        }
+    }
     // In hosted BYOK a named model is served by its own provider with the person's key; the
     // model of a named request is the one the person asked for.
     if hosted.is_some()
@@ -1528,6 +1582,27 @@ fn caller_account(caller: &Caller) -> String {
 }
 
 /// The provider id of the adapter that serves a model.
+/// 400 for a request with pictures that no chosen model can read.
+fn no_vision(norm: &NormalizedRequest, model: &str) -> ApiError {
+    let (_, url) = norm.image_kinds();
+    let why = if url {
+        "does not take this kind of image (it reads inline data URLs only, or none at all)"
+    } else {
+        "does not read images"
+    };
+    ApiError::invalid_request(
+        "model_no_vision",
+        format!(
+            "the model {model} {why}; name a model that reads images (see the vision flag of GET /v1/models){}",
+            if url {
+                ", or send the pictures as data URLs"
+            } else {
+                ""
+            }
+        ),
+    )
+}
+
 fn provider_id_of(registry: &Registry, model: &str) -> Option<String> {
     registry.resolve(model).map(|p| p.id().to_owned())
 }

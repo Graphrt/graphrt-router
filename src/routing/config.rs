@@ -72,6 +72,10 @@ pub struct ModelEntry {
     pub provider: String,
     pub input_usd_micro_per_mtok: u64,
     pub output_usd_micro_per_mtok: u64,
+    /// Whether the model reads pictures. Left out, the provider adapter decides from the model
+    /// name; set it to override that (`false` keeps a model away from requests with pictures).
+    #[serde(default)]
+    pub vision: Option<bool>,
 }
 
 impl ModelEntry {
@@ -263,6 +267,25 @@ impl RoutingConfig {
     pub fn primary(&self, tier: Tier) -> Option<(&str, &ModelEntry)> {
         let name = self.tiers.get(tier).models.first()?;
         self.models.get(name).map(|m| (name.as_str(), m))
+    }
+
+    /// The first model of a tier that `serves` the request (see [`ModelEntry::vision`]); the
+    /// tier's own first model when `serves` is `None`. Also the models after it, in order.
+    pub fn serving<'a>(
+        &'a self,
+        tier: Tier,
+        serves: Option<&(dyn Fn(&str) -> bool + Sync)>,
+    ) -> Vec<(&'a str, &'a ModelEntry)> {
+        self.tiers
+            .get(tier)
+            .models
+            .iter()
+            .filter_map(|name| self.models.get(name).map(|m| (name.as_str(), m)))
+            .filter(|(name, m)| match serves {
+                None => true,
+                Some(f) => m.vision.unwrap_or_else(|| f(name)),
+            })
+            .collect()
     }
 
     /// Check everything a request will rely on. All problems are reported at once.
@@ -659,6 +682,7 @@ mod tests {
             provider: "p".into(),
             input_usd_micro_per_mtok: 100_000,
             output_usd_micro_per_mtok: 500_000,
+            vision: None,
         };
         // 3,800 in and 700 out: 380,000,000 + 350,000,000 = 730,000,000 / 1,000,000 = 730.
         assert_eq!(m.cost_usd_micro(3_800, 700), 730);

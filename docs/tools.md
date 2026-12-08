@@ -18,7 +18,7 @@ as `{"type": "function", "function": {name, description, parameters}}`, an assis
 | `unsupported_feature` | the legacy `functions` field |
 
 Images (`image_url` parts, which graphrt-llm puts in a `user` message after tool results that carry
-pictures) are still answered with 400 `unsupported_content`.
+pictures) are served: see [images.md](images.md).
 
 ## Mapping
 

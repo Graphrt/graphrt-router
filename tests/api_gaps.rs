@@ -76,13 +76,13 @@ async fn off_values_and_harmless_fields_are_accepted() {
 }
 
 #[tokio::test]
-async fn images_are_refused_clearly() {
+async fn an_image_that_is_not_one_is_refused_clearly() {
     let v = refused(json!({"messages": [{"role": "user", "content": [
         {"type": "text", "text": "what is this"},
         {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
     ]}]}))
     .await;
-    assert_eq!(v["error"]["code"], "unsupported_content");
+    assert_eq!(v["error"]["code"], "invalid_image");
     assert!(v["error"]["message"].as_str().unwrap().contains("image"));
 }
 

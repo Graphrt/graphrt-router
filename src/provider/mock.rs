@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use futures_util::StreamExt;
 
 use super::{
-    Credentials, EventStream, FinishReason, NormalizedRequest, NormalizedResponse, Provider,
-    ProviderError, StreamEvent, ToolCall, ToolCallDelta, Usage,
+    Credentials, EventStream, FinishReason, ImageSupport, NormalizedRequest, NormalizedResponse,
+    Provider, ProviderError, StreamEvent, ToolCall, ToolCallDelta, Usage,
 };
 
 /// What one call does.
@@ -216,6 +216,18 @@ impl Provider for MockProvider {
 
     fn supports(&self, model: &str) -> bool {
         model.starts_with(self.prefix)
+    }
+
+    /// Every mock model reads pictures, except one whose name has `novision` and one whose name
+    /// has `inline` (data URLs only), so tests can have each kind.
+    fn images(&self, model: &str) -> ImageSupport {
+        if model.contains("novision") {
+            ImageSupport::None
+        } else if model.contains("inline") {
+            ImageSupport::Inline
+        } else {
+            ImageSupport::InlineAndUrl
+        }
     }
 
     async fn chat(
