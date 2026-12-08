@@ -5,6 +5,13 @@ use tracing_subscriber::EnvFilter;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("--version" | "version")
+    ) {
+        println!("{}", graphrt_router::build_info::version_line());
+        return Ok(());
+    }
     tracing_subscriber::fmt()
         .json()
         .with_env_filter(
@@ -20,7 +27,7 @@ async fn main() -> anyhow::Result<()> {
     let listener = TcpListener::bind(config.bind)
         .await
         .with_context(|| format!("could not listen on {}", config.bind))?;
-    tracing::info!(bind = %config.bind, "router listening");
+    tracing::info!(bind = %config.bind, git_sha = graphrt_router::build_info::GIT_SHA, "router listening");
     graphrt_router::shutdown::serve_until(
         listener,
         app,

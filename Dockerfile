@@ -27,12 +27,17 @@ RUN set -eu; \
     rustup target add "$triple"
 ENV CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
     CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 COPY config ./config
+# The commit goes into the binary (build.rs); graphrt-billing infra/scripts/verify-image.sh checks it.
+ARG GIT_SHA=unknown
+ENV GRAPHRT_GIT_SHA=${GIT_SHA}
+# No cache mount for /src/target on purpose: a build directory shared between builds made cargo reuse the binary
+# of another commit (it judges freshness by file times), so an image carried the wrong code under its tag.
+# Only the downloads are cached (they are keyed by crate and version).
 RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
     --mount=type=cache,id=cargo-git,target=/usr/local/cargo/git \
-    --mount=type=cache,id=router-target,target=/src/target \
     cargo build --release --locked --target "$(cat /triple)" --bin graphrt-router \
  && install -D -m 0755 "target/$(cat /triple)/release/graphrt-router" /out/graphrt-router
 
