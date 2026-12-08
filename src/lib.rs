@@ -5,6 +5,7 @@ pub mod app;
 pub mod auth;
 pub mod config;
 pub mod confirm;
+pub mod console;
 pub mod error;
 pub mod estimate;
 pub mod log;

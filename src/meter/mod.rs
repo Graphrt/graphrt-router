@@ -5,6 +5,7 @@
 //! a billing service that implements `docs/billing-contract.openapi.yaml`.
 
 use async_trait::async_trait;
+use serde_json::Value;
 use thiserror::Error;
 
 use crate::provider::Usage;
@@ -230,6 +231,47 @@ pub enum TopupError {
     Rejected(String),
 }
 
+/// A trial claim as the account sent it, with what the router saw.
+#[derive(Debug, Clone)]
+pub struct TrialClaim {
+    /// The caller's own collab access token.
+    pub account_token: String,
+    pub idempotency_key: String,
+    pub client_ip: Option<String>,
+    pub device_id: String,
+}
+
+/// A failed call to billing for the console endpoints (keys, usage, trial).
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ConsoleError {
+    /// This meter keeps no accounts (`NoopMeter`).
+    #[error("not available")]
+    NotConfigured,
+    /// A rule about the request. `status`, `code` and `message` are billing's own.
+    #[error("refused: {code}")]
+    Refused {
+        status: u16,
+        code: String,
+        message: String,
+    },
+    #[error("not found")]
+    NotFound,
+    #[error("rate limited")]
+    RateLimited { retry_after_secs: u64 },
+    /// Billing could not be reached or failed.
+    #[error("billing unavailable")]
+    Unavailable,
+    #[error("billing rejected the call: {0}")]
+    Rejected(String),
+}
+
+/// Who a presented API key belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyOwner {
+    pub account_id: String,
+    pub key_id: String,
+}
+
 #[async_trait]
 pub trait Meter: Send + Sync {
     /// Whether this meter charges anybody. A request needs an owner only when it does.
@@ -259,5 +301,39 @@ pub trait Meter: Send + Sync {
     /// One top up, with its owner. Billing asks the payment gateway while it is pending.
     async fn topup(&self, _topup_id: &str) -> Result<TopupInfo, TopupError> {
         Err(TopupError::NotConfigured)
+    }
+
+    /// The account behind an API key, `None` for an unknown or revoked key.
+    async fn verify_key(&self, _key: &str) -> Result<Option<KeyOwner>, ConsoleError> {
+        Err(ConsoleError::NotConfigured)
+    }
+
+    /// Make a key. The answer holds the secret once (`key`).
+    async fn create_key(&self, _account_id: &str, _label: &str) -> Result<Value, ConsoleError> {
+        Err(ConsoleError::NotConfigured)
+    }
+
+    async fn list_keys(&self, _account_id: &str) -> Result<Value, ConsoleError> {
+        Err(ConsoleError::NotConfigured)
+    }
+
+    async fn revoke_key(&self, _account_id: &str, _key_id: &str) -> Result<(), ConsoleError> {
+        Err(ConsoleError::NotConfigured)
+    }
+
+    /// What the personal wallet of the account used, newest first.
+    async fn usage(
+        &self,
+        _account_id: &str,
+        _before: Option<i64>,
+        _limit: Option<u32>,
+    ) -> Result<Value, ConsoleError> {
+        Err(ConsoleError::NotConfigured)
+    }
+
+    /// Claim the trial credit. Billing checks the account token itself (it needs the verified
+    /// email), so the caller's own token is passed on, not the service token.
+    async fn claim_trial(&self, _claim: &TrialClaim) -> Result<Value, ConsoleError> {
+        Err(ConsoleError::NotConfigured)
     }
 }

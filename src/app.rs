@@ -83,6 +83,8 @@ pub struct AppState {
     team_limit: Arc<RateLimiter>,
     ip_limit: Arc<RateLimiter>,
     client_ip_header: Option<Arc<str>>,
+    key_cache: Arc<crate::console::KeyCache>,
+    cors_origins: Arc<Vec<String>>,
 }
 
 impl AppState {
@@ -115,6 +117,8 @@ impl AppState {
                 config.rate.ip_burst,
             )),
             client_ip_header: config.client_ip_header.as_deref().map(Arc::from),
+            key_cache: Arc::new(crate::console::KeyCache::default()),
+            cors_origins: Arc::new(config.cors_origins.clone()),
         }
     }
 
@@ -156,11 +160,17 @@ pub fn app(state: AppState) -> Router {
         .route("/wallet", get(wallet_balance))
         .route("/topups", post(create_topup))
         .route("/topups/{id}", get(topup_status))
+        .route("/keys", get(list_keys).post(create_key))
+        .route("/keys/{id}", axum::routing::delete(revoke_key))
+        .route("/usage", get(usage))
+        .route("/trial/claim", post(claim_trial))
         .route_layer(middleware::from_fn_with_state(state.clone(), guard));
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .nest("/v1", v1)
         .layer(DefaultBodyLimit::max(limit))
+        // Outermost, so a browser's preflight (which has no token) is answered before the guard.
+        .layer(middleware::from_fn_with_state(state.clone(), cors))
         .with_state(state)
 }
 
@@ -228,10 +238,9 @@ async fn guard(
     next: Next,
 ) -> Result<Response, ApiError> {
     // Cheap and before anything else: junk from one address must not reach collab.
-    state
-        .ip_limit
-        .check(&client_ip(&state, &req))
-        .map_err(rate_limited)?;
+    let ip = client_ip(&state, &req);
+    state.ip_limit.check(&ip).map_err(rate_limited)?;
+    req.extensions_mut().insert(ClientAddr(ip));
 
     let presented = req
         .headers()
@@ -269,6 +278,37 @@ async fn guard(
             limiter.check(&key).map_err(rate_limited)?;
         }
         req.extensions_mut().insert(Caller::Service);
+        return Ok(next.run(req).await);
+    }
+    if crate::console::looks_like_api_key(&presented) {
+        let owner = state
+            .key_cache
+            .verify(state.meter.as_ref(), &presented)
+            .await
+            .map_err(|e| match e {
+                // Billing cannot say: fail closed, never a pass.
+                crate::meter::ConsoleError::NotConfigured => ApiError::unauthorized(),
+                other => crate::console::console_error(&other),
+            })?
+            .ok_or_else(|| {
+                ApiError::new(
+                    StatusCode::UNAUTHORIZED,
+                    "authentication_error",
+                    "invalid_api_key",
+                    "the API key is not valid or was revoked",
+                )
+            })?;
+        state
+            .account_limit
+            .check(&format!("acct:{}", owner.account_id))
+            .map_err(rate_limited)?;
+        let identity = crate::auth::Identity {
+            account_id: owner.account_id,
+            roles: std::collections::HashMap::new(),
+            expires_at: i64::MAX,
+            team_scope: None,
+        };
+        req.extensions_mut().insert(Caller::Key(identity));
         return Ok(next.run(req).await);
     }
     let Some(verifier) = &state.verifier else {
@@ -344,7 +384,7 @@ fn principal(
 ) -> Result<Option<Principal>, ApiError> {
     match caller {
         Caller::Service => service_principal(headers, meter_charges),
-        Caller::Account(who) => account_principal(headers, who, meter_charges),
+        Caller::Account(who) | Caller::Key(who) => account_principal(headers, who, meter_charges),
     }
 }
 
@@ -783,6 +823,105 @@ async fn topup_status(
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     crate::topup::status(state.meter.as_ref(), &caller, &id).await
+}
+
+/// `POST /v1/keys`: make an API key for the signed in account (see `console.rs`).
+async fn create_key(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiJson(body): ApiJson<crate::console::KeyBody>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    crate::console::create_key(state.meter.as_ref(), &caller, body).await
+}
+
+/// `GET /v1/keys`: the keys of the account, never their secrets.
+async fn list_keys(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    crate::console::list_keys(state.meter.as_ref(), &caller).await
+}
+
+/// `DELETE /v1/keys/{id}`: revoke a key of the account.
+async fn revoke_key(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<StatusCode, ApiError> {
+    crate::console::revoke_key(state.meter.as_ref(), &state.key_cache, &caller, &id).await
+}
+
+/// `GET /v1/usage`: what the account's personal wallet used, request by request.
+async fn usage(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    axum::extract::Query(query): axum::extract::Query<crate::console::UsageQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    crate::console::usage(state.meter.as_ref(), &caller, query).await
+}
+
+/// `POST /v1/trial/claim`: claim the free trial credit (billing decides, see `console.rs`).
+async fn claim_trial(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    Extension(ClientAddr(ip)): Extension<ClientAddr>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<crate::console::ClaimBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    crate::console::claim_trial(state.meter.as_ref(), &caller, &headers, ip, body).await
+}
+
+/// The address of the request, worked out by the guard.
+#[derive(Debug, Clone)]
+struct ClientAddr(String);
+
+/// CORS for the browser console. Only the exact origins in `ROUTER_CORS_ORIGINS` get headers;
+/// any other origin gets none, and the browser then refuses to read the answer. Tokens travel
+/// in the `Authorization` header, never in cookies, so no credentials mode is needed.
+async fn cors(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .filter(|o| state.cors_origins.iter().any(|allowed| allowed == o))
+        .map(str::to_owned);
+    let Some(origin) = origin else {
+        return next.run(req).await;
+    };
+    let preflight = req.method() == axum::http::Method::OPTIONS
+        && req
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    let mut res = if preflight {
+        let mut res = Response::new(axum::body::Body::empty());
+        *res.status_mut() = StatusCode::NO_CONTENT;
+        let h = res.headers_mut();
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_METHODS,
+            header::HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_ALLOW_HEADERS,
+            header::HeaderValue::from_static("authorization, content-type, idempotency-key"),
+        );
+        h.insert(
+            header::ACCESS_CONTROL_MAX_AGE,
+            header::HeaderValue::from_static("600"),
+        );
+        res
+    } else {
+        next.run(req).await
+    };
+    if let Ok(value) = header::HeaderValue::from_str(&origin) {
+        let h = res.headers_mut();
+        h.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, value);
+        h.append(header::VARY, header::HeaderValue::from_static("Origin"));
+        h.insert(
+            header::ACCESS_CONTROL_EXPOSE_HEADERS,
+            header::HeaderValue::from_static("retry-after"),
+        );
+    }
+    res
 }
 
 async fn chat_completions(

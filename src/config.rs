@@ -98,6 +98,9 @@ pub struct Config {
     /// it when every request comes through an edge that overwrites it. Without it the peer
     /// address is used.
     pub client_ip_header: Option<String>,
+    /// Browser origins allowed to call the API (`ROUTER_CORS_ORIGINS`, comma separated, exact
+    /// `https://host` values). Empty: no CORS headers, as before.
+    pub cors_origins: Vec<String>,
 }
 
 /// When a provider is given up on, and what happens next.
@@ -407,6 +410,14 @@ impl Config {
             client_ip_header: get("ROUTER_CLIENT_IP_HEADER")
                 .map(|h| h.trim().to_ascii_lowercase())
                 .filter(|h| !h.is_empty()),
+            cors_origins: get("ROUTER_CORS_ORIGINS")
+                .map(|v| {
+                    v.split(',')
+                        .map(|o| o.trim().trim_end_matches('/').to_owned())
+                        .filter(|o| !o.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default(),
         })
     }
 }
@@ -438,6 +449,7 @@ mod tests {
         assert_eq!(c.rate.account_per_min, 30);
         assert_eq!(c.rate.ip_per_min, 300);
         assert_eq!(c.client_ip_header.as_deref(), Some("cf-connecting-ip"));
+        assert!(c.cors_origins.is_empty());
         assert!(matches!(
             Config::from_lookup(lookup(&[
                 ("ROUTER_COLLAB_URL", "https://c"),
