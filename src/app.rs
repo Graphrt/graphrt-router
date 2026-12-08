@@ -52,6 +52,7 @@ use crate::routing::config::valid_hint;
 use crate::routing::jev::MAX_EXCERPT_CHARS;
 use crate::routing::planner::{RoutePlan, Target};
 use crate::routing::{Planner, RouteContext};
+use crate::shutdown::Drain;
 
 pub const HEADER_TEAM: &str = "x-graphrt-team";
 pub const HEADER_USER: &str = "x-graphrt-user";
@@ -87,6 +88,7 @@ pub struct AppState {
     key_cache: Arc<crate::console::KeyCache>,
     byok_cache: Arc<crate::byok::ByokCache>,
     cors_origins: Arc<Vec<String>>,
+    drain: Drain,
 }
 
 impl AppState {
@@ -122,7 +124,13 @@ impl AppState {
             key_cache: Arc::new(crate::console::KeyCache::default()),
             byok_cache: Arc::new(crate::byok::ByokCache::default()),
             cors_origins: Arc::new(config.cors_origins.clone()),
+            drain: Drain::default(),
         }
+    }
+
+    /// The flag the server sets on SIGTERM; `/healthz` answers 503 once it is set.
+    pub fn drain(&self) -> Drain {
+        self.drain.clone()
     }
 
     /// Accept account (collab) tokens, confirmed by this verifier.
@@ -176,12 +184,21 @@ pub fn app(state: AppState) -> Router {
         .route("/trial/claim", post(claim_trial))
         .route_layer(middleware::from_fn_with_state(state.clone(), guard));
     Router::new()
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/healthz", get(healthz))
         .nest("/v1", v1)
         .layer(DefaultBodyLimit::max(limit))
         // Outermost, so a browser's preflight (which has no token) is answered before the guard.
         .layer(middleware::from_fn_with_state(state.clone(), cors))
         .with_state(state)
+}
+
+/// 200 while serving, 503 once draining, so a new edge task does not move DNS to a task that is about to stop.
+async fn healthz(State(state): State<AppState>) -> (StatusCode, &'static str) {
+    if state.drain.is_draining() {
+        (StatusCode::SERVICE_UNAVAILABLE, "draining")
+    } else {
+        (StatusCode::OK, "ok")
+    }
 }
 
 /// Equal without stopping at the first difference.

@@ -134,6 +134,9 @@ impl ServiceToken {
 #[derive(Clone)]
 pub struct Config {
     pub bind: SocketAddr,
+    /// After SIGTERM, how long in-flight requests get to finish before the process exits
+    /// (`ROUTER_DRAIN_SECS`). Keep it under the container's stop timeout.
+    pub drain_secs: u64,
     /// Static service tokens. An unlabeled one is a full access bearer token; one labeled
     /// `team:<ws_id>=<token>` may only spend that team's wallet.
     pub service_tokens: Vec<ServiceToken>,
@@ -481,6 +484,7 @@ impl Config {
         }
         Ok(Self {
             bind,
+            drain_secs: number(&get, "ROUTER_DRAIN_SECS", 100_u64)?,
             service_tokens,
             insecure_no_auth,
             anthropic_base_url: get("ANTHROPIC_BASE_URL")

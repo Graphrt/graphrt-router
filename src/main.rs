@@ -15,19 +15,22 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::from_lookup(|k| std::env::var(k).ok())?;
     let state = graphrt_router::build_state(&config)?;
     graphrt_router::start_routing_reload(&state, &config);
+    let drain = state.drain();
     let app = graphrt_router::app::app(state);
     let listener = TcpListener::bind(config.bind)
         .await
         .with_context(|| format!("could not listen on {}", config.bind))?;
     tracing::info!(bind = %config.bind, "router listening");
-    axum::serve(
+    graphrt_router::shutdown::serve_until(
         listener,
-        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        app,
+        drain,
+        async {
+            if let Err(err) = graphrt_router::shutdown::termination_signal().await {
+                tracing::error!(error = %err, "no signal handler, shutting down now");
+            }
+        },
+        std::time::Duration::from_secs(config.drain_secs),
     )
-    .with_graceful_shutdown(async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
     .await
-    .context("server error")?;
-    Ok(())
 }
