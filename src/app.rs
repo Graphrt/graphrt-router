@@ -292,7 +292,11 @@ async fn guard(
 ) -> Result<Response, ApiError> {
     // Cheap and before anything else: junk from one address must not reach collab.
     let ip = client_ip(&state, &req);
-    state.ip_limit.check(&ip).map_err(rate_limited)?;
+    // Per network, not per address: an IPv6 /64 is one client (F12).
+    state
+        .ip_limit
+        .check(&crate::ratelimit::network_key(&ip))
+        .map_err(rate_limited)?;
     req.extensions_mut().insert(ClientAddr(ip));
 
     let presented = req
