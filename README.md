@@ -84,7 +84,7 @@ off (never use it on a public address).
 | Variable | Default | Meaning |
 |---|---|---|
 | `ROUTER_BIND` | `127.0.0.1:8080` | Listen address |
-| `ROUTER_SERVICE_TOKENS` | none | Static bearer tokens of services (a Studio server) that may call `/v1` and name the owner and actor in headers. The router refuses to start with no way to authenticate (this, `ROUTER_COLLAB_URL`) unless `ROUTER_INSECURE_NO_AUTH=1` |
+| `ROUTER_SERVICE_TOKENS` | none | Static bearer tokens of services (a Studio server) that may call `/v1` and name the owner and actor in headers. An entry `team:<ws_id>=<token>` is bound to one team (see "Who may name an owner"); a plain `<token>` is not, and may name any owner. The router refuses to start with no way to authenticate (this, `ROUTER_COLLAB_URL`) unless `ROUTER_INSECURE_NO_AUTH=1` |
 | `ROUTER_COLLAB_URL` | none | Collab base URL. Turns on **account tokens**: the router has a person's collab access token confirmed by `GET /v1/me` (cached, never past the token's expiry; fail closed). See "Accounts and limits" |
 | `ROUTER_COLLAB_TIMEOUT_MS`, `ROUTER_COLLAB_CACHE_SECS`, `ROUTER_COLLAB_MAX_TOKEN_SECS` | 2000, 60, 900 | Wait for collab, how long a confirmed token is remembered, longest token lifetime accepted |
 | `ROUTER_RATE_PER_MIN`, `ROUTER_RATE_BURST` | 120, 30 | Token bucket per account (and per user named by a service). 0 per minute = off |
@@ -212,7 +212,15 @@ members, an operator script. It is trusted to name the owner and the actor in he
 (collab) is never believed about itself: the account id and the roles come from collab, so
 `x-graphrt-user` can only be your own id (403 `owner_mismatch`), `x-graphrt-actor` is ignored and
 `x-graphrt-team` only works for a team you belong to (404 / 403). Do not put a service token in a
-browser or a desktop app. Tested in `tests/wallet_confirm.rs` and `tests/accounts.rs`.
+browser or a desktop app.
+
+A service token can be **bound to one team**: write the entry as `team:<ws_id>=<token>` (comma separated
+with the others, e.g. `ROUTER_SERVICE_TOKENS=old-token,team:ws_core=<random>`). That token can only spend the wallet of
+`ws_id`; anything else is a 403 with a code word first in the message: `team_required` (no `x-graphrt-team`),
+`team_mismatch` (another team), `token_bound_to_team` (`x-graphrt-user`, a personal wallet). `x-graphrt-actor`
+is still required for a model call, as for any team request. Entries without the label keep working as before.
+A `team:` entry that is not well formed makes the router refuse to start; it is never read as an unlabeled token,
+which would widen it. To revoke a token, remove its entry and redeploy the router. Tested in `tests/team_tokens.rs`, `tests/wallet_confirm.rs` and `tests/accounts.rs`.
 
 ## Routing
 

@@ -67,11 +67,70 @@ impl Default for Limits {
     }
 }
 
+/// A static bearer token of a service (a Studio server, an operator script).
+#[derive(Clone, PartialEq, Eq)]
+pub struct ServiceToken {
+    pub token: String,
+    /// `Some(ws_id)`: the token may only use the wallet of this team.
+    pub team: Option<String>,
+}
+
+impl std::fmt::Debug for ServiceToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceToken")
+            .field("team", &self.team)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServiceToken {
+    pub fn open(token: &str) -> Self {
+        Self {
+            token: token.to_owned(),
+            team: None,
+        }
+    }
+
+    pub fn for_team(team: &str, token: &str) -> Self {
+        Self {
+            token: token.to_owned(),
+            team: Some(team.to_owned()),
+        }
+    }
+
+    /// One entry of `ROUTER_SERVICE_TOKENS`: `<token>` or `team:<ws_id>=<token>`. An entry that
+    /// starts with `team:` must be well formed; it is never taken for an unlabeled token,
+    /// which would widen it to every wallet.
+    fn parse(entry: &str) -> Result<Self, ConfigError> {
+        let Some(rest) = entry.strip_prefix("team:") else {
+            return Ok(Self::open(entry));
+        };
+        let bad = |reason: &str| ConfigError::Invalid {
+            name: "ROUTER_SERVICE_TOKENS",
+            reason: reason.into(),
+        };
+        let (team, token) = rest
+            .split_once('=')
+            .ok_or_else(|| bad("a team entry must look like team:<ws_id>=<token>"))?;
+        let (team, token) = (team.trim(), token.trim());
+        if team.is_empty() || team.len() > 128 || !team.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(bad(
+                "a team entry needs a team id of printable ascii, at most 128 characters",
+            ));
+        }
+        if token.is_empty() {
+            return Err(bad("a team entry needs a token after the ="));
+        }
+        Ok(Self::for_team(team, token))
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub bind: SocketAddr,
-    /// Static service tokens. Each one is a full access bearer token.
-    pub service_tokens: Vec<String>,
+    /// Static service tokens. An unlabeled one is a full access bearer token; one labeled
+    /// `team:<ws_id>=<token>` may only spend that team's wallet.
+    pub service_tokens: Vec<ServiceToken>,
     pub insecure_no_auth: bool,
     pub anthropic_base_url: String,
     pub anthropic_api_key: Option<String>,
@@ -237,13 +296,13 @@ impl Config {
             name: "ROUTER_BIND",
             reason: "expected host:port".into(),
         })?;
-        let service_tokens: Vec<String> = get("ROUTER_SERVICE_TOKENS")
+        let service_tokens = get("ROUTER_SERVICE_TOKENS")
             .unwrap_or_default()
             .split(',')
             .map(str::trim)
             .filter(|t| !t.is_empty())
-            .map(str::to_owned)
-            .collect();
+            .map(ServiceToken::parse)
+            .collect::<Result<Vec<_>, _>>()?;
         let insecure_no_auth = flag(get("ROUTER_INSECURE_NO_AUTH"));
         let collab = match get("ROUTER_COLLAB_URL").filter(|u| !u.trim().is_empty()) {
             None => None,
@@ -478,8 +537,43 @@ mod tests {
             ("ROUTER_DEFAULT_MAX_TOKENS", "100"),
         ]))
         .expect("config parses");
-        assert_eq!(cfg.service_tokens, vec!["a", "b"]);
+        assert_eq!(
+            cfg.service_tokens,
+            vec![ServiceToken::open("a"), ServiceToken::open("b")]
+        );
         assert_eq!(cfg.limits.default_max_tokens, 100);
+    }
+
+    #[test]
+    fn a_team_entry_binds_the_token_and_a_broken_one_is_refused_not_widened() {
+        let cfg = Config::from_lookup(lookup(&[(
+            "ROUTER_SERVICE_TOKENS",
+            "old, team:ws_core=s3cr=et ,team:ws_b=t2",
+        )]))
+        .expect("config parses");
+        assert_eq!(
+            cfg.service_tokens,
+            vec![
+                ServiceToken::open("old"),
+                ServiceToken::for_team("ws_core", "s3cr=et"),
+                ServiceToken::for_team("ws_b", "t2"),
+            ]
+        );
+        for bad in ["team:ws_a", "team:=tok", "team:ws_a=", "team:", "team: =x"] {
+            assert!(
+                matches!(
+                    Config::from_lookup(lookup(&[("ROUTER_SERVICE_TOKENS", bad)])),
+                    Err(ConfigError::Invalid {
+                        name: "ROUTER_SERVICE_TOKENS",
+                        ..
+                    })
+                ),
+                "{bad}"
+            );
+        }
+        // The token is never printed.
+        let shown = format!("{:?}", cfg.service_tokens);
+        assert!(!shown.contains("s3cr"), "{shown}");
     }
 
     #[test]

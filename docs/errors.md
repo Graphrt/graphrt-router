@@ -33,6 +33,9 @@ prose after the word may change. Errors inside a stream have the same shape (`da
 | `identity_unavailable` | 503 | The sign in service could not confirm the account token. Try again |
 | `owner_mismatch` | 403 | An account asked to spend another account's credit |
 | `viewer_cannot_call_models` | 403 | A viewer of a team cannot use its credit |
+| `team_required` | 403 | A service token bound to a team (`team:<ws_id>=...`) sent no `x-graphrt-team` |
+| `team_mismatch` | 403 | A team-bound service token named another team |
+| `token_bound_to_team` | 403 | A team-bound service token named a user (`x-graphrt-user`), a personal wallet |
 | `team_not_found` | 404 | The account is not a member of that team (or it does not exist) |
 | `rate_limit_exceeded` | 429 | Too many requests, with `Retry-After` |
 | `invalid_provider_key` | 401 | The provider refused the key sent in `x-graphrt-provider-key` |

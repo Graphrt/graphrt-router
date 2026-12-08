@@ -72,7 +72,7 @@ pub struct AppState {
     registry: Arc<Registry>,
     meter: Arc<dyn Meter>,
     limits: Arc<Limits>,
-    tokens: Arc<Vec<String>>,
+    tokens: Arc<Vec<crate::config::ServiceToken>>,
     insecure_no_auth: bool,
     planner: Option<Arc<Planner>>,
     health: Arc<Health>,
@@ -229,6 +229,31 @@ fn auth_error(err: AuthError) -> ApiError {
     }
 }
 
+/// A token labeled `team:<ws_id>=...` may only spend that team's wallet: it must name that
+/// team, and it may not name a user (the personal wallet) or another team.
+fn check_team_bound(team: &str, headers: &HeaderMap) -> Result<(), ApiError> {
+    let forbidden = |code: &'static str, message: &'static str| {
+        ApiError::new(StatusCode::FORBIDDEN, "permission_error", code, message)
+    };
+    if header_str(headers, HEADER_USER).is_some() {
+        return Err(forbidden(
+            "token_bound_to_team",
+            "this token is bound to a team wallet and cannot use a personal wallet (x-graphrt-user)",
+        ));
+    }
+    match header_str(headers, HEADER_TEAM) {
+        None => Err(forbidden(
+            "team_required",
+            "this token is bound to a team: send x-graphrt-team with that team",
+        )),
+        Some(named) if named != team => Err(forbidden(
+            "team_mismatch",
+            "this token is bound to another team than x-graphrt-team",
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
 /// The guard in front of `/v1`: limit by address, then work out who is calling, then limit
 /// by account (or by team for a service caller). A service token is checked first, then an
 /// account token with collab.
@@ -258,11 +283,19 @@ async fn guard(
     if presented.is_empty() {
         return Err(ApiError::unauthorized());
     }
+    // Every entry is compared, so the time does not say which one matched.
     let mut service = false;
-    for token in state.tokens.iter() {
-        service |= constant_time_eq(token.as_bytes(), presented.as_bytes());
+    let mut bound_team: Option<&str> = None;
+    for entry in state.tokens.iter() {
+        if constant_time_eq(entry.token.as_bytes(), presented.as_bytes()) {
+            service = true;
+            bound_team = bound_team.or(entry.team.as_deref());
+        }
     }
     if service {
+        if let Some(team) = bound_team {
+            check_team_bound(team, req.headers())?;
+        }
         // The service names who it speaks for; limit that principal, not the shared token.
         let key = header_str(req.headers(), HEADER_TEAM)
             .map(|t| (true, format!("team:{t}")))
