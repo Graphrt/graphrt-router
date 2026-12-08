@@ -371,6 +371,20 @@ fn request_body(req: &NormalizedRequest, stream: bool, policy: CachePolicy) -> V
         if !blocks.is_empty() {
             obj.insert("system".into(), system_json(&blocks, &marks.system));
         }
+        // Claude has no switch for JSON, so it is asked in words. The instruction goes last, so
+        // the cached prefix in front of it does not change.
+        if let Some(format) = &req.response_format {
+            let note = json!({ "type": "text", "text": format.instruction() });
+            let system = match obj.remove("system") {
+                Some(Value::Array(mut parts)) => {
+                    parts.push(note);
+                    Value::Array(parts)
+                }
+                Some(Value::String(text)) => json!([{ "type": "text", "text": text }, note]),
+                _ => json!([note]),
+            };
+            obj.insert("system".into(), system);
+        }
         if let Some(t) = req.temperature {
             obj.insert("temperature".into(), json!(t));
         }

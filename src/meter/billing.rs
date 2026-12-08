@@ -666,6 +666,21 @@ impl Meter for BillingMeter {
         self.service_json(Method::GET, &path, None, true).await
     }
 
+    async fn priced_models(&self) -> Result<Vec<String>, ConsoleError> {
+        let book = self
+            .service_json(Method::GET, "/v1/price-book", None, true)
+            .await?;
+        let mut models: Vec<String> = book["models"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["model"].as_str().map(str::to_owned))
+            .collect();
+        models.sort();
+        models.dedup();
+        Ok(models)
+    }
+
     async fn byok_resolve(&self, account_id: &str) -> Result<Value, ConsoleError> {
         self.service_json(
             Method::POST,

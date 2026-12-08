@@ -149,6 +149,7 @@ impl FakeBilling {
             .route("/v1/service/byok/resolve", post(byok_resolve))
             .route("/v1/service/byok/usage", post(byok_usage))
             .route("/v1/service/usage/summary", get(usage_summary))
+            .route("/v1/price-book", get(price_book))
             .route("/v1/wallets", post(ensure_wallet))
             .route("/v1/holds", post(create_hold))
             .route("/v1/holds/{id}/commit", post(commit))
@@ -1155,6 +1156,24 @@ async fn byok_usage(
     respond((
         200,
         json!({"fee_micro": fee, "collected_micro": fee, "free_requests_left": null}),
+    ))
+}
+
+/// The price book: two models the mock serves, and one no provider of the router serves.
+async fn price_book(headers: HeaderMap) -> Response {
+    if !service_ok(&headers) {
+        return respond(err(401, "unauthorized", json!({})));
+    }
+    respond((
+        200,
+        json!({
+            "version": 1, "effective_at": "2026-12-01T00:00:00Z",
+            "models": [
+                {"provider": "mock", "model": "mock-small", "tier": "small"},
+                {"provider": "mock", "model": "mock-large", "tier": "large"},
+                {"provider": "elsewhere", "model": "unserved-model", "tier": null}
+            ]
+        }),
     ))
 }
 

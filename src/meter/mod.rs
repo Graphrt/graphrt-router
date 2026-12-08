@@ -391,6 +391,12 @@ pub trait Meter: Send + Sync {
         Err(ConsoleError::NotConfigured)
     }
 
+    /// The models billing has a price for, one entry per model name (its price book). Nothing
+    /// is sold without a price, so this is what a client may ask for.
+    async fn priced_models(&self) -> Result<Vec<String>, ConsoleError> {
+        Err(ConsoleError::NotConfigured)
+    }
+
     /// Claim the trial credit. Billing checks the account token itself (it needs the verified
     /// email), so the caller's own token is passed on, not the service token.
     async fn claim_trial(&self, _claim: &TrialClaim) -> Result<Value, ConsoleError> {

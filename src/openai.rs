@@ -42,10 +42,14 @@ pub struct ChatRequest {
     /// The legacy `functions` field is not served; `tools` is.
     #[serde(default)]
     pub functions: Option<Value>,
-    /// Read only to know whether the client wants JSON back. The providers are not asked to
-    /// enforce it, so the router can check the answer and escalate when it is not JSON.
+    /// `{"type": "text" | "json_object" | "json_schema", ...}`. Checked in `normalize` and passed
+    /// on to the provider; the router also checks the answer is JSON when routing on its own.
     #[serde(default)]
     pub response_format: Option<Value>,
+    /// Every field the router has no meaning for. `normalize` refuses the ones that would change
+    /// the answer, so a client never thinks a parameter was applied when it was not.
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, Value>,
 }
 
 impl ChatRequest {

@@ -14,7 +14,8 @@ use super::sse::SseDecoder;
 use super::stream::{ToolIndexer, error_for_status, retry_after, spawn_stream, transport_error};
 use super::{
     Credentials, EventStream, FinishReason, NormMessage, NormalizedRequest, NormalizedResponse,
-    Provider, ProviderError, Role, StreamEvent, ToolCall, ToolCallDelta, ToolChoice, Usage,
+    Provider, ProviderError, ResponseFormat, Role, StreamEvent, ToolCall, ToolCallDelta,
+    ToolChoice, Usage,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
@@ -187,6 +188,16 @@ fn request_body(req: &NormalizedRequest) -> Value {
         }
         if !req.stop.is_empty() {
             obj.insert("stopSequences".into(), json!(req.stop));
+        }
+        match &req.response_format {
+            None => {}
+            Some(ResponseFormat::JsonObject) => {
+                obj.insert("responseMimeType".into(), json!("application/json"));
+            }
+            Some(ResponseFormat::JsonSchema { schema, .. }) => {
+                obj.insert("responseMimeType".into(), json!("application/json"));
+                obj.insert("responseSchema".into(), gemini_schema(schema));
+            }
         }
     }
     let mut body = json!({ "contents": contents, "generationConfig": config });
@@ -599,6 +610,7 @@ mod tests {
             tools: Vec::new(),
             tool_choice: None,
             parallel_tool_calls: None,
+            response_format: None,
             cache: Default::default(),
         };
         let body = request_body(&req);

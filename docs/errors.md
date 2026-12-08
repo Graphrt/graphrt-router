@@ -46,6 +46,8 @@ prose after the word may change. Errors inside a stream have the same shape (`da
 |---|---|---|
 | `invalid_body`, `invalid_messages`, `invalid_max_tokens`, `max_tokens_too_large`, `request_too_large` | 400, 413 | The body is not valid |
 | `invalid_owner`, `owner_required` (400, see top up), `actor_required`, `ambiguous_owner`, `ambiguous_team` | 400 | The owner headers are missing, wrong or contradict each other |
+| `unsupported_parameter` | 400 | A field the router cannot honour and that would change the answer (`seed`, `presence_penalty`, `frequency_penalty`, `logprobs`, `logit_bias`, `reasoning_effort`, ...), or one it does not know. The message names them. Off values (`presence_penalty: 0`, `logprobs: false`, `seed: null`) and `user`, `metadata`, `store` are accepted |
+| `invalid_response_format` | 400 | `response_format` is not `text`, `json_object` or `json_schema` with a name and a schema |
 | `unsupported_feature`, `unsupported_content`, `unsupported_role` | 400 | Something the router does not serve (images, the legacy `functions` field, other roles) |
 | `routing_needs_credit` | 400 | The routed model cannot be used with your own provider key |
 | `invalid_tools`, `invalid_tool_choice`, `invalid_tool_calls`, `invalid_tool_message` | 400 | Tool calling input is wrong (see `tools.md`) |

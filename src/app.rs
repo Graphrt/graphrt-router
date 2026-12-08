@@ -69,6 +69,9 @@ pub const HEADER_TIER: &str = "x-graphrt-tier";
 pub const HEADER_ESCALATED: &str = "x-graphrt-escalated";
 const MAX_ID_LEN: usize = 128;
 
+/// The priced model names and when they were read.
+type ModelsCache = Option<(std::time::Instant, Vec<String>)>;
+
 #[derive(Clone)]
 pub struct AppState {
     registry: Arc<Registry>,
@@ -89,6 +92,7 @@ pub struct AppState {
     byok_cache: Arc<crate::byok::ByokCache>,
     cors_origins: Arc<Vec<String>>,
     drain: Drain,
+    models_cache: Arc<tokio::sync::Mutex<ModelsCache>>,
 }
 
 impl AppState {
@@ -124,6 +128,7 @@ impl AppState {
             key_cache: Arc::new(crate::console::KeyCache::default()),
             byok_cache: Arc::new(crate::byok::ByokCache::default()),
             cors_origins: Arc::new(config.cors_origins.clone()),
+            models_cache: Arc::new(tokio::sync::Mutex::new(None)),
             drain: Drain::default(),
         }
     }
@@ -168,6 +173,7 @@ pub fn app(state: AppState) -> Router {
     let limit = state.limits.max_body_bytes;
     let v1 = Router::new()
         .route("/chat/completions", post(chat_completions))
+        .route("/models", get(list_models))
         .route("/wallet", get(wallet_balance))
         .route("/topups", post(create_topup))
         .route("/topups/{id}", get(topup_status))
@@ -1006,6 +1012,45 @@ async fn revoke_key(
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<StatusCode, ApiError> {
     crate::console::revoke_key(state.meter.as_ref(), &state.key_cache, &caller, &id).await
+}
+
+/// How long the price book is remembered before billing is asked again.
+const MODELS_TTL: Duration = Duration::from_secs(60);
+
+/// `GET /v1/models`: the models a client may ask for. A model is listed when billing has a
+/// price for it and a provider of this router serves it, plus the virtual model of the
+/// planner. The OpenAI list shape, so SDKs that pick a model from it work.
+async fn list_models(State(state): State<AppState>) -> Result<Json<serde_json::Value>, ApiError> {
+    let priced = {
+        let mut cache = state.models_cache.lock().await;
+        match cache.as_ref() {
+            Some((at, models)) if at.elapsed() < MODELS_TTL => models.clone(),
+            _ => {
+                let models = match state.meter.priced_models().await {
+                    Ok(m) => m,
+                    // No billing (local run): only what the router itself can name.
+                    Err(crate::meter::ConsoleError::NotConfigured) => Vec::new(),
+                    Err(e) => return Err(crate::console::console_error(&e)),
+                };
+                *cache = Some((std::time::Instant::now(), models.clone()));
+                models
+            }
+        }
+    };
+    let mut ids: Vec<String> = priced
+        .into_iter()
+        .filter(|m| state.registry.resolve(m).is_some())
+        .collect();
+    if let Some(planner) = &state.planner {
+        ids.push(planner.auto_model());
+    }
+    ids.sort();
+    ids.dedup();
+    let data: Vec<serde_json::Value> = ids
+        .into_iter()
+        .map(|id| serde_json::json!({ "id": id, "object": "model", "created": 0, "owned_by": "graphrt" }))
+        .collect();
+    Ok(Json(serde_json::json!({ "object": "list", "data": data })))
 }
 
 /// `GET /v1/usage`: what the account's personal wallet used, request by request.
