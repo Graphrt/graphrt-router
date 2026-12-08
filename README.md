@@ -149,7 +149,8 @@ With `NoopMeter` no owner is needed. With a charging meter a request without an 
 
 Normal OpenAI chat completion bodies. `usage` has `prompt_tokens`, `completion_tokens`,
 `total_tokens`, `prompt_tokens_details.cached_tokens`,
-`completion_tokens_details.reasoning_tokens`, plus `cache_write_tokens`. `prompt_tokens` includes
+`prompt_tokens_details.cache_write_tokens`, `completion_tokens_details.reasoning_tokens`, plus
+`cache_write_tokens` (same number as the one in `prompt_tokens_details`). See [docs/caching.md](docs/caching.md). `prompt_tokens` includes
 cache reads and writes, like OpenAI. Anthropic does not report thinking tokens separately (they
 are inside `output_tokens`), so `reasoning_tokens` is 0 for it.
 

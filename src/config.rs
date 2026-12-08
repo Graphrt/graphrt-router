@@ -136,6 +136,12 @@ pub struct Config {
     pub anthropic_api_key: Option<String>,
     /// `anthropic-workspace-id` for calls made with the router's own key (a key not tied to a workspace needs it).
     pub anthropic_workspace_id: Option<String>,
+    /// Add prompt cache breakpoints (tools and system prompt) to Anthropic calls whose request has
+    /// none (`ROUTER_ANTHROPIC_AUTO_CACHE`, on unless set to 0, false or no).
+    pub anthropic_auto_cache: bool,
+    /// Shortest prefix, in estimated tokens, that gets an automatic breakpoint
+    /// (`ROUTER_ANTHROPIC_CACHE_MIN_TOKENS`).
+    pub anthropic_cache_min_tokens: u64,
     pub openai_base_url: String,
     pub openai_api_key: Option<String>,
     /// Azure OpenAI resource address, for example `https://<resource>.cognitiveservices.azure.com`. Without it there is no `azure` provider.
@@ -447,6 +453,15 @@ impl Config {
                 .unwrap_or_else(|| "https://api.anthropic.com".into()),
             anthropic_api_key: get("ANTHROPIC_API_KEY").filter(|k| !k.trim().is_empty()),
             anthropic_workspace_id: get("ANTHROPIC_WORKSPACE_ID").filter(|k| !k.trim().is_empty()),
+            anthropic_auto_cache: !matches!(
+                get("ROUTER_ANTHROPIC_AUTO_CACHE").as_deref(),
+                Some("0" | "false" | "no")
+            ),
+            anthropic_cache_min_tokens: number(
+                &get,
+                "ROUTER_ANTHROPIC_CACHE_MIN_TOKENS",
+                crate::provider::anthropic::DEFAULT_CACHE_MIN_TOKENS,
+            )?,
             openai_base_url: get("OPENAI_BASE_URL")
                 .unwrap_or_else(|| "https://api.openai.com".into()),
             openai_api_key: get("OPENAI_API_KEY").filter(|k| !k.trim().is_empty()),

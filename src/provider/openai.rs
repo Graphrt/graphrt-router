@@ -633,6 +633,7 @@ mod tests {
             tools: Vec::new(),
             tool_choice: None,
             parallel_tool_calls: None,
+            cache: Default::default(),
         };
         let plain = request_body(&req("gpt-4o-mini"), true);
         assert_eq!(plain["temperature"], 0.5);

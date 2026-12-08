@@ -8,7 +8,7 @@ use crate::config::Limits;
 use crate::error::ApiError;
 use crate::openai::{ChatMessage, ChatRequest, Content, Stop};
 use crate::provider::{
-    NormMessage, NormalizedRequest, Role, ToolCall, ToolChoice, ToolDef, ToolResult,
+    CacheHints, NormMessage, NormalizedRequest, Role, ToolCall, ToolChoice, ToolDef, ToolResult,
 };
 
 fn unsupported(code: &'static str, message: &str) -> ApiError {
@@ -111,6 +111,44 @@ fn parse_tool_choice(raw: &Value, tools: &[ToolDef]) -> Result<ToolChoice, ApiEr
     }
 }
 
+/// Is this `cache_control` a breakpoint? `{"type": "ephemeral"}` is; a `ttl` is accepted and
+/// ignored, because every breakpoint is the 5 minute kind that the price book has a cache write
+/// price for (the 1 hour kind is billed at a higher rate).
+fn is_breakpoint(raw: Option<&Value>) -> Result<bool, ApiError> {
+    match raw {
+        None | Some(Value::Null) => Ok(false),
+        Some(v) if v.get("type").and_then(Value::as_str) == Some("ephemeral") => Ok(true),
+        Some(_) => Err(ApiError::invalid_request(
+            "invalid_cache_control",
+            "cache_control must be {\"type\": \"ephemeral\"}",
+        )),
+    }
+}
+
+/// The client put `cache_control` on the message or on any of its content parts.
+fn message_breakpoint(m: &ChatMessage) -> Result<bool, ApiError> {
+    let mut on = is_breakpoint(m.cache_control.as_ref())?;
+    if let Some(Content::Parts(parts)) = &m.content {
+        for p in parts {
+            on |= is_breakpoint(p.cache_control.as_ref())?;
+        }
+    }
+    Ok(on)
+}
+
+/// Tools the client put `cache_control` on, on the item or inside its `function`.
+fn tool_breakpoints(raw: &Value) -> Result<Vec<usize>, ApiError> {
+    let mut out = Vec::new();
+    for (i, item) in raw.as_array().into_iter().flatten().enumerate() {
+        let on = is_breakpoint(item.get("cache_control"))?
+            | is_breakpoint(item.pointer("/function/cache_control"))?;
+        if on {
+            out.push(i);
+        }
+    }
+    Ok(out)
+}
+
 /// The text of a message.
 fn message_text(m: &ChatMessage) -> Result<String, ApiError> {
     Ok(match &m.content {
@@ -194,6 +232,13 @@ pub fn normalize(req: ChatRequest, limits: &Limits) -> Result<NormalizedRequest,
         None | Some(Value::Null) => Vec::new(),
         Some(raw) => parse_tools(raw)?,
     };
+    let mut cache = CacheHints {
+        tools: match &req.tools {
+            None | Some(Value::Null) => Vec::new(),
+            Some(raw) => tool_breakpoints(raw)?,
+        },
+        ..CacheHints::default()
+    };
     let tool_choice = match &req.tool_choice {
         None | Some(Value::Null) => None,
         Some(raw) => Some(parse_tool_choice(raw, &tools)?),
@@ -209,6 +254,12 @@ pub fn normalize(req: ChatRequest, limits: &Limits) -> Result<NormalizedRequest,
         let text = message_text(m)?;
         let (role, calls, results) = match m.role.as_str() {
             "system" | "developer" => {
+                if !text.is_empty() {
+                    cache.system_blocks.push(text.clone());
+                    if message_breakpoint(m)? {
+                        cache.system.push(cache.system_blocks.len() - 1);
+                    }
+                }
                 system.push(text);
                 continue;
             }
@@ -252,6 +303,7 @@ pub fn normalize(req: ChatRequest, limits: &Limits) -> Result<NormalizedRequest,
                         tool_results: vec![result],
                     },
                 );
+                note_breakpoint(&mut cache, messages.len(), message_breakpoint(m)?);
                 continue;
             }
             _ => {
@@ -270,6 +322,7 @@ pub fn normalize(req: ChatRequest, limits: &Limits) -> Result<NormalizedRequest,
                 tool_results: results,
             },
         );
+        note_breakpoint(&mut cache, messages.len(), message_breakpoint(m)?);
     }
     if messages.first().map(|m| m.role) != Some(Role::User) {
         return Err(ApiError::invalid_request(
@@ -319,7 +372,16 @@ pub fn normalize(req: ChatRequest, limits: &Limits) -> Result<NormalizedRequest,
         },
         tools,
         tool_choice,
+        cache,
     })
+}
+
+/// A breakpoint after the message that was just added (the last one, `count` long in all).
+fn note_breakpoint(cache: &mut CacheHints, count: usize, on: bool) {
+    let index = count.saturating_sub(1);
+    if on && cache.messages.last() != Some(&index) {
+        cache.messages.push(index);
+    }
 }
 
 /// Add a message, folding it into the one before when the role is the same: neighbours of

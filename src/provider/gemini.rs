@@ -599,6 +599,7 @@ mod tests {
             tools: Vec::new(),
             tool_choice: None,
             parallel_tool_calls: None,
+            cache: Default::default(),
         };
         let body = request_body(&req);
         assert_eq!(

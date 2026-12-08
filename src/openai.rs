@@ -80,6 +80,9 @@ pub struct ChatMessage {
     /// The call a `tool` message answers.
     #[serde(default)]
     pub tool_call_id: Option<String>,
+    /// Prompt cache breakpoint after this message (`{"type": "ephemeral"}`). Checked in `normalize`.
+    #[serde(default)]
+    pub cache_control: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -120,6 +123,9 @@ pub struct ContentPart {
     pub kind: String,
     #[serde(default)]
     pub text: Option<String>,
+    /// Prompt cache breakpoint after this part. Checked in `normalize`.
+    #[serde(default)]
+    pub cache_control: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -149,6 +155,9 @@ pub struct UsageBody {
 #[derive(Debug, Serialize)]
 pub struct PromptDetails {
     pub cached_tokens: u64,
+    /// Tokens written to the prompt cache by this call (Anthropic). Same number as the top level
+    /// `cache_write_tokens`, where OpenRouter style clients look for it.
+    pub cache_write_tokens: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -171,6 +180,7 @@ impl From<&Usage> for UsageBody {
             total_tokens: prompt.saturating_add(completion),
             prompt_tokens_details: PromptDetails {
                 cached_tokens: u.cache_read,
+                cache_write_tokens: u.cache_write,
             },
             completion_tokens_details: CompletionDetails {
                 reasoning_tokens: u.reasoning,
