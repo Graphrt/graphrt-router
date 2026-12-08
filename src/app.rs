@@ -30,6 +30,7 @@ use crate::config::{Config, Limits};
 use crate::confirm::{self, Confirmer, RunCover, RunKey};
 use crate::error::ApiError;
 use crate::estimate;
+use crate::fit::{self, OutputFit, Probe};
 use crate::log::{RequestLog, RouteInfo};
 use crate::meter::{
     CommitRequest, Meter, MeterError, OwnerKind, Principal, Reservation, ReserveRequest, ServedBy,
@@ -72,6 +73,16 @@ pub const HEADER_TASK: &str = "x-graphrt-task";
 pub const HEADER_PIN_TIER: &str = "x-graphrt-pin-tier";
 /// Names the conversation for tier stickiness. Without it the router derives one.
 pub const HEADER_SESSION: &str = "x-graphrt-session";
+/// A client that would rather have a shorter answer than a refusal for lack of balance:
+/// `balance` asks for `max_tokens` to be lowered to what the wallet can hold when the hold of the
+/// full `max_tokens` is refused (`none` refuses that, whatever the deployment default). See `fit.rs`.
+pub const HEADER_FIT_OUTPUT: &str = "x-graphrt-fit-output";
+/// In an answer: the `max_tokens` the request was held and run with, when that is lower than asked.
+pub const HEADER_MAX_TOKENS: &str = "x-graphrt-max-tokens";
+/// In an answer: the `max_tokens` the client asked for, when it was lowered.
+pub const HEADER_MAX_TOKENS_ASKED: &str = "x-graphrt-max-tokens-asked";
+/// In an answer: why `max_tokens` was lowered (`balance` or `trial_limit`).
+pub const HEADER_MAX_TOKENS_LIMITED_BY: &str = "x-graphrt-max-tokens-limited-by";
 /// The tier that served a routed request.
 pub const HEADER_TIER: &str = "x-graphrt-tier";
 /// The model that really answered (it can differ from the tier's first model after a fallback).
@@ -880,6 +891,8 @@ struct Ctx {
     route: Option<RouteInfo>,
     /// Who answered a routed request and what was passed over, for headers and the body.
     served: Option<ServedFacts>,
+    /// Set when `max_tokens` was lowered to fit the wallet.
+    fit: Option<OutputFit>,
 }
 
 /// What a client may be told about how a routed request was served.
@@ -895,6 +908,8 @@ struct ServedFacts {
     served_provider: &'static str,
     skipped: Vec<fallback::Skipped>,
     escalated: bool,
+    /// `max_tokens` was lowered to fit the wallet.
+    output_limit: Option<OutputFit>,
 }
 
 impl ServedFacts {
@@ -918,7 +933,7 @@ impl ServedFacts {
     }
 
     fn json(&self) -> serde_json::Value {
-        json!({
+        let mut v = json!({
             "tier": self.tier,
             "served_model": self.served_model,
             "served_provider": self.served_provider,
@@ -927,7 +942,14 @@ impl ServedFacts {
             "fallback": self.is_fallback(),
             "fallback_reason": self.is_fallback().then(|| self.reason_text()),
             "escalated": self.escalated,
-        })
+        });
+        if let (Some(fit), Some(obj)) = (&self.output_limit, v.as_object_mut()) {
+            obj.insert(
+                "max_tokens".into(),
+                json!({"asked": fit.asked, "granted": fit.granted, "limited_by": fit.limited_by}),
+            );
+        }
+        v
     }
 
     fn set_headers(&self, res: &mut Response) {
@@ -981,6 +1003,7 @@ fn note_served(ctx: &mut Ctx, served: &Served, priced_model: &str) {
             served_provider: served.provider,
             skipped: served.skipped.clone(),
             escalated: false,
+            output_limit: ctx.fit.clone(),
         };
         info.passed_over = (!served.skipped.is_empty()).then(|| facts.reason_text());
         ctx.served = Some(facts);
@@ -1450,6 +1473,7 @@ async fn chat_completions(
         started,
         route: None,
         served: None,
+        fit: None,
     };
 
     if planner.is_some() && own_key {
@@ -1636,6 +1660,14 @@ async fn chat_completions(
             run_id: header_str(&headers, HEADER_RUN)
                 .filter(|v| valid_id(v))
                 .map(str::to_owned),
+            fit_output: match header_str(&headers, HEADER_FIT_OUTPUT)
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("balance") => true,
+                Some("none") => false,
+                _ => state.limits.fit_output_default,
+            },
             confirm: ConfirmCtx {
                 header: header_str(&headers, HEADER_CONFIRM).map(str::to_owned),
                 fingerprint,
@@ -1682,6 +1714,8 @@ impl ConfirmCtx {
 struct Job {
     principal: Option<Principal>,
     run_id: Option<String>,
+    /// A hold the wallet cannot cover is asked again with a lower `max_tokens` (`fit.rs`).
+    fit_output: bool,
     confirm: ConfirmCtx,
     route: Option<Route>,
     /// Circuit breakers. Not used for a request with its own key: that key failing says
@@ -1873,6 +1907,21 @@ async fn reserve(
     provider: &'static str,
     norm: &NormalizedRequest,
 ) -> Result<Reservation, MeterError> {
+    reserve_attempt(meter, ctx, principal, run_id, request_id, provider, norm, 0).await
+}
+
+/// [`reserve`] for the `attempt`th hold of the request (0 is the first, see `fit.rs`).
+#[allow(clippy::too_many_arguments)]
+async fn reserve_attempt(
+    meter: &Arc<dyn Meter>,
+    ctx: &Ctx,
+    principal: Option<&Principal>,
+    run_id: Option<&str>,
+    request_id: String,
+    provider: &'static str,
+    norm: &NormalizedRequest,
+    attempt: u8,
+) -> Result<Reservation, MeterError> {
     meter
         .reserve(&ReserveRequest {
             principal: principal.cloned().unwrap_or_else(|| Principal {
@@ -1886,11 +1935,112 @@ async fn reserve(
             model: norm.model.clone(),
             input_tokens: estimate::hold_input_tokens(norm),
             max_output_tokens: norm.max_tokens,
+            attempt,
         })
         .await
         .inspect_err(|e| {
             tracing::debug!(request_id = %ctx.request_id, error = %e, "reserve refused");
         })
+}
+
+/// What a refused hold says about what would fit: the size it asked and what fits.
+fn refusal_room(err: &MeterError) -> Option<(i64, i64, &'static str)> {
+    match err {
+        MeterError::InsufficientCredit {
+            requested_micro,
+            available_micro,
+            ..
+        } => Some((*requested_micro, *available_micro, "balance")),
+        MeterError::TrialLimit {
+            requested_micro,
+            limit_micro,
+        } => Some((*requested_micro, *limit_micro, "trial_limit")),
+        _ => None,
+    }
+}
+
+/// [`reserve`], and when `fit` is set and billing refuses the hold for lack of room, the same
+/// request held again with a lower `max_tokens` that fits (`fit.rs`), up to a few times. The
+/// request is lowered in place, so the model is called with the limit that was held. A refusal
+/// that no limit above `min_tokens` can fix is the original refusal of the last try.
+#[allow(clippy::too_many_arguments)]
+async fn reserve_fitting(
+    meter: &Arc<dyn Meter>,
+    ctx: &Ctx,
+    principal: Option<&Principal>,
+    run_id: Option<&str>,
+    request_id: &str,
+    provider: &'static str,
+    norm: &mut NormalizedRequest,
+    fit: bool,
+    min_tokens: u64,
+) -> Result<(Reservation, Option<OutputFit>), MeterError> {
+    let asked = norm.max_tokens;
+    let mut err = match reserve(
+        meter,
+        ctx,
+        principal,
+        run_id,
+        request_id.to_owned(),
+        provider,
+        norm,
+    )
+    .await
+    {
+        Ok(r) => return Ok((r, None)),
+        Err(e) if fit => e,
+        Err(e) => return Err(e),
+    };
+    let mut probes = Vec::new();
+    for attempt in 1..=fit::MAX_RETRIES {
+        let Some((requested, room, limited_by)) = refusal_room(&err) else {
+            break;
+        };
+        probes.push(Probe {
+            max_tokens: norm.max_tokens,
+            requested_micro: requested,
+        });
+        let Some(next) = fit::next_limit(&probes, room, min_tokens) else {
+            break;
+        };
+        norm.max_tokens = next;
+        let attempt = u8::try_from(attempt).unwrap_or(u8::MAX);
+        match reserve_attempt(
+            meter,
+            ctx,
+            principal,
+            run_id,
+            request_id.to_owned(),
+            provider,
+            norm,
+            attempt,
+        )
+        .await
+        {
+            Ok(r) => {
+                tracing::info!(
+                    target: "graphrt_router::hold",
+                    request_id = %request_id,
+                    asked,
+                    granted = next,
+                    limited_by,
+                    held_micro = r.held_micro,
+                    "max_tokens lowered to fit the wallet"
+                );
+                return Ok((
+                    r,
+                    Some(OutputFit {
+                        asked,
+                        granted: next,
+                        limited_by,
+                    }),
+                ));
+            }
+            Err(e) => err = e,
+        }
+    }
+    norm.max_tokens = asked;
+    Err(err)
 }
 
 /// An answer redone one tier up, already charged.
@@ -1949,7 +2099,7 @@ async fn escalate(
             retry_delays: limits.commit_retry_delays.clone(),
         };
         let mut s = s;
-        match needs_confirmation(&s.reservation, limits, job) {
+        match needs_confirmation(&s.reservation, limits, job, None) {
             Ok(cover) => s.run_cover = cover.map(|c| (Arc::clone(&job.confirm.confirmer), c)),
             Err(_) => {
                 s.release().await;
@@ -1989,7 +2139,7 @@ async fn execute(
     meter: Arc<dyn Meter>,
     limits: Arc<Limits>,
     chain: Vec<Candidate>,
-    norm: NormalizedRequest,
+    mut norm: NormalizedRequest,
     creds: Credentials,
     mut ctx: Ctx,
     job: Job,
@@ -2004,17 +2154,20 @@ async fn execute(
     let mut settler = if byok {
         None
     } else {
-        let reservation = reserve(
+        let (reservation, fit) = reserve_fitting(
             &meter,
             &ctx,
             job.principal.as_ref(),
             job.run_id.as_deref(),
-            ctx.request_id.clone(),
+            &ctx.request_id,
             primary.provider.id(),
-            &norm,
+            &mut norm,
+            job.fit_output,
+            limits.min_fit_output_tokens,
         )
         .await
         .map_err(|e| ctx.fail(meter_error(&e)))?;
+        ctx.fit = fit;
         let settler = Settler {
             meter: Arc::clone(&meter),
             reservation,
@@ -2029,7 +2182,7 @@ async fn execute(
             retry_delays: limits.commit_retry_delays.clone(),
         };
         let mut settler = settler;
-        match needs_confirmation(&settler.reservation, &limits, &job) {
+        match needs_confirmation(&settler.reservation, &limits, &job, ctx.fit.as_ref()) {
             Ok(cover) => {
                 settler.run_cover = cover.map(|c| (Arc::clone(&job.confirm.confirmer), c));
             }
@@ -2045,6 +2198,7 @@ async fn execute(
         .as_ref()
         .and_then(|s| s.reservation.balance_before_micro());
     let run_left = job.confirm.run_left();
+    let fit_note = ctx.fit.clone();
 
     let rid = ctx.request_id.clone();
     let mut served_tier = ctx.route.as_ref().map(|r| r.tier);
@@ -2189,6 +2343,15 @@ async fn execute(
     if let Some(left) = run_left {
         set_header(&mut response, HEADER_RUN_CONFIRMED, &left.to_string());
     }
+    if let Some(fit) = &fit_note {
+        set_header(&mut response, HEADER_MAX_TOKENS, &fit.granted.to_string());
+        set_header(
+            &mut response,
+            HEADER_MAX_TOKENS_ASKED,
+            &fit.asked.to_string(),
+        );
+        set_header(&mut response, HEADER_MAX_TOKENS_LIMITED_BY, fit.limited_by);
+    }
     if hosted_byok_request {
         set_header(&mut response, "x-graphrt-byok", "true");
     }
@@ -2212,6 +2375,7 @@ fn needs_confirmation(
     r: &Reservation,
     limits: &Limits,
     job: &Job,
+    fit: Option<&OutputFit>,
 ) -> Result<Option<RunCover>, ApiError> {
     if limits.confirm_threshold_pct >= 100 || r.hold_id.is_none() {
         return Ok(None);
@@ -2294,6 +2458,12 @@ fn needs_confirmation(
     }
     if let Some(why) = rejected {
         err = err.with_extra("confirm_rejected", json!(why.code()));
+    }
+    // The request would run with a lower limit than the client asked: say so before it is confirmed.
+    if let Some(fit) = fit {
+        err = err
+            .with_extra("max_tokens_granted", json!(fit.granted))
+            .with_extra("max_tokens_asked", json!(fit.asked));
     }
     // Tell a client that named its run that this confirmation will cover the rest of the run, and
     // why an earlier one no longer does.

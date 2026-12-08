@@ -165,4 +165,16 @@ accepted, confirms that one call and **never** opens an allowance). The limits:
 
 A client that does not send a run id behaves exactly as before.
 
+### A smaller hold instead of a refusal
+
+`insufficient_credit` and `trial_hold_limit_exceeded` come from the hold, which is the worst case of the
+request (all of `max_tokens` at the price of the model). A client that sends `x-graphrt-fit-output: balance`
+(or a deployment with `ROUTER_FIT_OUTPUT_DEFAULT=1`; a client can send `none` to refuse it) is not refused
+for that: the router asks billing for the same hold with a lower `max_tokens`, up to three more times,
+using what the refusal says (`requested_micro` and what fits), and runs the request with the limit that was
+held. It stays a refusal when no limit of at least `ROUTER_FIT_OUTPUT_MIN_TOKENS` (1024) fits. The answer
+carries `x-graphrt-max-tokens`, `x-graphrt-max-tokens-asked`, `x-graphrt-max-tokens-limited-by` and
+`x_graphrt.max_tokens`; `confirm_required` carries `max_tokens_granted` and `max_tokens_asked`. The answer
+can end at the limit (`finish_reason: length`).
+
 `seed` and `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`; else 400 `invalid_reasoning_effort`) are accepted as hints. `seed` goes to OpenAI, Azure and Gemini. `reasoning_effort` goes to OpenAI reasoning models only. A provider that has no such setting (Claude, non-reasoning models) answers as it would without it.
