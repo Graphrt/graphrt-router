@@ -151,7 +151,9 @@ A billing service that stores provider keys answers these calls (service token).
 - `POST /v1/service/byok/resolve` `{account_id}`: `{mode, pool, keys: [{provider, api_key, endpoint, workspace_id}],
   route_fee_micro, can_pay_route}`. `keys` carries plaintext and is filled only in `byok` mode. `route_fee_micro`
   is what the next request would pay (0 inside a free allowance), `can_pay_route` false when the wallet cannot
-  cover it. The router remembers the answer for 15 seconds.
+  cover it. The router remembers the answer for 15 seconds. The call must carry `X-Graphrt-Proof: <the credential the
+  end user presented>` (collab access token or `grt_` key): billing checks it belongs to `account_id` and answers 403
+  `proof_required` or `proof_mismatch` otherwise, so the service token alone cannot read stored keys.
 - `POST /v1/service/byok/usage` with `Idempotency-Key` (`byok:<request_id>`): `{account_id, request_id, provider,
   model, route_tier, tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, tokens_reasoning, outcome}`,
   sent after an answered request. Billing records it and charges the route fee, `{fee_micro, collected_micro,

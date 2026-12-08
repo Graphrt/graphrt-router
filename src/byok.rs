@@ -367,6 +367,7 @@ impl ByokCache {
         &self,
         meter: &dyn Meter,
         account_id: &str,
+        proof: &str,
     ) -> Result<Arc<Resolution>, ConsoleError> {
         {
             let mut map = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
@@ -378,7 +379,7 @@ impl ByokCache {
                 None => {}
             }
         }
-        let value = meter.byok_resolve(account_id).await?;
+        let value = meter.byok_resolve(account_id, proof).await?;
         let res = Resolution::from_json(&value)
             .map(Arc::new)
             .ok_or_else(|| ConsoleError::Rejected("unreadable byok answer".into()))?;
