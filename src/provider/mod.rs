@@ -5,6 +5,7 @@ use std::pin::Pin;
 
 use async_trait::async_trait;
 use futures_util::Stream;
+use serde_json::Value;
 use thiserror::Error;
 
 pub mod anthropic;
@@ -162,6 +163,34 @@ pub struct NormalizedRequest {
     /// `Some(false)`: at most one tool call per answer.
     pub parallel_tool_calls: Option<bool>,
     pub cache: CacheHints,
+    /// The JSON answer the client asked for. Each provider passes it on in its own way.
+    pub response_format: Option<ResponseFormat>,
+}
+
+/// `response_format` of the request: any JSON object, or JSON that follows a schema.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ResponseFormat {
+    JsonObject,
+    JsonSchema {
+        name: String,
+        schema: Value,
+        strict: bool,
+    },
+}
+
+impl ResponseFormat {
+    /// The instruction for a provider with no native switch for JSON (Anthropic).
+    pub fn instruction(&self) -> String {
+        match self {
+            ResponseFormat::JsonObject => {
+                "Answer with one valid JSON object and nothing else: no prose, no code fence."
+                    .to_owned()
+            }
+            ResponseFormat::JsonSchema { schema, .. } => format!(
+                "Answer with one valid JSON value that follows this JSON schema, and nothing else: no prose, no code fence.\nSchema: {schema}"
+            ),
+        }
+    }
 }
 
 impl fmt::Debug for NormalizedRequest {

@@ -76,6 +76,11 @@ impl Planner {
         &self.store
     }
 
+    /// The name of the virtual model (`graphrt-auto` by default).
+    pub fn auto_model(&self) -> String {
+        self.store.current().auto_model.clone()
+    }
+
     /// True when the model name asks for routing.
     pub fn is_auto(&self, model: &str) -> bool {
         self.store.current().auto_model == model

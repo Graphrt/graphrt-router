@@ -61,3 +61,7 @@ Nothing in the request or in the calls is logged.
 - Streams are not escalated (as before). Fallback between providers works as before: it happens before the
   first piece (text or tool call) reaches the client; after that a failure is a terminal error and no other
   provider continues the call.
+
+## Structured output
+
+`response_format` of `json_object` or `json_schema` is passed to the provider: OpenAI and Azure get it as sent, Gemini gets `responseMimeType` and `responseSchema` (keys it refuses are dropped), and Claude, which has no switch for it, is asked in words by a last system block. The answer is not validated against the schema by the router; with `graphrt-auto` a reply that is not JSON at all still moves up a tier.

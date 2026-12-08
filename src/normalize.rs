@@ -8,7 +8,8 @@ use crate::config::Limits;
 use crate::error::ApiError;
 use crate::openai::{ChatMessage, ChatRequest, Content, Stop};
 use crate::provider::{
-    CacheHints, NormMessage, NormalizedRequest, Role, ToolCall, ToolChoice, ToolDef, ToolResult,
+    CacheHints, NormMessage, NormalizedRequest, ResponseFormat, Role, ToolCall, ToolChoice,
+    ToolDef, ToolResult,
 };
 
 fn unsupported(code: &'static str, message: &str) -> ApiError {
@@ -159,6 +160,12 @@ fn message_text(m: &ChatMessage) -> Result<String, ApiError> {
             for p in parts {
                 match (p.kind.as_str(), &p.text) {
                     ("text", Some(t)) => out.push_str(t),
+                    ("image_url" | "input_image" | "image", _) => {
+                        return Err(unsupported(
+                            "unsupported_content",
+                            "image input is not supported, only text content parts are",
+                        ));
+                    }
                     _ => {
                         return Err(unsupported(
                             "unsupported_content",
@@ -209,7 +216,84 @@ fn message_calls(m: &ChatMessage) -> Result<Vec<ToolCall>, ApiError> {
     Ok(out)
 }
 
+/// Fields that are accepted and have no effect on the answer or on the price, so ignoring them
+/// is honest. Anything else the router does not know is refused by name.
+const HARMLESS_FIELDS: &[&str] = &["user", "metadata", "store"];
+
+/// Fields whose off value is the default of the API: sending it asks for nothing.
+fn is_default_value(name: &str, v: &Value) -> bool {
+    match name {
+        "presence_penalty" | "frequency_penalty" => v.as_f64() == Some(0.0),
+        "logprobs" => v.is_null() || v == &Value::Bool(false),
+        "top_logprobs" | "seed" | "reasoning_effort" | "service_tier" | "prediction" | "audio"
+        | "modalities" | "web_search_options" | "logit_bias" => {
+            v.is_null() || v.as_object().is_some_and(serde_json::Map::is_empty)
+        }
+        _ => false,
+    }
+}
+
+/// Refuse a parameter the router cannot honour, with the names, instead of ignoring it.
+fn check_unsupported(other: &serde_json::Map<String, Value>) -> Result<(), ApiError> {
+    let mut names: Vec<&str> = other
+        .iter()
+        .filter(|(k, v)| !HARMLESS_FIELDS.contains(&k.as_str()) && !is_default_value(k, v))
+        .map(|(k, _)| k.as_str())
+        .collect();
+    if names.is_empty() {
+        return Ok(());
+    }
+    names.sort_unstable();
+    Err(unsupported(
+        "unsupported_parameter",
+        &format!(
+            "these parameters are not supported and would change nothing: {}. Remove them from the request",
+            names.join(", ")
+        ),
+    ))
+}
+
+/// `response_format`: `text` (the default), `json_object` or `json_schema`.
+fn parse_response_format(raw: Option<&Value>) -> Result<Option<ResponseFormat>, ApiError> {
+    let bad = |why: &str| ApiError::invalid_request("invalid_response_format", why.to_owned());
+    let raw = match raw {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v) => v,
+    };
+    match raw.get("type").and_then(Value::as_str) {
+        Some("text") => Ok(None),
+        Some("json_object") => Ok(Some(ResponseFormat::JsonObject)),
+        Some("json_schema") => {
+            let js = raw
+                .get("json_schema")
+                .and_then(Value::as_object)
+                .ok_or_else(|| bad("json_schema needs a json_schema object"))?;
+            let name = js.get("name").and_then(Value::as_str).unwrap_or("");
+            if !valid_tool_name(name) {
+                return Err(bad(
+                    "json_schema.name is 1 to 64 letters, digits, underscores or dashes",
+                ));
+            }
+            let schema = js
+                .get("schema")
+                .filter(|s| s.is_object())
+                .ok_or_else(|| bad("json_schema.schema must be a JSON schema object"))?;
+            let strict = js.get("strict").and_then(Value::as_bool).unwrap_or(false);
+            Ok(Some(ResponseFormat::JsonSchema {
+                name: name.to_owned(),
+                schema: schema.clone(),
+                strict,
+            }))
+        }
+        _ => Err(bad(
+            "response_format.type must be text, json_object or json_schema",
+        )),
+    }
+}
+
 pub fn normalize(req: ChatRequest, limits: &Limits) -> Result<NormalizedRequest, ApiError> {
+    check_unsupported(&req.other)?;
+    let response_format = parse_response_format(req.response_format.as_ref())?;
     if req.functions.is_some() {
         return Err(unsupported(
             "unsupported_feature",
@@ -373,6 +457,7 @@ pub fn normalize(req: ChatRequest, limits: &Limits) -> Result<NormalizedRequest,
         tools,
         tool_choice,
         cache,
+        response_format,
     })
 }
 

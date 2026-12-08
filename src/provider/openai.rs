@@ -18,7 +18,8 @@ use super::sse::SseDecoder;
 use super::stream::{ToolIndexer, error_for_status, retry_after, spawn_stream, transport_error};
 use super::{
     Credentials, EventStream, FinishReason, NormMessage, NormalizedRequest, NormalizedResponse,
-    Provider, ProviderError, StreamEvent, ToolCall, ToolCallDelta, ToolChoice, Usage,
+    Provider, ProviderError, ResponseFormat, StreamEvent, ToolCall, ToolCallDelta, ToolChoice,
+    Usage,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com";
@@ -214,6 +215,25 @@ fn request_body(req: &NormalizedRequest, stream: bool) -> Value {
             }
             if let Some(p) = req.parallel_tool_calls {
                 obj.insert("parallel_tool_calls".into(), json!(p));
+            }
+        }
+        match &req.response_format {
+            None => {}
+            Some(ResponseFormat::JsonObject) => {
+                obj.insert("response_format".into(), json!({ "type": "json_object" }));
+            }
+            Some(ResponseFormat::JsonSchema {
+                name,
+                schema,
+                strict,
+            }) => {
+                obj.insert(
+                    "response_format".into(),
+                    json!({
+                        "type": "json_schema",
+                        "json_schema": { "name": name, "schema": schema, "strict": strict },
+                    }),
+                );
             }
         }
         if !is_reasoning_model(&req.model) {
@@ -633,6 +653,7 @@ mod tests {
             tools: Vec::new(),
             tool_choice: None,
             parallel_tool_calls: None,
+            response_format: None,
             cache: Default::default(),
         };
         let plain = request_body(&req("gpt-4o-mini"), true);
