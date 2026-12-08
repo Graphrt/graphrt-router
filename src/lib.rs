@@ -53,6 +53,15 @@ pub fn build_state(config: &Config) -> anyhow::Result<app::AppState> {
         .with(Arc::new(anthropic))
         .with(Arc::new(openai))
         .with(Arc::new(gemini));
+    if let Some(endpoint) = &config.azure_openai_endpoint {
+        let azure = OpenAiProvider::azure(
+            endpoint.clone(),
+            config.azure_openai_api_key.clone(),
+            config.azure_openai_api_version.clone(),
+        )
+        .context("could not build the azure openai client")?;
+        registry = registry.with(Arc::new(azure));
+    }
     if config.enable_mock_provider {
         registry = registry.with(Arc::new(MockProvider::new()));
     }

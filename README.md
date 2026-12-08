@@ -95,6 +95,8 @@ off (never use it on a public address).
 | `BILLING_SERVICE_TOKEN` | none | Bearer token for the billing service. Required with `BILLING_URL` |
 | `ROUTER_HOLD_TTL_SECS` | 900 | How long an unsettled hold lives. Must be longer than `ROUTER_MAX_STREAM_SECS` |
 | `OPENAI_API_KEY` | none | The router's own OpenAI key. `OPENAI_BASE_URL` (default `https://api.openai.com`) |
+| `AZURE_OPENAI_ENDPOINT` | none | Address of an Azure OpenAI resource (`https://<resource>.cognitiveservices.azure.com`). Setting it adds the `azure` provider (Chat Completions, tool calls and streaming included). Its models are named `azure/<deployment>`, for example `azure/gpt-5.4-nano`, and the routing config lists them with `"provider": "azure"` |
+| `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_API_VERSION` | none, `2025-04-01-preview` | The resource key (sent as `api-key`) and the `api-version` of the calls |
 | `GEMINI_API_KEY` | none | The router's own Gemini key, from a paid project. `GEMINI_BASE_URL` (default `https://generativelanguage.googleapis.com`) |
 | `ROUTER_BREAKER_FAILURES` | 5 | Failed calls in a row that pause a provider |
 | `ROUTER_BREAKER_WINDOW_SECS` | 30 | The failures have to fall inside this long a stretch |
