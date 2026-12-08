@@ -467,7 +467,23 @@ async fn error_from_response(res: reqwest::Response) -> ProviderError {
         .get("retry-after")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<u64>().ok());
+    let provider_request_id = res
+        .headers()
+        .get("request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|v| v.chars().take(64).collect::<String>());
     let body: Value = res.json().await.unwrap_or(Value::Null);
+    // Facts only: the status, Anthropic's error type and its request id (to ask them about it).
+    // Not the message, which can quote the request.
+    tracing::warn!(
+        target: "graphrt_router::provider",
+        provider = "anthropic",
+        status = status.as_u16(),
+        error_type = body["error"]["type"].as_str().unwrap_or("unknown"),
+        retry_after_secs = retry_after,
+        provider_request_id = provider_request_id.as_deref(),
+        "provider answered with an error"
+    );
     let message = body["error"]["message"]
         .as_str()
         .unwrap_or("the provider rejected the request")
@@ -735,20 +751,31 @@ fn translate(
             }
             Ok(out)
         }
-        "error" => match value["error"]["type"].as_str() {
-            Some("overloaded_error" | "api_error") => Err(ProviderError::Unavailable("upstream")),
-            Some("rate_limit_error") => Err(ProviderError::RateLimited {
-                retry_after_secs: None,
-            }),
-            Some("authentication_error" | "permission_error") => Err(ProviderError::Auth),
-            _ => Err(ProviderError::Rejected {
-                status: 400,
-                message: value["error"]["message"]
-                    .as_str()
-                    .unwrap_or("the provider rejected the request")
-                    .to_owned(),
-            }),
-        },
+        "error" => {
+            let kind = value["error"]["type"].as_str();
+            tracing::warn!(
+                target: "graphrt_router::provider",
+                provider = "anthropic",
+                error_type = kind.unwrap_or("unknown"),
+                "provider sent an error event in the stream"
+            );
+            match kind {
+                Some("overloaded_error" | "api_error") => {
+                    Err(ProviderError::Unavailable("upstream"))
+                }
+                Some("rate_limit_error") => Err(ProviderError::RateLimited {
+                    retry_after_secs: None,
+                }),
+                Some("authentication_error" | "permission_error") => Err(ProviderError::Auth),
+                _ => Err(ProviderError::Rejected {
+                    status: 400,
+                    message: value["error"]["message"]
+                        .as_str()
+                        .unwrap_or("the provider rejected the request")
+                        .to_owned(),
+                }),
+            }
+        }
         _ => Ok(Vec::new()),
     }
 }
