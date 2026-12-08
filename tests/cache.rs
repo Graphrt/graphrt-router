@@ -256,3 +256,153 @@ async fn cache_tokens_reach_the_client_and_the_meter() {
         }
     );
 }
+
+// ---------------------------------------------------------------- the conversation
+
+/// The messages as the provider sees them, with `cache_control` removed and a text given as a
+/// string written as one text block, so two calls can be compared byte for byte.
+fn plain_messages(sent: &Value) -> Vec<Value> {
+    sent["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| {
+            let mut m = m.clone();
+            if let Some(text) = m["content"].as_str().map(str::to_owned) {
+                m["content"] = json!([{"type": "text", "text": text}]);
+            }
+            for b in m["content"].as_array_mut().unwrap() {
+                b.as_object_mut().unwrap().remove("cache_control");
+            }
+            m
+        })
+        .collect()
+}
+
+/// Indices of the messages that carry a breakpoint.
+fn marked_messages(sent: &Value) -> Vec<usize> {
+    sent["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| {
+            m["content"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(marked))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+fn turns(n: usize) -> Vec<Value> {
+    // user, assistant, user, ... ending on a user message; `n` is the number of messages.
+    (0..n)
+        .map(|i| {
+            if i % 2 == 0 {
+                json!({"role": "user", "content": format!("pertanyaan {i}")})
+            } else {
+                json!({"role": "assistant", "content": format!("jawaban {i}")})
+            }
+        })
+        .collect()
+}
+
+async fn sent_for(conversations: Vec<Vec<Value>>, system: &str) -> Vec<Value> {
+    let (url, fake) = start_fake(Answer::Json(reply(0, 0))).await;
+    let router = router_for(&url, Some("sk"));
+    for mut messages in conversations {
+        messages.insert(0, json!({"role": "system", "content": system}));
+        let r = send(&router, post(&claude(json!({ "messages": messages })), &[])).await;
+        assert_eq!(r.status, 200, "{}", r.body);
+    }
+    let seen = fake.seen.lock().unwrap();
+    seen.iter().map(|(_, b)| b.clone()).collect()
+}
+
+#[tokio::test]
+async fn a_growing_conversation_marks_the_last_message_and_the_one_the_last_call_marked() {
+    let sent = sent_for(vec![turns(1), turns(3), turns(5), turns(7)], &long_text()).await;
+    // First call: one message, only the system prompt is marked.
+    assert!(marked_messages(&sent[0]).is_empty());
+    assert!(sent[0]["system"].is_array());
+    // From the second call on: the last message and the user message of the turn before.
+    assert_eq!(marked_messages(&sent[1]), vec![0, 2]);
+    assert_eq!(marked_messages(&sent[2]), vec![2, 4]);
+    assert_eq!(marked_messages(&sent[3]), vec![4, 6]);
+    // The earlier mark of a call is exactly where the call before put its last mark.
+    for pair in sent.windows(2).skip(1) {
+        let earlier = *marked_messages(&pair[0]).last().unwrap();
+        assert_eq!(marked_messages(&pair[1])[0], earlier);
+    }
+    // Tools, system and two messages: never more than 4.
+    for body in &sent {
+        let count = marked_messages(body).len()
+            + usize::from(body["system"][0]["cache_control"].is_object());
+        assert!(count <= 4);
+    }
+}
+
+#[tokio::test]
+async fn each_call_starts_with_the_bytes_of_the_call_before() {
+    let sent = sent_for(vec![turns(3), turns(5), turns(7)], &long_text()).await;
+    for pair in sent.windows(2) {
+        assert_eq!(pair[0]["system"], pair[1]["system"], "system must not move");
+        assert_eq!(pair[0]["model"], pair[1]["model"]);
+        let (a, b) = (plain_messages(&pair[0]), plain_messages(&pair[1]));
+        assert_eq!(a[..], b[..a.len()], "the older messages are the same bytes");
+        let (a, b) = (
+            serde_json::to_string(&a).unwrap(),
+            serde_json::to_string(&b).unwrap(),
+        );
+        assert!(
+            b.starts_with(a.trim_end_matches(']')),
+            "a byte prefix of the next call"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_tool_loop_is_cached_turn_after_turn_with_the_same_bytes() {
+    let call = |n: usize| {
+        json!({"role": "assistant", "content": null, "tool_calls": [
+            {"id": format!("c{n}"), "type": "function",
+             "function": {"name": "a", "arguments": format!("{{\"z\": {n}, \"a\": \"x\"}}")}}]})
+    };
+    let result = |n: usize| json!({"role": "tool", "tool_call_id": format!("c{n}"), "content": format!("hasil {n}")});
+    let mut first = vec![
+        json!({"role": "user", "content": "kerjakan"}),
+        call(1),
+        result(1),
+    ];
+    let mut second = first.clone();
+    second.extend([call(2), result(2)]);
+    let sent = sent_for(vec![std::mem::take(&mut first), second], &long_text()).await;
+    assert_eq!(marked_messages(&sent[0]), vec![0, 2]);
+    assert_eq!(marked_messages(&sent[1]), vec![2, 4]);
+    let last = &sent[1]["messages"][4]["content"][0];
+    assert_eq!(last["type"], "tool_result");
+    assert!(marked(last));
+    let (a, b) = (plain_messages(&sent[0]), plain_messages(&sent[1]));
+    assert_eq!(a[..], b[..a.len()]);
+}
+
+#[tokio::test]
+async fn a_short_conversation_is_not_marked() {
+    let sent = sent_for(vec![turns(5)], "be brief").await;
+    assert!(marked_messages(&sent[0]).is_empty());
+    assert_eq!(sent[0]["system"], "be brief");
+}
+
+#[tokio::test]
+async fn a_client_that_marked_something_gets_no_rolling_breakpoint() {
+    let mut messages = turns(5);
+    messages[0] = json!({"role": "user", "content": [
+        {"type": "text", "text": "dokumen", "cache_control": {"type": "ephemeral"}}]});
+    let sent = sent_for(vec![messages], &long_text()).await;
+    assert_eq!(marked_messages(&sent[0]), vec![0]);
+    assert!(
+        sent[0]["system"].is_string(),
+        "the client chose its own marks, so none are added"
+    );
+}
