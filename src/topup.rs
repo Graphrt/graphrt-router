@@ -234,7 +234,7 @@ pub(crate) async fn create(
             // does not exist would show.
             let role = who.role_in(team).ok_or_else(team_not_found)?;
             if role < TeamRole::Owner {
-                tracing::warn!(account = %who.account_id, %team, "top up of a team wallet refused: not the owner");
+                tracing::warn!(account = %crate::log::loggable_id(&who.account_id), %team, "top up of a team wallet refused: not the owner");
                 return Err(owner_required());
             }
             (TopupWallet::Team(team.to_owned()), Some(role))

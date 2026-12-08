@@ -2,9 +2,21 @@
 //! outcome. No message text, no answer text, no keys. Request types print sizes in `Debug`,
 //! so nothing else in the crate can leak text by accident either.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use crate::provider::Usage;
+
+/// What an owner or actor id looks like in a log line. Ids are opaque (`acct_...`), but a
+/// caller with a service token chooses them, and one may send an email address. An email
+/// is personal data, so it never reaches the log: it is replaced, the rest passes as it is.
+pub fn loggable_id(id: &str) -> Cow<'_, str> {
+    if id.contains('@') {
+        Cow::Borrowed("[email-redacted]")
+    } else {
+        Cow::Borrowed(id)
+    }
+}
 
 /// How a routed request was decided. Codes and numbers only.
 #[derive(Debug, Clone)]
@@ -59,8 +71,8 @@ impl RequestLog<'_> {
             request_id = self.request_id,
             provider = self.provider,
             model = self.model,
-            owner = self.owner,
-            actor = self.actor,
+            owner = self.owner.map(loggable_id).as_deref(),
+            actor = self.actor.map(loggable_id).as_deref(),
             stream = self.stream,
             byok = self.byok,
             outcome = self.outcome,
@@ -89,5 +101,18 @@ impl RequestLog<'_> {
             passed_over = self.route.and_then(|r| r.passed_over.as_deref()),
             "request done"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::loggable_id;
+
+    #[test]
+    fn an_email_is_never_logged_and_an_opaque_id_is() {
+        assert_eq!(loggable_id("acct_01H"), "acct_01H");
+        assert_eq!(loggable_id("ws_team-1"), "ws_team-1");
+        assert_eq!(loggable_id("orang@kantor.co.id"), "[email-redacted]");
+        assert_eq!(loggable_id("a@b"), "[email-redacted]");
     }
 }
