@@ -165,6 +165,11 @@ pub struct NormalizedRequest {
     pub cache: CacheHints,
     /// The JSON answer the client asked for. Each provider passes it on in its own way.
     pub response_format: Option<ResponseFormat>,
+    /// A hint for repeatable answers. OpenAI, Azure and Gemini take it; Claude has no seed.
+    pub seed: Option<i64>,
+    /// `none`, `minimal`, `low`, `medium` or `high`. Only OpenAI reasoning models take it; every
+    /// other model answers as it would without it.
+    pub reasoning_effort: Option<String>,
 }
 
 /// `response_format` of the request: any JSON object, or JSON that follows a schema.

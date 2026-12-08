@@ -217,6 +217,13 @@ fn request_body(req: &NormalizedRequest, stream: bool) -> Value {
                 obj.insert("parallel_tool_calls".into(), json!(p));
             }
         }
+        if let Some(seed) = req.seed {
+            obj.insert("seed".into(), json!(seed));
+        }
+        // Only the reasoning models know the field; the others would answer 400.
+        if let (Some(effort), true) = (&req.reasoning_effort, is_reasoning_model(&req.model)) {
+            obj.insert("reasoning_effort".into(), json!(effort));
+        }
         match &req.response_format {
             None => {}
             Some(ResponseFormat::JsonObject) => {
@@ -653,6 +660,8 @@ mod tests {
             tools: Vec::new(),
             tool_choice: None,
             parallel_tool_calls: None,
+            seed: None,
+            reasoning_effort: None,
             response_format: None,
             cache: Default::default(),
         };
