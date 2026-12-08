@@ -153,9 +153,11 @@ accepted, confirms that one call and **never** opens an allowance). The limits:
 - It lasts `ROUTER_CONFIRM_RUN_TTL_SECS` (1800) from the confirmation. It is not renewed.
 - It has a total, `ROUTER_CONFIRM_RUN_CAP_PCT` (50) percent of the balance at the confirmation. The
   confirmed call counts, a covered call counts as its hold while it runs and as what it was charged
-  once it settles (as its hold if billing does not say). A call that no longer fits is asked again
-  (`run_confirm_ended: exhausted`); so is one after the time is over (`expired`). Confirming again opens
-  a new allowance.
+  once it settles (as its hold if billing does not say). A call starts while the run is under its
+  total; the call that crosses the total is covered too, because a hold is a worst case that can be
+  several times the real charge and a hold bigger than what is left must not end the run. So a run can go
+  over its total by at most one call. The next call is asked again (`run_confirm_ended: exhausted`); so is
+  one after the time is over (`expired`). Confirming again opens a new allowance.
 - It does not lift any other limit: every call still has its own hold, and billing refuses a hold the
   balance cannot cover (`insufficient_credit`), so a run cannot take the balance below zero. The
   trial limit and the member cap apply as before.

@@ -29,9 +29,12 @@
 //! - lives `ROUTER_CONFIRM_RUN_TTL_SECS` (1800) from the confirmation, and is not renewed;
 //! - has a total: `ROUTER_CONFIRM_RUN_CAP_PCT` (50) percent of the balance at the moment of the
 //!   confirmation. Holds are counted against it while a call is open and the real charge once it
-//!   settles; a call that does not fit in what is left is asked again like a first one. It never
-//!   widens what the wallet allows: every call still has its own hold, and billing refuses a hold
-//!   the balance cannot cover, so the balance cannot go negative;
+//!   settles. A call starts while the run is under its total; the call that crosses it is covered
+//!   too (its hold is a worst case, often several times the real charge, and a hold bigger than
+//!   what is left must not end the run), and the next one is asked again like a first one. So a
+//!   run can go over its total by at most one call. It never widens what the wallet allows:
+//!   every call still has its own hold, and billing refuses a hold the balance cannot cover, so
+//!   the balance cannot go negative;
 //! - is remembered in this process only. Another router task has no allowance and asks again,
 //!   which is the safe direction.
 //!
@@ -239,10 +242,11 @@ impl Confirmer {
             runs.remove(&key);
             return Err(Some(RunRefusal::Expired));
         }
-        let fits = a
-            .spent
-            .checked_add(held)
-            .is_some_and(|total| held >= 0 && total <= a.cap);
+        // The run may start a call while it is still under its total. The call that crosses the
+        // total is covered too: its hold is the worst case, often several times what it really
+        // costs, and a hold bigger than what is left must not end the run (a wallet of 64 with
+        // calls that hold 29 and cost 8 asked at every call). The next call is asked.
+        let fits = held >= 0 && a.spent < a.cap && a.spent.checked_add(held).is_some();
         if !fits {
             return Err(Some(RunRefusal::Exhausted));
         }
@@ -604,24 +608,26 @@ mod tests {
     fn the_total_counts_holds_then_what_was_charged_and_gives_back_a_release() {
         let c = runs(60_000, 50);
         let key = RunKey::new(&who("alice"), "run-1");
-        // 50 of 100; the confirmed call holds 30.
+        // 50 of 100; the confirmed call holds 30, so 30 is spent: still under the total.
         let first = c.open_run(key, 100, 30).expect("opens");
-        assert_eq!(
-            c.cover_run(key, 30).err(),
-            Some(Some(RunRefusal::Exhausted))
-        );
-        // It was charged 5, not 30: room again.
+        let crossing = c
+            .cover_run(key, 30)
+            .expect("starts under the total, may cross it");
+        // 60 spent: the total is passed, the next call is asked.
+        assert_eq!(c.cover_run(key, 1).err(), Some(Some(RunRefusal::Exhausted)));
+        // The crossing call was released: its hold is given back, room again.
+        c.release_run(&crossing);
+        // The first was charged 5, not 30: more room.
         c.settle_run(&first, Some(5));
         let second = c.cover_run(key, 30).expect("fits after settling");
         // A call that was released gives its hold back.
         c.release_run(&second);
         let third = c.cover_run(key, 30).expect("fits after a release");
-        // Billing said nothing about the charge: the hold keeps counting.
+        // Billing said nothing about the charge: the hold keeps counting (5 + 30 = 35, under
+        // 50, so one more call starts; 65 is over).
         c.settle_run(&third, None);
-        assert_eq!(
-            c.cover_run(key, 30).err(),
-            Some(Some(RunRefusal::Exhausted))
-        );
+        c.cover_run(key, 30).expect("35 is under the total");
+        assert_eq!(c.cover_run(key, 1).err(), Some(Some(RunRefusal::Exhausted)));
         // A negative hold is nonsense, never a way to make room.
         assert!(c.cover_run(key, -10).is_err());
     }
@@ -639,9 +645,31 @@ mod tests {
         let old2 = c.open_run(key, 100, 30).expect("opens");
         let new = c.open_run(key, 100, 10).expect("replaces");
         c.settle_run(&old2, Some(0));
-        assert!(c.cover_run(key, 90).is_ok(), "10 spent, 90 left");
-        assert!(c.cover_run(key, 1).is_err(), "and then none");
+        assert!(
+            c.cover_run(key, 90).is_ok(),
+            "10 spent, under the total of 100"
+        );
+        assert!(c.cover_run(key, 1).is_err(), "100 spent: no more");
         let _ = (old, new);
+    }
+
+    #[test]
+    fn a_hold_bigger_than_what_is_left_does_not_end_the_run_while_the_run_is_under_its_total() {
+        // The round 17 numbers, in thousands: a wallet of 64, a total of 50 percent (32), calls
+        // that hold 29 and are charged 8. A strict fit (8 + 29 > 32) asked at every call.
+        let c = runs(60_000, 50);
+        let key = RunKey::new(&who("alice"), "run-1");
+        let first = c.open_run(key, 64_000, 29_000).expect("opens");
+        c.settle_run(&first, Some(8_000));
+        let mut covered = 0;
+        while let Ok(call) = c.cover_run(key, 29_000) {
+            c.settle_run(&call, Some(8_000));
+            covered += 1;
+            assert!(covered < 20, "the total never stopped the run");
+        }
+        // 8, 16, 24 are under 32, so three calls start; at 32 the run is asked again.
+        assert_eq!(covered, 3);
+        assert_eq!(c.cover_run(key, 1).err(), Some(Some(RunRefusal::Exhausted)));
     }
 
     #[test]
