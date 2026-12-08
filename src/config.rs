@@ -401,8 +401,15 @@ impl Config {
         let billing = match get("BILLING_URL").filter(|u| !u.trim().is_empty()) {
             None => None,
             Some(url) => {
+                // A comma separated list presents its first token: while a token is rotated the
+                // parameter reads "new,old" (billing accepts both, the router uses the first).
                 let service_token = get("BILLING_SERVICE_TOKEN")
-                    .filter(|t| !t.trim().is_empty())
+                    .and_then(|list| {
+                        list.split(',')
+                            .map(str::trim)
+                            .find(|t| !t.is_empty())
+                            .map(str::to_owned)
+                    })
                     .ok_or(ConfigError::Invalid {
                         name: "BILLING_SERVICE_TOKEN",
                         reason: "required when BILLING_URL is set".into(),
@@ -644,6 +651,14 @@ mod tests {
         let cfg = Config::from_lookup(lookup(&ok)).expect("config parses");
         assert_eq!(cfg.billing.as_ref().map(|b| b.hold_ttl_secs), Some(900));
         assert!(!format!("{cfg:?}").contains("svc"));
+        // A rotation list presents its first token.
+        let mut rotating = base.to_vec();
+        rotating.push(("BILLING_SERVICE_TOKEN", " new-tok , old-tok"));
+        let cfg = Config::from_lookup(lookup(&rotating)).expect("config parses");
+        assert_eq!(
+            cfg.billing.as_ref().map(|b| b.service_token.as_str()),
+            Some("new-tok")
+        );
         let mut short = ok.clone();
         short.push(("ROUTER_HOLD_TTL_SECS", "600"));
         assert!(matches!(
