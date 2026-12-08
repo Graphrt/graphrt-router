@@ -436,7 +436,9 @@ fn account_principal(
     who: &crate::auth::Identity,
     meter_charges: bool,
 ) -> Result<Option<Principal>, ApiError> {
-    let team = header_str(headers, HEADER_TEAM);
+    // A token scoped to one team (`ws`) spends that team's credit and nothing else, the same
+    // rule the wallet and top up apply.
+    let team = crate::wallet::account_team(who, headers)?;
     let user = header_str(headers, HEADER_USER);
     if user.is_some_and(|u| u != who.account_id) {
         return Err(ApiError::new(

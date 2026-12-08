@@ -72,7 +72,7 @@ fn bad_id(v: &str) -> bool {
 
 /// The team an account caller asks about: the scope of its token, or the header. Both
 /// naming different teams is a mistake, not a guess.
-fn account_team<'a>(
+pub(crate) fn account_team<'a>(
     who: &'a Identity,
     headers: &'a HeaderMap,
 ) -> Result<Option<&'a str>, ApiError> {
