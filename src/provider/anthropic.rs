@@ -21,6 +21,8 @@ pub struct AnthropicProvider {
     http: Client,
     base_url: String,
     api_key: Option<String>,
+    /// Sent as `anthropic-workspace-id` when set. A key that is not tied to one workspace needs it.
+    workspace_id: Option<String>,
 }
 
 impl AnthropicProvider {
@@ -36,7 +38,16 @@ impl AnthropicProvider {
             http,
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             api_key,
+            workspace_id: None,
         })
+    }
+
+    /// The workspace every call is made in (header `anthropic-workspace-id`). Not sent with a
+    /// key the caller brought (`x-graphrt-provider-key`): that key has its own workspace.
+    #[must_use]
+    pub fn with_workspace(mut self, workspace_id: Option<String>) -> Self {
+        self.workspace_id = workspace_id.filter(|w| !w.trim().is_empty());
+        self
     }
 
     fn key<'a>(&'a self, creds: &'a Credentials) -> Result<&'a str, ProviderError> {
@@ -61,6 +72,9 @@ impl AnthropicProvider {
             .header("x-api-key", key)
             .header("anthropic-version", ANTHROPIC_VERSION)
             .json(&body);
+        if let (Some(workspace), None) = (&self.workspace_id, &creds.api_key) {
+            builder = builder.header("anthropic-workspace-id", workspace);
+        }
         if !stream {
             builder = builder.timeout(Duration::from_secs(300));
         }
@@ -198,6 +212,15 @@ async fn error_from_response(res: reqwest::Response) -> ProviderError {
         .as_str()
         .unwrap_or("the provider rejected the request")
         .to_owned();
+    // Credit used up: Anthropic answers 400 `invalid_request_error` ("Your credit balance is too low
+    // to access the Anthropic API"), and a billing 402 is treated the same. That is our account,
+    // not the caller's request, so the next provider of the tier is tried (the breaker pauses this
+    // one after a few of them) instead of the 400 going to the client.
+    if status.as_u16() == 402
+        || (status == StatusCode::BAD_REQUEST && is_credit_exhausted(&message))
+    {
+        return ProviderError::Unavailable("billing");
+    }
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ProviderError::Auth,
         StatusCode::TOO_MANY_REQUESTS => ProviderError::RateLimited {
@@ -209,6 +232,12 @@ async fn error_from_response(res: reqwest::Response) -> ProviderError {
             message,
         },
     }
+}
+
+/// The wording Anthropic uses when the account has no credit left or is over a spend limit.
+fn is_credit_exhausted(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    m.contains("credit balance") || m.contains("billing") || m.contains("spend limit")
 }
 
 #[derive(Debug, Default, Deserialize)]

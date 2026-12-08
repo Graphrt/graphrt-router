@@ -21,6 +21,12 @@ pub struct RouteInfo {
     pub config_version: u64,
     /// Tokens the hosted scorer was sent.
     pub scorer_input_tokens: u64,
+    /// What the scorer said: one number per tier (bigger fits better) and how sure it was, 0 to 1.
+    /// Numbers only, never text. Zero for a replayed decision.
+    pub weight_lite: f64,
+    pub weight_standard: f64,
+    pub weight_pro: f64,
+    pub confidence: f64,
     /// How far down the tier's list the answer came from. 0 is the first choice.
     pub fallback_hops: usize,
     /// Why the providers before the one that answered were passed over, comma separated.
@@ -72,6 +78,10 @@ impl RequestLog<'_> {
             escalation = self.route.and_then(|r| r.escalation),
             routing_version = self.route.map(|r| r.config_version),
             scorer_input_tokens = self.route.map(|r| r.scorer_input_tokens),
+            weight_lite = self.route.map(|r| r.weight_lite),
+            weight_standard = self.route.map(|r| r.weight_standard),
+            weight_pro = self.route.map(|r| r.weight_pro),
+            score_confidence = self.route.map(|r| r.confidence),
             fallback_hops = self.route.map(|r| r.fallback_hops),
             passed_over = self.route.and_then(|r| r.passed_over.as_deref()),
             "request done"

@@ -37,7 +37,8 @@ pub fn build_state(config: &Config) -> anyhow::Result<app::AppState> {
         config.anthropic_base_url.clone(),
         config.anthropic_api_key.clone(),
     )
-    .context("could not build the anthropic client")?;
+    .context("could not build the anthropic client")?
+    .with_workspace(config.anthropic_workspace_id.clone());
     let openai = OpenAiProvider::new(
         config.openai_base_url.clone(),
         config.openai_api_key.clone(),

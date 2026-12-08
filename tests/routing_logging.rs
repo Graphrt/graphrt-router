@@ -87,6 +87,10 @@ async fn a_scorer_failure_is_logged_by_cause_and_the_prompt_is_not() {
     assert!(logs.contains("tier=\"pro\""), "{logs}");
     assert!(logs.contains("scored_by=\"jev\""), "{logs}");
     assert!(logs.contains("scorer_input_tokens=120"), "{logs}");
+    // The raw score of the scorer is logged as numbers: one per tier and the confidence.
+    assert!(logs.contains("weight_pro=1.0"), "{logs}");
+    assert!(logs.contains("weight_lite=0.0"), "{logs}");
+    assert!(logs.contains("score_confidence=0.9"), "{logs}");
     for secret in [PROMPT, SYSTEM, common::jev_fake::JEV_KEY, TOKEN] {
         assert!(!logs.contains(secret), "log leaked {secret}:\n{logs}");
     }

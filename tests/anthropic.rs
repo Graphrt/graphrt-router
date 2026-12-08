@@ -260,3 +260,80 @@ async fn usage_type_is_exposed_for_other_adapters() {
         15
     );
 }
+
+#[tokio::test]
+async fn the_workspace_header_goes_with_the_routers_own_key_only() {
+    use graphrt_router::meter::NoopMeter;
+    use graphrt_router::provider::Registry;
+    use graphrt_router::provider::anthropic::AnthropicProvider;
+    use std::sync::Arc;
+
+    let (url, fake) = start_fake(Answer::Json(message_reply())).await;
+    let provider = AnthropicProvider::new(&url, Some("sk-configured".into()))
+        .unwrap()
+        .with_workspace(Some("wrkspc_test".into()));
+    let router = router_with(
+        Registry::new().with(Arc::new(provider)),
+        Arc::new(NoopMeter),
+        &config(&[]),
+    );
+    let r = send(&router, post(&claude(json!({})), &[])).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    // A key the caller brought belongs to the caller's own workspace: no header there.
+    let r = send(
+        &router,
+        post(&claude(json!({})), &[("x-graphrt-provider-key", "sk-mine")]),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let seen = fake.seen.lock().unwrap();
+    assert_eq!(seen[0].0["anthropic-workspace-id"], "wrkspc_test");
+    assert!(seen[1].0.get("anthropic-workspace-id").is_none());
+}
+
+#[tokio::test]
+async fn no_workspace_header_when_none_is_configured() {
+    let (url, fake) = start_fake(Answer::Json(message_reply())).await;
+    let router = router_for(&url, Some("sk"));
+    send(&router, post(&claude(json!({})), &[])).await;
+    assert!(
+        fake.seen.lock().unwrap()[0]
+            .0
+            .get("anthropic-workspace-id")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn used_up_credit_is_an_unavailable_provider_so_the_tier_can_move_on() {
+    // Anthropic answers 400 with the credit message; a billing 402 is the same thing. Neither
+    // is the caller's fault, so neither is a 400 to the client.
+    for (upstream, message) in [
+        (
+            400,
+            "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing",
+        ),
+        (402, "payment required"),
+        (400, "You have reached your workspace spend limit"),
+    ] {
+        let (url, _) = start_fake(Answer::Status(
+            upstream,
+            json!({"type": "error", "error": {"type": "invalid_request_error", "message": message}}),
+            None,
+        ))
+        .await;
+        let router = router_for(&url, Some("sk"));
+        let r = send(&router, post(&claude(json!({})), &[])).await;
+        assert_eq!(r.status, 502, "{upstream} {message}: {}", r.body);
+        assert_eq!(r.json()["error"]["code"], "provider_unavailable");
+    }
+    // An ordinary 400 still goes back as the caller's own error.
+    let (url, _) = start_fake(Answer::Status(
+        400,
+        json!({"type": "error", "error": {"type": "invalid_request_error", "message": "messages: field required"}}),
+        None,
+    ))
+    .await;
+    let r = send(&router_for(&url, Some("sk")), post(&claude(json!({})), &[])).await;
+    assert_eq!(r.json()["error"]["code"], "provider_rejected");
+}
