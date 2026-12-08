@@ -89,6 +89,21 @@ word of the top up endpoints only; the model calls keep their more specific word
 | `stream_timeout`, `stream_truncated` | 504, 502 | A stream ran too long or ended early (sent as an error event) |
 | `internal_error` | 500 | A bug on our side |
 
+## When a stream breaks halfway: what you pay
+
+Short version: **you pay for the part of the answer that was delivered, and nothing for the rest.**
+
+- If the provider fails **before the first token**, nothing is charged and the request is released. You can send it again.
+- If the stream breaks **after** the first token (`stream_truncated`, `stream_timeout`, or a provider error in the middle),
+  the part you already received is charged at the normal price. The router does not retry on another provider
+  at that point, because that would repeat text you already have. The rest of the hold is released.
+- If **you** close the connection, the same applies: what was produced up to then is charged.
+- If the provider did not report its usage for a broken stream, the router counts the delivered text itself. The
+  usage record then ends in `+estimated` (for example `partial+estimated`).
+- There is no automatic credit back for a broken stream. This is the policy during the closed beta and may be
+  reviewed after it. If a broken answer cost you something that looks wrong, write to support with the
+  `x-request-id` of the call.
+
 ## Confirming an expensive request
 
 **The token is also at the end of `error.message`**, for clients that only keep the message text:
