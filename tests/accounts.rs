@@ -37,6 +37,13 @@ impl FakeCollab {
         self.answers.lock().unwrap().insert(token.into(), Ok(who));
     }
 
+    fn scoped(&self, token: &str, account: &str, roles: &[(&str, TeamRole)], scope: &str) {
+        self.person(token, account, roles);
+        if let Some(Ok(who)) = self.answers.lock().unwrap().get_mut(token) {
+            who.team_scope = Some(scope.to_owned());
+        }
+    }
+
     fn fail(&self, token: &str, err: AuthError) {
         self.answers.lock().unwrap().insert(token.into(), Err(err));
     }
@@ -374,4 +381,75 @@ async fn health_check_is_open_and_not_limited() {
             .unwrap();
         assert_eq!(send(&rig.router, req).await.status, StatusCode::OK);
     }
+}
+
+#[tokio::test]
+async fn a_scoped_token_spends_its_scope_team_not_the_personal_wallet() {
+    let rig = rig(&[]);
+    rig.collab.scoped(
+        "scoped",
+        "acct_op",
+        &[("ws_a", TeamRole::Operator), ("ws_b", TeamRole::Operator)],
+        "ws_a",
+    );
+
+    // No header: the team of the scope, never the personal wallet.
+    let r = send(&rig.router, chat(Some("scoped"), &[])).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(
+        reserved_owner(&rig),
+        Some(("team".into(), "ws_a".into(), "acct_op".into()))
+    );
+
+    // The header agreeing with the scope is fine.
+    let r = send(
+        &rig.router,
+        chat(Some("scoped"), &[("x-graphrt-team", "ws_a")]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+}
+
+#[tokio::test]
+async fn a_scoped_token_cannot_reach_another_team_or_the_personal_wallet() {
+    let rig = rig(&[]);
+    rig.collab.scoped(
+        "scoped",
+        "acct_op",
+        &[("ws_a", TeamRole::Operator), ("ws_b", TeamRole::Operator)],
+        "ws_a",
+    );
+
+    // The account is an operator of ws_b too, but this token is scoped to ws_a.
+    let r = send(
+        &rig.router,
+        chat(Some("scoped"), &[("x-graphrt-team", "ws_b")]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.json()["error"]["code"], "ambiguous_team");
+
+    // Naming the personal wallet does not get around it.
+    let r = send(
+        &rig.router,
+        chat(Some("scoped"), &[("x-graphrt-user", "acct_op")]),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert_eq!(r.json()["error"]["code"], "ambiguous_owner");
+
+    assert!(rig.meter.events().is_empty(), "nothing was reserved");
+}
+
+#[tokio::test]
+async fn a_scoped_token_of_a_viewer_or_a_stranger_is_refused() {
+    let rig = rig(&[]);
+    rig.collab
+        .scoped("view", "acct_v", &[("ws_a", TeamRole::Viewer)], "ws_a");
+    rig.collab.scoped("out", "acct_o", &[], "ws_a");
+    let r = send(&rig.router, chat(Some("view"), &[])).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = send(&rig.router, chat(Some("out"), &[])).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert!(rig.meter.events().is_empty());
 }
