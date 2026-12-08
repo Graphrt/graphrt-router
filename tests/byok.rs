@@ -253,7 +253,11 @@ async fn a_routed_request_uses_the_persons_key_and_takes_no_credit() {
     assert_eq!(hold_calls(&r), 0, "no hold, no token credit");
     let used = r.billing.wait_for_byok_usage(1).await;
     assert_eq!(used.len(), 1);
-    assert_eq!(used[0].0, "byok:req-1");
+    assert!(
+        used[0].0.starts_with("byok:req_"),
+        "the report key is made by the router, not the client's: {}",
+        used[0].0
+    );
     let u = &used[0].1;
     assert_eq!(u["account_id"], "acct_alice");
     assert_eq!(

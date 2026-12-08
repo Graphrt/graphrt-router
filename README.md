@@ -141,7 +141,7 @@ signs the token, not the API shape:
 | `x-graphrt-provider-key` | Bring your own provider key. The request is **not charged** and needs no owner. The key is used for this call only and never logged |
 | `x-graphrt-confirm: <confirm_token>` | Go ahead with an expensive request: the token from the 402 `confirm_required` (below). The old `true` still works unless tokens are required |
 | `x-graphrt-task` | Optional hint for routing (`extract`, `summarize`, `analyze`...). Only read when the model is `graphrt-auto` |
-| `idempotency-key` | Optional. The router uses it as the request id, so a retry reuses the same billing keys. Otherwise a fresh id is made. Returned as `x-request-id` |
+| `idempotency-key` | Optional. It only makes a retry get the same routing tier (`graphrt-auto`). It is never the request id or a billing key: every request gets a fresh id of its own, returned as `x-request-id`, and every request is charged for its own answer |
 
 With `NoopMeter` no owner is needed. With a charging meter a request without an owner is a 400.
 
@@ -257,9 +257,10 @@ With `BILLING_URL` set the router calls the billing service for every request th
 
 - Every call carries `Idempotency-Key`: `hold:<request id>`, `commit:<request id>`, `release:<request id>`.
   A call that fails on the network or with a 5xx is tried again (3 tries, 100 ms then 200 ms), and the
-  key makes a retry after a lost answer charge once. A client that retries a request with the same
-  `Idempotency-Key` header gets the same keys, so billing charges once for it too (the provider is
-  called again, that cost is ours).
+  key makes a retry after a lost answer charge once. The request id is always made by the router, never taken from the
+  client. A client that repeats an `Idempotency-Key` gets a new hold and a new charge each time, so a
+  fixed key cannot give free answers. If billing says a hold is no longer open (409 `hold_not_open`)
+  the request is refused before any provider is called.
 - If billing cannot be reached for the hold, the answer is 503 `billing_unavailable` and no provider
   is called. If it cannot be reached for the commit, the answer is still delivered, the failure is
   logged, and the hold expires on its own (a small loss we accept and watch).

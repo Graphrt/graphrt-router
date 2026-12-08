@@ -43,9 +43,9 @@ judges the answer.
 ## Retries with the same key
 
 A client that sends `Idempotency-Key` and retries gets the tier it got the first time: the router
-remembers it for an hour (up to 10,000 keys) and does not ask Jev again. Without this, a Jev that
-answered differently the second time would make a different hold under the same key, and billing
-would answer 409. A request with no key (the router makes its own id) is decided afresh.
+remembers it for an hour (up to 10,000 keys) and does not ask Jev again. The key is only used for
+this: it is never the request id or a billing key, so each retry is a new request with its own hold
+and its own charge. A request with no key is decided afresh.
 
 ## Limits that stay
 

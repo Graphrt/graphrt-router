@@ -408,12 +408,12 @@ fn valid_id(v: &str) -> bool {
     v.len() <= MAX_ID_LEN && v.bytes().all(|b| b.is_ascii_graphic())
 }
 
-/// The id every downstream call hangs off. A client that retries sends the same
-/// `Idempotency-Key`, so the meter sees the same keys again.
-fn request_id(headers: &HeaderMap) -> String {
-    header_str(headers, "idempotency-key")
-        .filter(|k| valid_id(k))
-        .map_or_else(|| format!("req_{}", Uuid::new_v4().simple()), str::to_owned)
+/// The id every downstream call hangs off (and the billing keys with it). It is always made
+/// here: a key the client picks must never become a billing key, or a client that repeats it
+/// (many SDKs send a fixed one) would replay a spent hold and get answers nobody pays for.
+/// The client's `Idempotency-Key` is only read where it cannot cost anything, see the planner.
+fn request_id() -> String {
+    format!("req_{}", Uuid::new_v4().simple())
 }
 
 /// Who is charged and who caused the request. A service names both in headers (it is
@@ -1046,7 +1046,7 @@ async fn chat_completions(
     ApiJson(req): ApiJson<ChatRequest>,
 ) -> Result<Response, ApiError> {
     let started = Instant::now();
-    let request_id = request_id(&headers);
+    let request_id = request_id();
     let stream = req.stream;
     let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
     let model = req.model.clone();

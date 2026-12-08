@@ -138,7 +138,7 @@ paths:
         - { name: x-graphrt-provider-key, in: header, schema: { type: string }, description: Your own provider key. The request is not charged. }
         - { name: x-graphrt-task, in: header, schema: { type: string, maxLength: 32 }, description: 'Task hint for routing, a lower case word such as extract, summarize or analyze. Only read when model is the routed model.' }
         - { name: x-graphrt-confirm, in: header, schema: { type: string }, description: 'The confirm_token of a 402 confirm_required, sent with the same request. Bound to the actor and the request, short lived, works once. The older value true is accepted unless the router requires tokens.' }
-        - { name: Idempotency-Key, in: header, schema: { type: string, maxLength: 128 }, description: Used as the request id }
+        - { name: Idempotency-Key, in: header, schema: { type: string, maxLength: 128 }, description: Only keeps the routing tier the same on a retry. Never the request id or a billing key; each request is charged on its own }
       requestBody:
         required: true
         content:
