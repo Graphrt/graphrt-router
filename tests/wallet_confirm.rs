@@ -712,8 +712,9 @@ async fn one_confirmation_covers_the_calls_of_the_run_that_fit_in_it() {
             first.headers.contains_key("x-graphrt-run-confirmed"),
             "the answer says the run is confirmed"
         );
-        // The cap is 100, a call holds 30 and is charged 10: the confirmed call and seven more
-        // fit (10 charged each, then 80 + 30 is over 100).
+        // The cap is 100, a call holds 30 and is charged 10: the confirmed call and nine more
+        // start (10 charged each, under 100 until 90 is spent; the one that starts at 90 crosses
+        // the cap, then 100 is spent and the next is asked).
         let mut covered = 0;
         loop {
             let r = send(&rig.router, chat(TOKEN, &h, &step(covered + 1))).await;
@@ -728,7 +729,7 @@ async fn one_confirmation_covers_the_calls_of_the_run_that_fit_in_it() {
             covered += 1;
             assert!(covered < 50, "the cap never stopped the run");
         }
-        assert_eq!(covered, 7, "{extra:?}");
+        assert_eq!(covered, 9, "{extra:?}");
         // A fresh confirmation opens the allowance again.
         let again = confirm_with_token(&rig, &h, &step(99)).await;
         assert_eq!(again.status, StatusCode::OK, "{}", again.body);
@@ -740,7 +741,7 @@ async fn one_confirmation_covers_the_calls_of_the_run_that_fit_in_it() {
 #[tokio::test]
 async fn holds_count_against_the_total_when_billing_does_not_say_what_it_charged() {
     // Charged is unknown, so each covered call keeps counting as its hold (30): the confirmed
-    // call and two more fit in 100.
+    // call and three more start under 100 (30, 60, 90 spent; the one at 90 crosses it).
     let rig = rig_with(
         TestMeter::with(30, 70),
         FakeBilling::unstarted(),
@@ -751,25 +752,56 @@ async fn holds_count_against_the_total_when_billing_does_not_say_what_it_charged
         confirm_with_token(&rig, &h, &step(0)).await.status,
         StatusCode::OK
     );
-    for n in 1..=2 {
+    for n in 1..=3 {
         let r = send(&rig.router, chat(TOKEN, &h, &step(n))).await;
         assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     }
-    let r = send(&rig.router, chat(TOKEN, &h, &step(3))).await;
+    let r = send(&rig.router, chat(TOKEN, &h, &step(4))).await;
     assert_eq!(r.status, StatusCode::PAYMENT_REQUIRED);
     assert_eq!(r.json()["error"]["run_confirm_ended"], "exhausted");
 }
 
 #[tokio::test]
 async fn the_default_total_is_half_of_the_balance_at_the_confirmation() {
-    // 50 of 100 by default: the confirmed call holds 30 and another 30 does not fit.
+    // 50 of 100 by default: the confirmed call holds 30 (under 50), so one more starts and
+    // crosses the total (60); the third is asked.
     let rig = rig_with(TestMeter::with(30, 70), FakeBilling::unstarted(), &[]);
     let h = run_headers("alice", "run-1");
     assert_eq!(
         confirm_with_token(&rig, &h, &step(0)).await.status,
         StatusCode::OK
     );
-    let r = send(&rig.router, chat(TOKEN, &h, &step(1))).await;
+    let crossing = send(&rig.router, chat(TOKEN, &h, &step(1))).await;
+    assert_eq!(crossing.status, StatusCode::OK, "{}", crossing.body);
+    let r = send(&rig.router, chat(TOKEN, &h, &step(2))).await;
+    assert_eq!(r.status, StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(r.json()["error"]["run_confirm_ended"], "exhausted");
+}
+
+#[tokio::test]
+async fn a_call_that_holds_more_than_half_the_balance_is_still_confirmed_once_per_run() {
+    // Round 17: a wallet of 64 (thousands), calls that hold 29 and are charged 8, the default
+    // total of half the balance (32). Every call used to be asked again because the charge of
+    // the first (8) plus the hold of the next (29) is over 32.
+    let rig = rig_with(
+        TestMeter::charging(29, 35, 8),
+        FakeBilling::unstarted(),
+        &[],
+    );
+    let h = run_headers("alice", "run-1");
+    let first = confirm_with_token(&rig, &h, &step(0)).await;
+    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    // Spent 8, 16, 24 (all under 32): three more calls go through without asking.
+    for n in 1..=3 {
+        let r = send(&rig.router, chat(TOKEN, &h, &step(n))).await;
+        assert_eq!(r.status, StatusCode::OK, "call {n}: {}", r.body);
+        assert!(
+            r.headers.contains_key("x-graphrt-run-confirmed"),
+            "call {n}"
+        );
+    }
+    // 32 spent: the run asks again, once.
+    let r = send(&rig.router, chat(TOKEN, &h, &step(4))).await;
     assert_eq!(r.status, StatusCode::PAYMENT_REQUIRED);
     assert_eq!(r.json()["error"]["run_confirm_ended"], "exhausted");
 }
