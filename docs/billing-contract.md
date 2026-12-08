@@ -41,7 +41,7 @@ case of the request: `estimate: {provider, model, input_tokens, max_output_token
 - `402 insufficient_credit`: `{requested_micro, available_micro, resumable: true}`.
 - `402 trial_hold_limit_exceeded`: `{requested_micro, limit_micro, resumable: false}`.
 - `422 model_not_priced`: nothing is sold without a price.
-- `403 wallet_frozen`, `400`, `409 idempotency_conflict`.
+- `403 wallet_frozen`, `400`, `409 idempotency_conflict`. A frozen wallet is refused for a new hold only: commit and release still work on a hold that was open when it froze.
 
 ### `POST /v1/holds/{id}/commit`
 
@@ -88,7 +88,7 @@ For a provider failure before any token. `200 {hold_id, status}`, repeatable.
 | Billing says | Router does |
 |---|---|
 | unreachable, timeout, 5xx on hold | 503 `billing_unavailable`, no provider call (fail closed) |
-| 5xx or timeout on commit or release | retries a few times with backoff (the key makes it safe), then logs and leaves the hold to expire |
+| 5xx or timeout on commit or release | retries a few times with backoff (the key makes it safe), then keeps trying in the background for minutes with the same key, then logs `commit_failed` and releases the hold |
 | 409 `hold_not_open` on commit | logs `hold_closed`, the answer is still delivered |
 | 402 on hold | 402 to the client with the same fields |
 

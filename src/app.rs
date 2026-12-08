@@ -650,19 +650,105 @@ fn provider_error(err: &ProviderError, byok: bool) -> ApiError {
     }
 }
 
-/// Settles a reservation exactly once. Commit and release failures are logged with codes
-/// only; the answer already went (or never will), and the hold expires on its own.
+/// Settles a reservation exactly once. A commit billing cannot take right now (down, 5xx, a
+/// deploy) is not dropped: it goes on in the background with the same idempotency key, and
+/// the hold is released only when every try is used up. Each lost commit leaves one
+/// structured `commit_failed` log line with everything needed to charge it by hand
+/// (`scripts/reconcile-commits.py`).
 struct Settler {
     meter: Arc<dyn Meter>,
     reservation: Reservation,
     provider: String,
     model: String,
     request_id: String,
+    /// Wallet owner and the account that caused the request, for the `commit_failed` line.
+    owner: Option<String>,
+    actor: Option<String>,
     route_tier: Option<&'static str>,
     /// Helpers paid for this request (the hosted scorer). On the first hold only.
     auxiliary: Vec<AuxUsage>,
     /// Who really answered, when it was not the model the request is priced as.
     served_by: Option<ServedBy>,
+    /// Waits between the background tries of a commit billing could not take.
+    retry_delays: Vec<Duration>,
+}
+
+/// A commit that billing did not take on the first round, kept until it is charged or given up.
+struct LostCommit {
+    meter: Arc<dyn Meter>,
+    reservation: Reservation,
+    commit: CommitRequest,
+    owner: Option<String>,
+    actor: Option<String>,
+    retry_delays: Vec<Duration>,
+}
+
+impl LostCommit {
+    /// Tries again after each delay. The meter re-sends the same idempotency key, so a commit
+    /// that billing applied while its answer was lost is replayed, never charged twice.
+    async fn run(self, first_error: MeterError) {
+        let mut error = first_error;
+        let mut tries: u32 = 1;
+        for delay in &self.retry_delays {
+            if !matches!(error, MeterError::Unavailable) {
+                break;
+            }
+            tokio::time::sleep(*delay).await;
+            tries += 1;
+            match self.meter.commit(&self.reservation, &self.commit).await {
+                Ok(_) => {
+                    tracing::info!(
+                        target: "graphrt_router::billing",
+                        event = "commit_recovered",
+                        request_id = %self.reservation.request_id,
+                        tries,
+                        "commit went through on a retry"
+                    );
+                    return;
+                }
+                Err(e) => error = e,
+            }
+        }
+        self.give_up(&error, tries).await;
+    }
+
+    /// Billing never took the commit. Say so in a form a script can read, then free the credit.
+    async fn give_up(&self, error: &MeterError, tries: u32) {
+        let c = &self.commit;
+        tracing::error!(
+            target: "graphrt_router::billing",
+            event = "commit_failed",
+            request_id = %self.reservation.request_id,
+            hold_id = self.reservation.hold_id.as_deref(),
+            owner = self.owner.as_deref(),
+            actor = self.actor.as_deref(),
+            provider = %c.provider,
+            model = %c.model,
+            input_tokens = c.usage.input,
+            output_tokens = c.usage.output,
+            cache_read_tokens = c.usage.cache_read,
+            cache_write_tokens = c.usage.cache_write,
+            reasoning_tokens = c.usage.reasoning,
+            outcome = c.outcome,
+            usage_estimated = c.usage_estimated,
+            tries,
+            reason = %error,
+            "commit failed for good, the answer was not charged"
+        );
+        // A hold that billing already closed has nothing left to release.
+        if matches!(error, MeterError::HoldClosed) {
+            return;
+        }
+        if let Err(err) = self.meter.release(&self.reservation).await {
+            tracing::error!(
+                target: "graphrt_router::billing",
+                event = "release_failed",
+                request_id = %self.reservation.request_id,
+                error = %err,
+                "release failed, the hold will expire"
+            );
+        }
+    }
 }
 
 impl Settler {
@@ -685,11 +771,17 @@ impl Settler {
         match self.meter.commit(&self.reservation, &commit).await {
             Ok(s) => Some(s),
             Err(err) => {
-                tracing::error!(
-                    request_id = %self.request_id,
-                    error = %err,
-                    "commit failed, the hold will expire"
-                );
+                // The caller must not wait on a billing that is down: the answer goes now and
+                // the commit goes on without it.
+                let lost = LostCommit {
+                    meter: Arc::clone(&self.meter),
+                    reservation: self.reservation.clone(),
+                    commit,
+                    owner: self.owner.clone(),
+                    actor: self.actor.clone(),
+                    retry_delays: self.retry_delays.clone(),
+                };
+                tokio::spawn(lost.run(err));
                 None
             }
         }
@@ -1530,9 +1622,12 @@ async fn escalate(
             provider: first.provider.id().to_owned(),
             model: target.model.clone(),
             request_id: rid,
+            owner: job.principal.as_ref().map(|p| p.owner_ref.clone()),
+            actor: job.principal.as_ref().map(|p| p.actor.clone()),
             route_tier: Some(target.tier.as_str()),
             auxiliary: Vec::new(),
             served_by: None,
+            retry_delays: limits.commit_retry_delays.clone(),
         };
         if needs_confirmation(&s.reservation, limits, job).is_some() {
             s.release().await;
@@ -1619,9 +1714,12 @@ async fn execute(
             provider: primary.provider.id().to_owned(),
             model: primary.model.clone(),
             request_id: ctx.request_id.clone(),
+            owner: job.principal.as_ref().map(|p| p.owner_ref.clone()),
+            actor: job.principal.as_ref().map(|p| p.actor.clone()),
             route_tier: ctx.route.as_ref().map(|r| r.tier),
             auxiliary,
             served_by: None,
+            retry_delays: limits.commit_retry_delays.clone(),
         };
         if let Some(err) = needs_confirmation(&settler.reservation, &limits, &job) {
             settler.release().await;

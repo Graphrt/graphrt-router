@@ -2,6 +2,7 @@
 //! touch the process environment.
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use thiserror::Error;
 
@@ -30,6 +31,10 @@ pub struct Limits {
     /// A request whose hold is above this percent of the balance needs `x-graphrt-confirm`.
     /// 100 or more switches the check off.
     pub confirm_threshold_pct: u32,
+    /// Waits between the tries of a commit that billing could not take (down, 5xx, deploy).
+    /// The commit goes on in the background with the same idempotency key; when the list is
+    /// used up the hold is released. Empty = no background retry.
+    pub commit_retry_delays: Vec<Duration>,
 }
 
 /// How an expensive request is confirmed (`confirm.rs`).
@@ -63,6 +68,7 @@ impl Default for Limits {
             max_stream_secs: 600,
             keepalive_secs: 15,
             confirm_threshold_pct: 25,
+            commit_retry_delays: [2, 5, 15, 30, 60, 120].map(Duration::from_secs).to_vec(),
         }
     }
 }
@@ -281,6 +287,29 @@ fn flag(v: Option<String>) -> bool {
     matches!(v.as_deref(), Some("1" | "true" | "yes"))
 }
 
+/// A comma separated list of milliseconds. An empty value is an empty list.
+fn delays_ms(
+    get: &impl Fn(&str) -> Option<String>,
+    name: &'static str,
+    default: Vec<Duration>,
+) -> Result<Vec<Duration>, ConfigError> {
+    let Some(raw) = get(name) else {
+        return Ok(default);
+    };
+    raw.split(',')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            part.parse::<u64>()
+                .map(Duration::from_millis)
+                .map_err(|_| ConfigError::Invalid {
+                    name,
+                    reason: "expected milliseconds separated by commas".into(),
+                })
+        })
+        .collect()
+}
+
 fn number<T: std::str::FromStr>(
     get: &impl Fn(&str) -> Option<String>,
     name: &'static str,
@@ -342,6 +371,11 @@ impl Config {
                 &get,
                 "ROUTER_CONFIRM_THRESHOLD_PCT",
                 d.confirm_threshold_pct,
+            )?,
+            commit_retry_delays: delays_ms(
+                &get,
+                "ROUTER_COMMIT_RETRY_DELAYS_MS",
+                d.commit_retry_delays,
             )?,
         };
         let confirm = ConfirmConfig {
@@ -680,6 +714,34 @@ mod tests {
                 Err(ConfigError::Invalid { .. })
             ));
         }
+    }
+
+    #[test]
+    fn commit_retry_delays_default_parse_and_empty() {
+        let cfg = Config::from_lookup(lookup(&[("ROUTER_SERVICE_TOKENS", "a")])).expect("parses");
+        assert_eq!(cfg.limits.commit_retry_delays.len(), 6);
+        let cfg = Config::from_lookup(lookup(&[
+            ("ROUTER_SERVICE_TOKENS", "a"),
+            ("ROUTER_COMMIT_RETRY_DELAYS_MS", "10, 20"),
+        ]))
+        .expect("parses");
+        assert_eq!(
+            cfg.limits.commit_retry_delays,
+            [Duration::from_millis(10), Duration::from_millis(20)]
+        );
+        let cfg = Config::from_lookup(lookup(&[
+            ("ROUTER_SERVICE_TOKENS", "a"),
+            ("ROUTER_COMMIT_RETRY_DELAYS_MS", ""),
+        ]))
+        .expect("parses");
+        assert!(cfg.limits.commit_retry_delays.is_empty());
+        assert!(
+            Config::from_lookup(lookup(&[
+                ("ROUTER_SERVICE_TOKENS", "a"),
+                ("ROUTER_COMMIT_RETRY_DELAYS_MS", "soon"),
+            ]))
+            .is_err()
+        );
     }
 
     #[test]

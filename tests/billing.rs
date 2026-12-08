@@ -41,7 +41,11 @@ async fn rig_with(billing: FakeBilling, token: &str) -> Rig {
     let meter = BillingMeter::new(settings(&billing.url, token)).expect("client builds");
     let mock = MockProvider::new();
     let registry = Registry::new().with(Arc::new(mock.clone()));
-    let router = router_with(registry, Arc::new(meter), &config(&[]));
+    let router = router_with(
+        registry,
+        Arc::new(meter),
+        &config(&[("ROUTER_COMMIT_RETRY_DELAYS_MS", "20,20,20")]),
+    );
     Rig {
         router,
         mock,
@@ -317,10 +321,59 @@ async fn a_commit_whose_answer_was_lost_is_retried_and_charged_once() {
     );
 }
 
+/// Waits until `hold` (the first one) has this status, or the time is up.
+async fn wait_for_hold(r: &Rig, status: HoldStatus) -> HoldStatus {
+    for _ in 0..300 {
+        let now = r.billing.holds()[0].status;
+        if now == status {
+            return now;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    r.billing.holds()[0].status
+}
+
+fn commit_keys(r: &Rig) -> Vec<String> {
+    r.billing
+        .calls()
+        .into_iter()
+        .filter(|c| c.path.ends_with("/commit"))
+        .map(|c| c.key)
+        .collect()
+}
+
 #[tokio::test]
-async fn a_commit_that_never_works_leaves_the_hold_to_expire_and_the_answer_still_arrives() {
+async fn a_commit_lost_while_billing_is_down_is_retried_in_the_background_and_charged() {
     let r = rig().await;
-    r.billing.fail("commit", 10, 500, false);
+    // The first round (3 tries) fails, the first background try fails, the next one works.
+    r.billing.fail("commit", 4, 503, false);
+    r.mock.push(reply(10, 5));
+    let res = send(
+        &r.router,
+        post(&chat_request(json!({"max_tokens": 100})), &alice()),
+    )
+    .await;
+    assert_eq!(res.status, 200, "the answer does not wait for billing");
+    assert!(!res.headers.contains_key("x-graphrt-balance"));
+
+    assert_eq!(
+        wait_for_hold(&r, HoldStatus::Committed).await,
+        HoldStatus::Committed,
+        "the queued commit went through"
+    );
+    assert_eq!(r.billing.balance("user", "alice"), BALANCE - CHARGE);
+    let keys = commit_keys(&r);
+    assert_eq!(keys.len(), 5, "3 tries, then 2 background tries");
+    assert!(
+        keys.iter().all(|k| k == &keys[0]),
+        "every try carries the same idempotency key: {keys:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_commit_that_never_works_is_released_after_the_retries_so_the_credit_is_not_locked() {
+    let r = rig().await;
+    r.billing.fail("commit", 100, 500, false);
     r.mock.push(reply(10, 5));
     let res = send(
         &r.router,
@@ -328,16 +381,41 @@ async fn a_commit_that_never_works_leaves_the_hold_to_expire_and_the_answer_stil
     )
     .await;
     assert_eq!(res.status, 200, "the user already has the answer");
-    assert!(!res.headers.contains_key("x-graphrt-balance"));
-    assert_eq!(r.billing.holds()[0].status, HoldStatus::Open);
     assert_eq!(
-        r.billing.balance("user", "alice"),
-        BALANCE,
-        "nothing was charged"
+        r.billing.available("user", "alice"),
+        BALANCE - 111_000,
+        "while the retries run the credit is still held"
     );
-    // The billing sweep later gives the credit back.
-    r.billing.expire_open_holds();
+
+    assert_eq!(
+        wait_for_hold(&r, HoldStatus::Released).await,
+        HoldStatus::Released,
+        "after the last try the hold is released, not left for the 15 minute sweep"
+    );
     assert_eq!(r.billing.available("user", "alice"), BALANCE);
+    assert_eq!(r.billing.balance("user", "alice"), BALANCE);
+    assert_eq!(commit_keys(&r).len(), 12, "3 tries in each of 4 rounds");
+}
+
+#[tokio::test]
+async fn a_streamed_answer_whose_commit_is_lost_is_retried_too() {
+    let r = rig().await;
+    r.billing.fail("commit", 5, 503, false);
+    r.mock.push(reply(10, 5));
+    let res = send(
+        &r.router,
+        post(
+            &chat_request(json!({"max_tokens": 100, "stream": true})),
+            &alice(),
+        ),
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert_eq!(
+        wait_for_hold(&r, HoldStatus::Committed).await,
+        HoldStatus::Committed
+    );
+    assert_eq!(r.billing.balance("user", "alice"), BALANCE - CHARGE);
 }
 
 #[tokio::test]

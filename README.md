@@ -108,6 +108,7 @@ off (never use it on a public address).
 | `ROUTER_CONFIRM_THRESHOLD_PCT` | 25 | See "Expensive requests" |
 | `BILLING_URL` | none | Base URL of a billing service. Setting it turns on `BillingMeter`; without it the router uses `NoopMeter` |
 | `BILLING_SERVICE_TOKEN` | none | Bearer token for the billing service. Required with `BILLING_URL` |
+| `ROUTER_COMMIT_RETRY_DELAYS_MS` | 2000,5000,15000,30000,60000,120000 | Waits between the background tries of a commit billing could not take. Empty = no background retry |
 | `ROUTER_HOLD_TTL_SECS` | 900 | How long an unsettled hold lives. Must be longer than `ROUTER_MAX_STREAM_SECS` |
 | `OPENAI_API_KEY` | none | The router's own OpenAI key. `OPENAI_BASE_URL` (default `https://api.openai.com`) |
 | `AZURE_OPENAI_ENDPOINT` | none | Address of an Azure OpenAI resource (`https://<resource>.cognitiveservices.azure.com`). Setting it adds the `azure` provider (Chat Completions, tool calls and streaming included). Its models are named `azure/<deployment>`, for example `azure/gpt-5.4-nano`, and the routing config lists them with `"provider": "azure"` |
@@ -262,8 +263,14 @@ With `BILLING_URL` set the router calls the billing service for every request th
   fixed key cannot give free answers. If billing says a hold is no longer open (409 `hold_not_open`)
   the request is refused before any provider is called.
 - If billing cannot be reached for the hold, the answer is 503 `billing_unavailable` and no provider
-  is called. If it cannot be reached for the commit, the answer is still delivered, the failure is
-  logged, and the hold expires on its own (a small loss we accept and watch).
+  is called. If it cannot be reached for the commit, the answer is still delivered and the commit
+  goes on in the background with the same key, after each wait of `ROUTER_COMMIT_RETRY_DELAYS_MS`
+  (about 3.5 minutes in all). When every try failed the router logs one `commit_failed` line (target
+  `graphrt_router::billing`, with `request_id`, `owner`, `actor`, model and token counts) and
+  releases the hold, so the credit is not locked for 15 minutes. That answer was not charged:
+  `scripts/reconcile-commits.py` lists those lines (and `--sql` checks them against
+  `usage_records`). Alarm on `commit_failed`.
+- Billing takes a commit on a frozen wallet (the provider already ran); freezing only stops new holds.
 - A hold the billing service already expired answers 409 on commit. The router logs it and the
   answer is not touched.
 - The commit `outcome` is `ok`, `partial` or `client_disconnected`, with `+estimated` when the
