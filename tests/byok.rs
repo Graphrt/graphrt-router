@@ -1,0 +1,736 @@
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+//! Hosted BYOK end to end, with no real provider: the person stores a key through the console
+//! calls, picks models, and a model call goes to the provider with that key, takes no credit
+//! and is reported to billing. Billing is the fake that follows the billing repo.
+
+mod common;
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::body::Body;
+use axum::http::{HeaderMap, Request, StatusCode};
+use common::billing_fake::{FakeBilling, SERVICE_TOKEN};
+use common::fake::{Answer, Fake, sse, start_fake};
+use common::*;
+use graphrt_router::app::{AppState, app};
+use graphrt_router::auth::{AccountVerifier, AuthError, Identity};
+use graphrt_router::meter::{BillingMeter, BillingSettings};
+use graphrt_router::provider::Registry;
+use graphrt_router::provider::anthropic::AnthropicProvider;
+use graphrt_router::routing::{Planner, RoutingStore};
+use serde_json::{Value, json};
+
+const USER_KEY: &str = "sk-ant-USERS-OWN-KEY-9f3a";
+const ROUTER_KEY: &str = "sk-ant-ROUTERS-KEY-0000";
+
+#[derive(Default)]
+struct Collab {
+    people: Mutex<HashMap<String, Identity>>,
+}
+
+#[async_trait]
+impl AccountVerifier for Collab {
+    async fn verify(&self, token: &str) -> Result<Identity, AuthError> {
+        self.people
+            .lock()
+            .unwrap()
+            .get(token)
+            .cloned()
+            .ok_or(AuthError::Unauthorized("token_rejected"))
+    }
+}
+
+struct Rig {
+    router: Router,
+    billing: FakeBilling,
+    anthropic: Fake,
+}
+
+fn routing() -> Value {
+    let p = |i: u64, o: u64| json!({"provider": "anthropic", "input_usd_micro_per_mtok": i, "output_usd_micro_per_mtok": o});
+    json!({
+        "version": 1,
+        "models": {
+            "claude-haiku-5-5": p(100_000, 500_000),
+            "claude-sonnet-5-5": p(2_000_000, 10_000_000),
+            "claude-opus-5-5": p(4_000_000, 20_000_000),
+        },
+        "tiers": {
+            "lite": {"models": ["claude-haiku-5-5"]},
+            "standard": {"models": ["claude-sonnet-5-5"]},
+            "pro": {"models": ["claude-opus-5-5"]},
+        },
+        "rules": {"hints": {"extract": "lite", "code": "standard", "analyze": "pro"}},
+    })
+}
+
+fn reply() -> Value {
+    json!({
+        "id": "msg_01", "type": "message", "role": "assistant", "model": "claude-haiku-5-5",
+        "content": [{"type": "text", "text": "Halo"}], "stop_reason": "end_turn",
+        "usage": {"input_tokens": 25, "output_tokens": 9}
+    })
+}
+
+async fn rig() -> Rig {
+    let billing = FakeBilling::start().await;
+    let collab = Arc::new(Collab::default());
+    for (token, account) in [("alice", "acct_alice"), ("bob", "acct_bob")] {
+        collab.people.lock().unwrap().insert(
+            token.to_owned(),
+            Identity {
+                account_id: account.to_owned(),
+                roles: HashMap::new(),
+                expires_at: i64::MAX,
+                team_scope: None,
+            },
+        );
+    }
+    billing.set_balance("user", "acct_alice", 1_000_000_000_000);
+    billing.set_balance("user", "acct_bob", 1_000_000_000_000);
+    let (url, anthropic) = start_fake(Answer::Json(reply())).await;
+    let provider = AnthropicProvider::new(url, Some(ROUTER_KEY.to_owned())).unwrap();
+    let registry = Registry::new().with(Arc::new(provider));
+    let mut settings = BillingSettings::new(&billing.url, SERVICE_TOKEN);
+    settings.retry_delay = std::time::Duration::from_millis(5);
+    let meter = Arc::new(BillingMeter::new(settings).unwrap());
+    let state = AppState::new(registry, meter, &config(&[])).with_accounts(collab);
+    let path = write_routing(&temp_dir(), &routing());
+    let store = Arc::new(RoutingStore::from_file(&path, state.registry()).unwrap());
+    let planner = Planner::new(store, None);
+    Rig {
+        router: app(state.with_routing(Arc::new(planner))),
+        billing,
+        anthropic,
+    }
+}
+
+struct Reply {
+    status: StatusCode,
+    body: Value,
+    text: String,
+    headers: HeaderMap,
+}
+
+async fn call(
+    r: &Rig,
+    method: &str,
+    uri: &str,
+    token: &str,
+    extra: &[(&str, &str)],
+    body: Option<Value>,
+) -> Reply {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    let mut b = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {token}"));
+    for (k, v) in extra {
+        b = b.header(*k, *v);
+    }
+    let req = match body {
+        Some(v) => b
+            .header("content-type", "application/json")
+            .body(Body::from(v.to_string())),
+        None => b.body(Body::empty()),
+    }
+    .unwrap();
+    let res = r.router.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let headers = res.headers().clone();
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    Reply {
+        status,
+        body: serde_json::from_str(&text).unwrap_or(Value::Null),
+        text,
+        headers,
+    }
+}
+
+fn hi(model: &str) -> Value {
+    json!({"model": model, "messages": [{"role": "user", "content": "hi"}]})
+}
+
+/// Alice stores an Anthropic key, lists models per tier and switches to byok.
+async fn alice_byok(r: &Rig) {
+    let put = call(
+        r,
+        "PUT",
+        "/v1/byok/keys/anthropic",
+        "alice",
+        &[],
+        Some(json!({"api_key": USER_KEY, "label": "main"})),
+    )
+    .await;
+    assert_eq!(put.status, 200, "{}", put.text);
+    let set = call(
+        r,
+        "PUT",
+        "/v1/byok/settings",
+        "alice",
+        &[],
+        Some(json!({
+            "mode": "byok",
+            "pool": {"lite": ["claude-haiku-5-5"], "standard": ["claude-sonnet-5-5"]}
+        })),
+    )
+    .await;
+    assert_eq!(set.status, 200, "{}", set.text);
+}
+
+fn sent_keys(r: &Rig) -> Vec<String> {
+    r.anthropic
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(h, _)| h["x-api-key"].to_str().unwrap().to_owned())
+        .collect()
+}
+
+fn hold_calls(r: &Rig) -> usize {
+    r.billing
+        .calls()
+        .iter()
+        .filter(|c| c.path.contains("/holds"))
+        .count()
+}
+
+#[tokio::test]
+async fn a_stored_key_is_never_shown_again_only_its_last_four() {
+    let r = rig().await;
+    alice_byok(&r).await;
+    let list = call(&r, "GET", "/v1/byok", "alice", &[], None).await;
+    assert_eq!(list.status, 200, "{}", list.text);
+    assert_eq!(list.body["mode"], "byok");
+    assert_eq!(list.body["keys"][0]["provider"], "anthropic");
+    assert_eq!(list.body["keys"][0]["last4"], "9f3a");
+    assert!(
+        !list.text.contains("USERS-OWN-KEY"),
+        "the key never comes back"
+    );
+    assert!(
+        list.body["catalog"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["model"] == "claude-haiku-5-5")
+    );
+    // Another account sees none of it.
+    let bob = call(&r, "GET", "/v1/byok", "bob", &[], None).await;
+    assert_eq!(bob.body["keys"], json!([]));
+    assert_eq!(bob.body["mode"], "credit");
+}
+
+#[tokio::test]
+async fn a_routed_request_uses_the_persons_key_and_takes_no_credit() {
+    let r = rig().await;
+    alice_byok(&r).await;
+    let res = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        "alice",
+        &[("x-graphrt-task", "extract"), ("idempotency-key", "req-1")],
+        Some(hi("graphrt-auto")),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.text);
+    assert_eq!(res.body["choices"][0]["message"]["content"], "Halo");
+    assert_eq!(res.headers["x-graphrt-tier"], "lite");
+    assert_eq!(res.headers["x-graphrt-byok"], "true");
+    assert!(res.headers.get("x-graphrt-balance").is_none());
+    assert_eq!(
+        sent_keys(&r),
+        [USER_KEY],
+        "the provider got the person's key, not the router's"
+    );
+    assert_eq!(hold_calls(&r), 0, "no hold, no token credit");
+    let used = r.billing.wait_for_byok_usage(1).await;
+    assert_eq!(used.len(), 1);
+    assert_eq!(used[0].0, "byok:req-1");
+    let u = &used[0].1;
+    assert_eq!(u["account_id"], "acct_alice");
+    assert_eq!(
+        (
+            u["model"].as_str(),
+            u["route_tier"].as_str(),
+            u["tokens_in"].as_u64(),
+            u["tokens_out"].as_u64()
+        ),
+        (Some("claude-haiku-5-5"), Some("lite"), Some(25), Some(9))
+    );
+    assert_eq!(u["outcome"], "ok");
+    assert!(!u.to_string().contains("USERS-OWN-KEY"));
+}
+
+#[tokio::test]
+async fn the_tier_is_served_from_the_persons_pool_and_an_empty_tier_goes_to_the_nearest_one() {
+    let r = rig().await;
+    alice_byok(&r).await;
+    // The scorer wants pro; the person listed none, so the nearest tier below serves it.
+    let pro = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        "alice",
+        &[("x-graphrt-task", "analyze")],
+        Some(hi("graphrt-auto")),
+    )
+    .await;
+    assert_eq!(pro.status, 200, "{}", pro.text);
+    assert_eq!(pro.headers["x-graphrt-tier"], "standard");
+    let sent = r.anthropic.seen.lock().unwrap().last().unwrap().1.clone();
+    assert_eq!(sent["model"], "claude-sonnet-5-5");
+}
+
+#[tokio::test]
+async fn a_named_model_must_be_in_the_pool() {
+    let r = rig().await;
+    alice_byok(&r).await;
+    let ok = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        "alice",
+        &[],
+        Some(hi("claude-sonnet-5-5")),
+    )
+    .await;
+    assert_eq!(ok.status, 200, "{}", ok.text);
+    assert_eq!(sent_keys(&r), [USER_KEY]);
+    let before = r.anthropic.seen.lock().unwrap().len();
+    let no = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        "alice",
+        &[],
+        Some(hi("claude-opus-5-5")),
+    )
+    .await;
+    assert_eq!(no.status, 404, "{}", no.text);
+    assert_eq!(no.body["error"]["code"], "model_not_in_pool");
+    assert_eq!(
+        r.anthropic.seen.lock().unwrap().len(),
+        before,
+        "nothing reached the provider"
+    );
+    assert_eq!(hold_calls(&r), 0);
+}
+
+#[tokio::test]
+async fn an_account_in_credit_mode_still_pays_with_credit_and_the_router_key() {
+    let r = rig().await;
+    alice_byok(&r).await;
+    let res = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        "bob",
+        &[],
+        Some(hi("claude-haiku-5-5")),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.text);
+    assert_eq!(sent_keys(&r), [ROUTER_KEY]);
+    assert!(
+        hold_calls(&r) >= 1,
+        "a normal request is held and committed"
+    );
+    assert!(res.headers.get("x-graphrt-byok").is_none());
+    assert!(r.billing.byok_usage().is_empty());
+}
+
+#[tokio::test]
+async fn a_person_who_cannot_pay_the_route_fee_gets_402_before_any_provider_call() {
+    let r = rig().await;
+    alice_byok(&r).await;
+    r.billing.set_route_fee(8_000_000, false);
+    // The answer billing gave before is remembered for a few seconds; saving settings forgets it.
+    alice_byok(&r).await;
+    let res = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        "alice",
+        &[],
+        Some(hi("claude-haiku-5-5")),
+    )
+    .await;
+    assert_eq!(res.status, 402, "{}", res.text);
+    assert_eq!(res.body["error"]["code"], "insufficient_credit");
+    assert_eq!(res.body["error"]["requested_micro"], 8_000_000);
+    assert!(r.anthropic.seen.lock().unwrap().is_empty());
+    assert!(r.billing.byok_usage().is_empty());
+}
+
+#[tokio::test]
+async fn a_provider_that_refuses_the_key_is_the_persons_401_and_is_not_charged() {
+    let r = rig().await;
+    alice_byok(&r).await;
+    *r.anthropic.answer.lock().unwrap() = Answer::Status(
+        401,
+        json!({"error": {"type": "authentication_error", "message": "invalid x-api-key"}}),
+        None,
+    );
+    let res = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        "alice",
+        &[],
+        Some(hi("claude-haiku-5-5")),
+    )
+    .await;
+    assert_eq!(res.status, 401, "{}", res.text);
+    assert_eq!(res.body["error"]["code"], "invalid_provider_key");
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(r.billing.byok_usage().is_empty(), "no answer, no route fee");
+}
+
+#[tokio::test]
+async fn a_stream_is_reported_when_it_ends() {
+    let r = rig().await;
+    alice_byok(&r).await;
+    let events = vec![
+        (
+            "message_start",
+            json!({"type": "message_start", "message": {"id": "msg_1", "model": "claude-haiku-5-5", "usage": {"input_tokens": 25, "output_tokens": 1}}}),
+        ),
+        (
+            "content_block_start",
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        ),
+        (
+            "content_block_delta",
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Halo"}}),
+        ),
+        (
+            "content_block_stop",
+            json!({"type": "content_block_stop", "index": 0}),
+        ),
+        (
+            "message_delta",
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 7}}),
+        ),
+        ("message_stop", json!({"type": "message_stop"})),
+    ];
+    *r.anthropic.answer.lock().unwrap() = Answer::Sse(sse(&events), 64);
+    let mut body = hi("claude-haiku-5-5");
+    body["stream"] = json!(true);
+    let res = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        "alice",
+        &[("idempotency-key", "stream-1")],
+        Some(body),
+    )
+    .await;
+    assert_eq!(res.status, 200);
+    assert!(res.text.contains("Halo") && res.text.contains("[DONE]"));
+    let used = r.billing.wait_for_byok_usage(1).await;
+    assert_eq!(used.len(), 1, "reported once the stream ended");
+    assert_eq!(
+        (
+            used[0].1["tokens_in"].as_u64(),
+            used[0].1["tokens_out"].as_u64()
+        ),
+        (Some(25), Some(7))
+    );
+    assert_eq!(hold_calls(&r), 0);
+}
+
+#[tokio::test]
+async fn only_a_signed_in_person_manages_keys_not_a_service_token_or_an_api_key() {
+    let r = rig().await;
+    for (m, uri, body) in [
+        ("GET", "/v1/byok", None),
+        (
+            "PUT",
+            "/v1/byok/keys/anthropic",
+            Some(json!({"api_key": USER_KEY})),
+        ),
+        ("DELETE", "/v1/byok/keys/anthropic", None),
+        ("PUT", "/v1/byok/settings", Some(json!({"mode": "credit"}))),
+        ("GET", "/v1/usage/summary", None),
+    ] {
+        let res = call(&r, m, uri, TOKEN, &[], body).await;
+        assert_eq!(res.status, 401, "{m} {uri}: {}", res.text);
+    }
+    let made = call(
+        &r,
+        "POST",
+        "/v1/keys",
+        "alice",
+        &[],
+        Some(json!({"label": "k"})),
+    )
+    .await;
+    let grt = made.body["key"].as_str().unwrap().to_owned();
+    let res = call(
+        &r,
+        "PUT",
+        "/v1/byok/keys/anthropic",
+        &grt,
+        &[],
+        Some(json!({"api_key": USER_KEY})),
+    )
+    .await;
+    assert_eq!(
+        res.status, 401,
+        "a leaked grt_ key cannot replace provider keys: {}",
+        res.text
+    );
+    assert!(r.billing.byok_keys_of("acct_alice").is_empty());
+}
+
+#[tokio::test]
+async fn an_api_key_uses_the_account_byok_setup() {
+    let r = rig().await;
+    alice_byok(&r).await;
+    let made = call(
+        &r,
+        "POST",
+        "/v1/keys",
+        "alice",
+        &[],
+        Some(json!({"label": "k"})),
+    )
+    .await;
+    let grt = made.body["key"].as_str().unwrap().to_owned();
+    let res = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        &grt,
+        &[],
+        Some(hi("claude-haiku-5-5")),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.text);
+    assert_eq!(sent_keys(&r), [USER_KEY]);
+    assert_eq!(hold_calls(&r), 0);
+}
+
+#[tokio::test]
+async fn bad_keys_models_and_addresses_are_refused_before_billing() {
+    let r = rig().await;
+    let put = |provider: &str, body: Value| {
+        let uri = format!("/v1/byok/keys/{provider}");
+        let r = &r;
+        async move { call(r, "PUT", &uri, "alice", &[], Some(body)).await }
+    };
+    for (provider, body, code) in [
+        ("mistral", json!({"api_key": USER_KEY}), "unknown_provider"),
+        (
+            "anthropic",
+            json!({"api_key": "short"}),
+            "invalid_provider_key",
+        ),
+        (
+            "anthropic",
+            json!({"api_key": "Bearer sk-ant-abcdefgh"}),
+            "invalid_provider_key",
+        ),
+        (
+            "anthropic",
+            json!({"api_key": USER_KEY, "endpoint": "https://x.openai.azure.com"}),
+            "invalid_endpoint",
+        ),
+        ("azure", json!({"api_key": USER_KEY}), "invalid_endpoint"),
+        (
+            "azure",
+            json!({"api_key": USER_KEY, "endpoint": "https://169.254.169.254"}),
+            "invalid_endpoint",
+        ),
+        (
+            "azure",
+            json!({"api_key": USER_KEY, "endpoint": "https://evil.example.com/x.openai.azure.com"}),
+            "invalid_endpoint",
+        ),
+        (
+            "anthropic",
+            json!({"api_key": USER_KEY, "label": "x".repeat(81)}),
+            "invalid_label",
+        ),
+    ] {
+        let res = put(provider, body).await;
+        assert_eq!(res.status, 400, "{provider}: {}", res.text);
+        assert_eq!(res.body["error"]["code"], code, "{provider}");
+    }
+    assert!(
+        r.billing.byok_keys_of("acct_alice").is_empty(),
+        "nothing reached billing"
+    );
+    let ok = put(
+        "azure",
+        json!({"api_key": USER_KEY, "endpoint": "https://My-Res.openai.azure.com/"}),
+    )
+    .await;
+    assert_eq!(ok.status, 200, "{}", ok.text);
+    assert_eq!(
+        r.billing.byok_keys_of("acct_alice")[0].2.as_deref(),
+        Some("https://my-res.openai.azure.com")
+    );
+    // Models: unknown model, unknown tier, and byok without the key of the model's provider.
+    for (mode, pool, code) in [
+        ("byok", json!({"lite": ["gpt-9-secret"]}), "invalid_pool"),
+        (
+            "byok",
+            json!({"ultra": ["claude-haiku-5-5"]}),
+            "invalid_pool",
+        ),
+        (
+            "byok",
+            json!({"lite": ["claude-haiku-5-5"]}),
+            "byok_key_missing",
+        ),
+        ("sometimes", json!({}), "invalid_mode"),
+    ] {
+        let res = call(
+            &r,
+            "PUT",
+            "/v1/byok/settings",
+            "alice",
+            &[],
+            Some(json!({"mode": mode, "pool": pool})),
+        )
+        .await;
+        assert_eq!(res.status, 400, "{pool}: {}", res.text);
+        assert_eq!(res.body["error"]["code"], code, "{pool}");
+    }
+}
+
+#[tokio::test]
+async fn deleting_a_key_and_the_summary() {
+    let r = rig().await;
+    alice_byok(&r).await;
+    let gone = call(&r, "DELETE", "/v1/byok/keys/anthropic", "alice", &[], None).await;
+    assert_eq!(gone.status, 204);
+    let again = call(&r, "DELETE", "/v1/byok/keys/anthropic", "alice", &[], None).await;
+    assert_eq!(again.status, 404);
+    // Back to credit: a normal request is held again, and the router key is used.
+    let res = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        "alice",
+        &[],
+        Some(hi("claude-haiku-5-5")),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.text);
+    assert_eq!(sent_keys(&r), [ROUTER_KEY]);
+    let sum = call(&r, "GET", "/v1/usage/summary?days=7", "alice", &[], None).await;
+    assert_eq!(sum.status, 200, "{}", sum.text);
+    assert_eq!(sum.body["days"].as_array().unwrap().len(), 7);
+    let bad = call(&r, "GET", "/v1/usage/summary?days=0", "alice", &[], None).await;
+    assert_eq!(bad.status, 400);
+}
+
+#[tokio::test]
+async fn the_key_is_in_no_response() {
+    let r = rig().await;
+    alice_byok(&r).await;
+    let mut seen = Vec::new();
+    for (m, uri, body) in [
+        ("GET", "/v1/byok", None),
+        ("POST", "/v1/chat/completions", Some(hi("claude-haiku-5-5"))),
+        (
+            "PUT",
+            "/v1/byok/keys/anthropic",
+            Some(json!({"api_key": "x"})),
+        ),
+    ] {
+        seen.push(call(&r, m, uri, "alice", &[], body).await.text);
+    }
+    assert!(seen.iter().all(|t| !t.contains("USERS-OWN-KEY")));
+}
+
+#[tokio::test]
+async fn an_anthropic_key_that_is_not_scoped_sends_the_persons_workspace_and_only_theirs() {
+    let r = rig().await;
+    let put = call(
+        &r,
+        "PUT",
+        "/v1/byok/keys/anthropic",
+        "alice",
+        &[],
+        Some(json!({"api_key": USER_KEY, "workspace_id": "wrkspc_01Abc"})),
+    )
+    .await;
+    assert_eq!(put.status, 200, "{}", put.text);
+    assert_eq!(put.body["workspace_id"], "wrkspc_01Abc");
+    let set = call(
+        &r,
+        "PUT",
+        "/v1/byok/settings",
+        "alice",
+        &[],
+        Some(json!({"mode": "byok", "pool": {"lite": ["claude-haiku-5-5"]}})),
+    )
+    .await;
+    assert_eq!(set.status, 200, "{}", set.text);
+    let res = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        "alice",
+        &[],
+        Some(hi("claude-haiku-5-5")),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.text);
+    let seen = r.anthropic.seen.lock().unwrap();
+    assert_eq!(seen[0].0["anthropic-workspace-id"], "wrkspc_01Abc");
+    assert_eq!(seen[0].0["x-api-key"], USER_KEY);
+}
+
+#[tokio::test]
+async fn a_workspace_id_is_refused_for_other_providers_and_when_it_is_not_plain() {
+    let r = rig().await;
+    for (provider, ws) in [
+        ("openai", "wrkspc_01Abc"),
+        ("anthropic", "has space"),
+        ("anthropic", "a/b"),
+    ] {
+        let res = call(
+            &r,
+            "PUT",
+            &format!("/v1/byok/keys/{provider}"),
+            "alice",
+            &[],
+            Some(json!({"api_key": USER_KEY, "workspace_id": ws})),
+        )
+        .await;
+        assert_eq!(res.status, 400, "{provider} {ws}: {}", res.text);
+        assert_eq!(res.body["error"]["code"], "invalid_workspace");
+    }
+    assert!(r.billing.byok_keys_of("acct_alice").is_empty());
+}
+
+#[tokio::test]
+async fn a_billing_without_the_byok_calls_leaves_every_account_in_credit_mode() {
+    // The fake answers 404 to an unknown path, as an older billing does.
+    let r = rig().await;
+    r.billing.hide_byok();
+    let res = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        "bob",
+        &[],
+        Some(hi("claude-haiku-5-5")),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.text);
+    assert_eq!(sent_keys(&r), [ROUTER_KEY]);
+    assert!(hold_calls(&r) >= 1);
+}

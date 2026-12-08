@@ -25,6 +25,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::auth::{AccountVerifier, AuthError, Caller, TeamRole};
+use crate::byok::{self, Mode as ByokMode};
 use crate::config::{Config, Limits};
 use crate::confirm::{self, Confirmer};
 use crate::error::ApiError;
@@ -84,6 +85,7 @@ pub struct AppState {
     ip_limit: Arc<RateLimiter>,
     client_ip_header: Option<Arc<str>>,
     key_cache: Arc<crate::console::KeyCache>,
+    byok_cache: Arc<crate::byok::ByokCache>,
     cors_origins: Arc<Vec<String>>,
 }
 
@@ -118,6 +120,7 @@ impl AppState {
             )),
             client_ip_header: config.client_ip_header.as_deref().map(Arc::from),
             key_cache: Arc::new(crate::console::KeyCache::default()),
+            byok_cache: Arc::new(crate::byok::ByokCache::default()),
             cors_origins: Arc::new(config.cors_origins.clone()),
         }
     }
@@ -163,6 +166,13 @@ pub fn app(state: AppState) -> Router {
         .route("/keys", get(list_keys).post(create_key))
         .route("/keys/{id}", axum::routing::delete(revoke_key))
         .route("/usage", get(usage))
+        .route("/usage/summary", get(usage_summary))
+        .route("/byok", get(byok_overview))
+        .route(
+            "/byok/keys/{provider}",
+            axum::routing::put(byok_put_key).delete(byok_delete_key),
+        )
+        .route("/byok/settings", axum::routing::put(byok_put_settings))
         .route("/trial/claim", post(claim_trial))
         .route_layer(middleware::from_fn_with_state(state.clone(), guard));
     Router::new()
@@ -825,6 +835,7 @@ fn candidates(registry: &Registry, target: &Target) -> Vec<Candidate> {
             registry.resolve(model).map(|provider| Candidate {
                 model: model.clone(),
                 provider,
+                creds: None,
             })
         })
         .collect()
@@ -893,6 +904,75 @@ async fn usage(
     crate::console::usage(state.meter.as_ref(), &caller, query).await
 }
 
+/// The models a person may choose from, taken from the routing config that is running.
+fn byok_catalog(state: &AppState) -> Vec<crate::byok::CatalogEntry> {
+    state
+        .planner
+        .as_ref()
+        .map(|p| crate::byok::catalog(&p.store().current()))
+        .unwrap_or_default()
+}
+
+/// `GET /v1/usage/summary`: totals per day and per model for the dashboard.
+async fn usage_summary(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    axum::extract::Query(query): axum::extract::Query<crate::byok_console::SummaryQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    crate::byok_console::summary(state.meter.as_ref(), &caller, query).await
+}
+
+/// `GET /v1/byok`: mode, model pool, stored keys (last 4 only) and the models on offer.
+async fn byok_overview(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    crate::byok_console::overview(state.meter.as_ref(), &caller, &byok_catalog(&state)).await
+}
+
+/// `PUT /v1/byok/keys/{provider}`: store the key of a provider (see `byok_console.rs`).
+async fn byok_put_key(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    axum::extract::Path(provider): axum::extract::Path<String>,
+    ApiJson(body): ApiJson<crate::byok_console::KeyBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    crate::byok_console::put_key(
+        state.meter.as_ref(),
+        &state.byok_cache,
+        &caller,
+        &provider,
+        body,
+    )
+    .await
+}
+
+/// `DELETE /v1/byok/keys/{provider}`: remove a stored key.
+async fn byok_delete_key(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    axum::extract::Path(provider): axum::extract::Path<String>,
+) -> Result<StatusCode, ApiError> {
+    crate::byok_console::delete_key(state.meter.as_ref(), &state.byok_cache, &caller, &provider)
+        .await
+}
+
+/// `PUT /v1/byok/settings`: the mode and the models the router may use.
+async fn byok_put_settings(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    ApiJson(body): ApiJson<crate::byok_console::SettingsBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    crate::byok_console::put_settings(
+        state.meter.as_ref(),
+        &state.byok_cache,
+        &caller,
+        &byok_catalog(&state),
+        body,
+    )
+    .await
+}
+
 /// `POST /v1/trial/claim`: claim the free trial credit (billing decides, see `console.rs`).
 async fn claim_trial(
     State(state): State<AppState>,
@@ -931,7 +1011,7 @@ async fn cors(State(state): State<AppState>, req: Request, next: Next) -> Respon
         let h = res.headers_mut();
         h.insert(
             header::ACCESS_CONTROL_ALLOW_METHODS,
-            header::HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+            header::HeaderValue::from_static("GET, POST, PUT, DELETE, OPTIONS"),
         );
         h.insert(
             header::ACCESS_CONTROL_ALLOW_HEADERS,
@@ -970,7 +1050,22 @@ async fn chat_completions(
     let model = req.model.clone();
     let wants_json = req.wants_json();
     let byok_key = header_str(&headers, HEADER_PROVIDER_KEY).map(str::to_owned);
-    let byok = byok_key.is_some();
+    let own_key = byok_key.is_some();
+    // An account in `byok` mode uses the provider keys it stored in the console.
+    let hosted = hosted_byok(&state, &caller, &headers, own_key).await?;
+    if let Some(res) = &hosted
+        && !res.can_pay_route
+    {
+        return Err(ApiError::new(
+            StatusCode::PAYMENT_REQUIRED,
+            "billing_error",
+            "insufficient_credit",
+            "not enough credit for the route fee of this request",
+        )
+        .with_extra("resumable", json!(true))
+        .with_extra("requested_micro", json!(res.route_fee_micro)));
+    }
+    let byok = own_key || hosted.is_some();
 
     // A request that names a real model is never routed. Only the virtual model is.
     let planner = state
@@ -985,6 +1080,7 @@ async fn chat_completions(
             Some(provider) => Some(Candidate {
                 model: model.clone(),
                 provider,
+                creds: None,
             }),
             None => {
                 let e = ApiError::new(
@@ -1025,7 +1121,7 @@ async fn chat_completions(
         route: None,
     };
 
-    if planner.is_some() && byok {
+    if planner.is_some() && own_key {
         return Err(ctx.fail(ApiError::invalid_request(
             "routing_needs_credit",
             "the routed model cannot be used with your own provider key; name the model you want",
@@ -1041,16 +1137,79 @@ async fn chat_completions(
     let fingerprint = confirm::fingerprint(&norm);
 
     let (chain, route) = match (named, planner) {
-        (Some(only), _) => (vec![only], None),
+        (Some(only), _) => {
+            match &hosted {
+                None => (vec![only], None),
+                Some(res) => {
+                    let steps = byok::chain_for_model(res, &only.model, &|m| provider_id_of(&state.registry, m))
+                    .ok_or_else(|| {
+                        ctx.fail(ApiError::new(
+                            StatusCode::NOT_FOUND,
+                            "invalid_request_error",
+                            "model_not_in_pool",
+                            "this model is not in your list or has no key; choose it in the console",
+                        ))
+                    })?;
+                    (byok_candidates(&state.registry, res, &steps), None)
+                }
+            }
+        }
         (None, Some(planner)) => {
             let rc = route_context(&headers, &norm, wants_json);
             // Only a key the client chose: a generated one never comes back.
             let client_key = header_str(&headers, "idempotency-key").filter(|k| valid_id(k));
-            let plan = planner
+            let mut plan = planner
                 .plan(&rc, norm.max_tokens, client_key)
                 .await
                 .map_err(|_| ctx.fail(ApiError::internal()))?;
-            let chain = candidates(&state.registry, &plan.target);
+            let (chain, escalation) = match &hosted {
+                None => {
+                    let chain = candidates(&state.registry, &plan.target);
+                    let esc = plan.escalate_to.clone().and_then(|t| {
+                        let chain = candidates(&state.registry, &t);
+                        chain
+                            .first()
+                            .is_some_and(|c| c.model == t.model)
+                            .then_some((t, chain))
+                    });
+                    (chain, esc)
+                }
+                Some(res) => {
+                    // The scorer picked a tier; the person's own list decides which models serve it.
+                    let of = |m: &str| provider_id_of(&state.registry, m);
+                    let (tier, steps) = byok::chain_for_tier(res, plan.target.tier, &of)
+                        .ok_or_else(|| {
+                            ctx.fail(ApiError::invalid_request(
+                                "byok_no_model",
+                                "none of the models you chose has a key; open the console and check your models",
+                            ))
+                        })?;
+                    plan.target = Target {
+                        tier,
+                        model: steps[0].model.clone(),
+                        fallbacks: steps.iter().skip(1).map(|s| s.model.clone()).collect(),
+                    };
+                    // One step up from the tier that really answers, when the person listed models there.
+                    plan.escalate_to = None;
+                    let mut esc = None;
+                    if plan.scored_by != "replay"
+                        && let Some(up) = tier.up()
+                        && let Some(up_steps) = res
+                            .pool
+                            .get(up.as_str())
+                            .map(|models| byok::chain_for_pool(res, models, &of))
+                            .filter(|s| !s.is_empty())
+                    {
+                        let t = Target {
+                            tier: up,
+                            model: up_steps[0].model.clone(),
+                            fallbacks: up_steps.iter().skip(1).map(|s| s.model.clone()).collect(),
+                        };
+                        esc = Some((t, byok_candidates(&state.registry, res, &up_steps)));
+                    }
+                    (byok_candidates(&state.registry, res, &steps), esc)
+                }
+            };
             // The first one has to be the tier's own model: it is what the request is priced as.
             let Some(first) = chain.first().filter(|c| c.model == plan.target.model) else {
                 return Err(ctx.fail(ApiError::internal()));
@@ -1067,13 +1226,6 @@ async fn chat_completions(
             ctx.provider_id = first.provider.id();
             ctx.model.clone_from(&plan.target.model);
             ctx.route = Some(route_info(&plan));
-            let escalation = plan.escalate_to.clone().and_then(|t| {
-                let chain = candidates(&state.registry, &t);
-                chain
-                    .first()
-                    .is_some_and(|c| c.model == t.model)
-                    .then_some((t, chain))
-            });
             (
                 chain,
                 Some(Route {
@@ -1085,7 +1237,19 @@ async fn chat_completions(
         }
         (None, None) => return Err(ctx.fail(ApiError::internal())),
     };
-    let creds = Credentials { api_key: byok_key };
+    // In hosted BYOK a named model is served by its own provider with the person's key; the
+    // model of a named request is the one the person asked for.
+    if hosted.is_some()
+        && let Some(first) = chain.first()
+    {
+        norm.model.clone_from(&first.model);
+        ctx.provider_id = first.provider.id();
+    }
+    let creds = Credentials {
+        api_key: byok_key,
+        endpoint: None,
+        workspace_id: None,
+    };
 
     // The rest runs in its own task. A client that hangs up drops this handler, and the
     // reservation must still be settled, so nothing after the reserve may be cancelled with it.
@@ -1110,6 +1274,10 @@ async fn chat_completions(
             route,
             health: (!byok).then(|| Arc::clone(&state.health)),
             fallback: state.fallback,
+            report: hosted.is_some().then(|| ByokReport {
+                meter: Arc::clone(&state.meter),
+                account_id: caller_account(&caller),
+            }),
         },
     ));
     job.await.map_err(|_| ApiError::internal())?
@@ -1136,6 +1304,124 @@ struct Job {
     /// nothing about the provider.
     health: Option<Arc<Health>>,
     fallback: FallbackSettings,
+    /// Hosted BYOK: tell billing the request was answered, so it is recorded and the route fee charged.
+    report: Option<ByokReport>,
+}
+
+/// Reports an answered hosted BYOK request to billing. It runs on its own task so the answer
+/// is not held up, and a failure is logged: the person already has the answer.
+#[derive(Clone)]
+struct ByokReport {
+    meter: Arc<dyn Meter>,
+    account_id: String,
+}
+
+impl ByokReport {
+    fn send(&self, ctx: &Ctx, tier: Option<&str>, usage: Usage, outcome: &str, estimated: bool) {
+        let outcome = if estimated {
+            format!("{outcome}+estimated")
+        } else {
+            outcome.to_owned()
+        };
+        let body = json!({
+            "request_id": ctx.request_id,
+            "provider": ctx.provider_id,
+            "model": ctx.model,
+            "route_tier": tier,
+            "tokens_in": usage.input,
+            "tokens_out": usage.output,
+            "tokens_cache_read": usage.cache_read,
+            "tokens_cache_write": usage.cache_write,
+            "tokens_reasoning": usage.reasoning,
+            "outcome": outcome,
+        });
+        let key = byok_key(&ctx.request_id);
+        let meter = Arc::clone(&self.meter);
+        let account = self.account_id.clone();
+        let request_id = ctx.request_id.clone();
+        tokio::spawn(async move {
+            if let Err(err) = meter.byok_record(&account, &body, &key).await {
+                tracing::error!(%request_id, error = %err, "byok request not recorded, no route fee charged");
+            }
+        });
+    }
+}
+
+/// The idempotency key of the report of a request. Billing takes at most 128 characters.
+fn byok_key(request_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    if request_id.len() <= 100 {
+        return format!("byok:{request_id}");
+    }
+    let digest = Sha256::digest(request_id.as_bytes());
+    let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    format!("byok:{hex}")
+}
+
+fn caller_account(caller: &Caller) -> String {
+    match caller {
+        Caller::Account(who) | Caller::Key(who) => who.account_id.clone(),
+        Caller::Service => String::new(),
+    }
+}
+
+/// The provider id of the adapter that serves a model.
+fn provider_id_of(registry: &Registry, model: &str) -> Option<String> {
+    registry.resolve(model).map(|p| p.id().to_owned())
+}
+
+/// The candidates of a BYOK chain: each carries the key of its own provider.
+fn byok_candidates(
+    registry: &Registry,
+    res: &byok::Resolution,
+    steps: &[byok::Step],
+) -> Vec<Candidate> {
+    steps
+        .iter()
+        .filter_map(|step| {
+            Some(Candidate {
+                model: step.model.clone(),
+                provider: registry.resolve(&step.model)?,
+                creds: byok::credentials_for(res, step),
+            })
+        })
+        .collect()
+}
+
+/// What billing says about the BYOK setup of the caller, when the request may use it: a person
+/// (or their API key) on their own wallet, not bringing a key in the header. Billing without
+/// BYOK counts as no BYOK. Billing failing is an error: the request would need it anyway.
+async fn hosted_byok(
+    state: &AppState,
+    caller: &Caller,
+    headers: &HeaderMap,
+    own_key: bool,
+) -> Result<Option<Arc<byok::Resolution>>, ApiError> {
+    let (Caller::Account(who) | Caller::Key(who)) = caller else {
+        return Ok(None);
+    };
+    if own_key || !state.meter.charges() || header_str(headers, HEADER_TEAM).is_some() {
+        return Ok(None);
+    }
+    // Naming somebody else's wallet is refused later, by the owner check. Nothing is asked of
+    // billing for such a request.
+    if header_str(headers, HEADER_USER).is_some_and(|u| u != who.account_id) {
+        return Ok(None);
+    }
+    match state
+        .byok_cache
+        .resolve(state.meter.as_ref(), &who.account_id)
+        .await
+    {
+        Ok(res) if res.mode == ByokMode::Byok => Ok(Some(res)),
+        // A billing that has no BYOK (not configured, or an older version without the call, 404)
+        // means every account is in credit mode, so a deploy of the router before billing is safe.
+        Ok(_)
+        | Err(crate::meter::ConsoleError::NotConfigured | crate::meter::ConsoleError::NotFound) => {
+            Ok(None)
+        }
+        Err(err) => Err(crate::console::console_error(&err)),
+    }
 }
 
 /// The usage to charge for a finished answer, and whether it is the router's own count.
@@ -1289,6 +1575,7 @@ async fn execute(
     job: Job,
 ) -> Result<Response, ApiError> {
     let byok = ctx.byok;
+    let hosted_byok_request = job.report.is_some();
     let stream = ctx.stream;
     // The request is priced as its first model, whoever ends up serving it.
     let Some(primary) = chain.first() else {
@@ -1356,7 +1643,15 @@ async fn execute(
                 if let Some(s) = &mut settler {
                     s.note_served(&served);
                 }
-                stream_response(events, norm, settler, ctx, &limits, served.breaker)
+                stream_response(
+                    events,
+                    norm,
+                    settler,
+                    ctx,
+                    &limits,
+                    served.breaker,
+                    job.report,
+                )
             }
             Err(err) => {
                 if let Some(s) = &settler {
@@ -1402,6 +1697,9 @@ async fn execute(
                 }
 
                 ctx.log("ok", None, usage, estimated);
+                if let Some(report) = &job.report {
+                    report.send(&ctx, served_tier, usage, "ok", estimated);
+                }
                 let body = ChatCompletion {
                     id: format!("chatcmpl-{}", Uuid::new_v4().simple()),
                     object: "chat.completion",
@@ -1456,6 +1754,9 @@ async fn execute(
     }
     if escalated {
         set_header(&mut response, HEADER_ESCALATED, "true");
+    }
+    if hosted_byok_request {
+        set_header(&mut response, "x-graphrt-byok", "true");
     }
     set_header(&mut response, "x-request-id", &rid);
     Ok(response)
@@ -1573,6 +1874,7 @@ fn stream_response(
     ctx: Ctx,
     limits: &Limits,
     breaker: Option<Arc<CircuitBreaker>>,
+    report: Option<ByokReport>,
 ) -> Response {
     let (tx, mut rx) = mpsc::channel::<Result<Bytes, Infallible>>(32);
     let max_stream = Duration::from_secs(limits.max_stream_secs);
@@ -1735,6 +2037,17 @@ fn stream_response(
             outcome
         };
         ctx.log(logged_outcome, error_code, charge, estimated);
+        if let Some(report) = &report
+            && !(nothing_produced && !complete)
+        {
+            report.send(
+                &ctx,
+                ctx.route.as_ref().map(|r| r.tier),
+                charge,
+                outcome,
+                estimated,
+            );
+        }
 
         match (&end, send_error) {
             (_, Some(err)) => {

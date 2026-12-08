@@ -186,6 +186,8 @@ fn console_failure(x: &Exchange) -> ConsoleError {
             code: code.to_owned(),
             message: message.to_owned(),
         },
+        // A billing without the setting that feature needs (BYOK master key): not "down".
+        503 if code == "not_configured" => ConsoleError::NotConfigured,
         500..=599 => ConsoleError::Unavailable,
         status => ConsoleError::Rejected(format!("{status} {code}")),
     }
@@ -660,6 +662,130 @@ impl Meter for BillingMeter {
             path.push_str(&format!("&limit={limit}"));
         }
         self.service_json(Method::GET, &path, None, true).await
+    }
+
+    async fn byok_resolve(&self, account_id: &str) -> Result<Value, ConsoleError> {
+        self.service_json(
+            Method::POST,
+            "/v1/service/byok/resolve",
+            Some(&json!({ "account_id": account_id })),
+            true,
+        )
+        .await
+    }
+
+    async fn byok_record(
+        &self,
+        account_id: &str,
+        usage: &Value,
+        key: &str,
+    ) -> Result<Value, ConsoleError> {
+        let mut body = usage.clone();
+        body["account_id"] = json!(account_id);
+        let token = self.settings.service_token.clone();
+        let x = self
+            .console_exchange(
+                Method::POST,
+                "/v1/service/byok/usage",
+                &token,
+                &[("idempotency-key", key)],
+                Some(&body),
+                // The idempotency key makes a repeat charge once.
+                true,
+            )
+            .await?;
+        if x.status.is_success() {
+            Ok(x.body)
+        } else {
+            Err(console_failure(&x))
+        }
+    }
+
+    async fn byok_put_key(
+        &self,
+        account_id: &str,
+        provider: &str,
+        label: &str,
+        api_key: &str,
+        endpoint: Option<&str>,
+        workspace_id: Option<&str>,
+    ) -> Result<Value, ConsoleError> {
+        self.service_json(
+            Method::PUT,
+            "/v1/service/byok/keys",
+            Some(&json!({
+                "account_id": account_id, "provider": provider, "label": label,
+                "api_key": api_key, "endpoint": endpoint, "workspace_id": workspace_id,
+            })),
+            true,
+        )
+        .await
+    }
+
+    async fn byok_keys(&self, account_id: &str) -> Result<Value, ConsoleError> {
+        self.service_json(
+            Method::GET,
+            &format!("/v1/service/byok/keys?account_id={}", encode(account_id)),
+            None,
+            true,
+        )
+        .await
+    }
+
+    async fn byok_delete_key(&self, account_id: &str, provider: &str) -> Result<(), ConsoleError> {
+        self.service_json(
+            Method::DELETE,
+            &format!(
+                "/v1/service/byok/keys/{}?account_id={}",
+                encode(provider),
+                encode(account_id)
+            ),
+            None,
+            true,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn byok_settings(&self, account_id: &str) -> Result<Value, ConsoleError> {
+        self.service_json(
+            Method::GET,
+            &format!(
+                "/v1/service/byok/settings?account_id={}",
+                encode(account_id)
+            ),
+            None,
+            true,
+        )
+        .await
+    }
+
+    async fn byok_put_settings(
+        &self,
+        account_id: &str,
+        mode: &str,
+        pool: &Value,
+    ) -> Result<Value, ConsoleError> {
+        self.service_json(
+            Method::PUT,
+            "/v1/service/byok/settings",
+            Some(&json!({ "account_id": account_id, "mode": mode, "pool": pool })),
+            true,
+        )
+        .await
+    }
+
+    async fn usage_summary(&self, account_id: &str, days: u32) -> Result<Value, ConsoleError> {
+        self.service_json(
+            Method::GET,
+            &format!(
+                "/v1/service/usage/summary?account_id={}&days={days}",
+                encode(account_id)
+            ),
+            None,
+            true,
+        )
+        .await
     }
 
     async fn claim_trial(&self, claim: &TrialClaim) -> Result<Value, ConsoleError> {

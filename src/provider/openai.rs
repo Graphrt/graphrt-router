@@ -96,10 +96,11 @@ impl OpenAiProvider {
                 // The body names the deployment too, and the reasoning model rules look at it.
                 let mut named = req.clone();
                 named.model = deployment.to_owned();
+                let base = creds.endpoint.as_deref().unwrap_or(&self.base_url);
                 self.http
                     .post(format!(
                         "{}/openai/deployments/{deployment}/chat/completions",
-                        self.base_url
+                        base.trim_end_matches('/')
                     ))
                     .query(&[("api-version", api_version.as_str())])
                     .header("api-key", key)
