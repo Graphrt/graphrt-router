@@ -18,6 +18,9 @@ use thiserror::Error;
 use super::Tier;
 use crate::provider::Registry;
 
+/// Billing refuses a rate above this (Rp 1,000,000,000 per dollar).
+const MAX_FX_MICRO: u64 = 1_000_000_000_000_000;
+
 const EMBEDDED: &str = include_str!("../../config/routing.default.json");
 
 /// Why a configuration was not accepted. The messages name config keys and models, never
@@ -162,9 +165,11 @@ pub struct PricingGuard {
     pub margin_bp: u32,
     pub fee_bp: u32,
     pub ppn_bp: u32,
-    /// Rupiah per US dollar, only to show a cost estimate in rupiah (`/v1/estimate`). It has to
-    /// follow the rate billing sells at, or the estimate drifts from the real charge.
-    pub usd_idr: u64,
+    /// Rupiah per US dollar times 1,000,000, and the safety buffer on top of it in basis points.
+    /// Same names and units as the `fx` of billing's price document (`pricing apply`), where the
+    /// rate is kept. Only used to show a cost estimate in rupiah; billing's own rate charges.
+    pub idr_per_usd_micro: u64,
+    pub fx_buffer_bp: u32,
 }
 
 impl Default for PricingGuard {
@@ -173,7 +178,9 @@ impl Default for PricingGuard {
             margin_bp: 3000,
             fee_bp: 150,
             ppn_bp: 991,
-            usd_idr: 16_000,
+            // The values of billing's infra/pricing/2026-12-07.json.
+            idr_per_usd_micro: 18_407_152_006,
+            fx_buffer_bp: 500,
         }
     }
 }
@@ -181,6 +188,19 @@ impl Default for PricingGuard {
 impl PricingGuard {
     /// Share of the sell price left to cover the provider, in basis points. None when the
     /// shares leave nothing.
+    /// The rate billing charges at: the rate plus the buffer, rounded up, as rupiah per dollar
+    /// times 1,000,000. None when the numbers are out of billing's range.
+    pub fn effective_idr_per_usd_micro(&self) -> Option<u64> {
+        if self.idr_per_usd_micro == 0
+            || self.idr_per_usd_micro > MAX_FX_MICRO
+            || self.fx_buffer_bp > 10_000
+        {
+            return None;
+        }
+        let scaled = u128::from(self.idr_per_usd_micro) * (10_000 + u128::from(self.fx_buffer_bp));
+        u64::try_from(scaled.div_ceil(10_000)).ok()
+    }
+
     pub fn cost_share_bp(&self) -> Option<u64> {
         let taken = u64::from(self.margin_bp) + u64::from(self.fee_bp) + u64::from(self.ppn_bp);
         10_000_u64.checked_sub(taken).filter(|s| *s > 0)
@@ -271,8 +291,11 @@ impl RoutingConfig {
                 }
             }
         }
-        if self.pricing_guard.usd_idr == 0 {
-            issues.push("pricing_guard.usd_idr must be above zero".into());
+        if self.pricing_guard.effective_idr_per_usd_micro().is_none() {
+            issues.push(
+                "pricing_guard: idr_per_usd_micro must be between 1 and 10^15 and fx_buffer_bp at most 10000"
+                    .into(),
+            );
         }
         match self.pricing_guard.cost_share_bp() {
             None => {

@@ -67,7 +67,8 @@ async fn estimate_from_declared_calls_is_in_rupiah_and_dollars_with_a_range() {
     assert_eq!(res.status, 200, "{}", res.body);
     let v = res.json();
     assert_eq!(v["basis"], "declared");
-    assert_eq!(v["usd_idr"], 16_000);
+    // Billing's rate of 2026-12-07 with its 5% buffer: 18407.152006 x 1.05.
+    assert_eq!(v["idr_per_usd_micro"], 19_327_509_607_u64);
     let total = &v["total"];
     let (low, exp, high) = (
         total["low"]["idr"].as_u64().unwrap(),

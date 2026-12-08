@@ -26,7 +26,7 @@ Send `recording` (the text of the file) or `calls`, not both.
 - With a `recording`, each model call is priced from the tokens it really used. `model` prices
   the same calls as if that model made them.
 
-The answer has `basis` (`recording` or `declared`), `usd_idr`, one line per call and `total`.
+The answer has `basis` (`recording` or `declared`), `idr_per_usd_micro` (the rate in use, buffer included), one line per call and `total`.
 Every cost is `{low, expected, high}` of `{usd_micro, idr}` (millionths of a dollar, whole rupiah
 rounded up):
 

@@ -87,7 +87,8 @@ pub struct CallEstimate {
 pub struct Estimate {
     /// `recording` or `declared`.
     pub basis: &'static str,
-    pub usd_idr: u64,
+    /// Rupiah per dollar times 1,000,000, buffer included: the rate billing charges at.
+    pub idr_per_usd_micro: u64,
     pub calls: Vec<CallEstimate>,
     pub total: Span<Money>,
     pub notes: Vec<&'static str>,
@@ -118,7 +119,7 @@ pub fn estimate(pricer: &Pricer<'_>, req: &EstimateRequest) -> Result<Estimate, 
     });
     Ok(Estimate {
         basis,
-        usd_idr: pricer.usd_idr(),
+        idr_per_usd_micro: pricer.idr_per_usd_micro(),
         calls,
         total,
         notes: vec![

@@ -91,7 +91,11 @@ impl<'a> Pricer<'a> {
         let share = guard.cost_share_bp().ok_or(CostError::NoSellPrice)?;
         let sell = u64::try_from((u128::from(provider) * 10_000).div_ceil(u128::from(share)))
             .unwrap_or(u64::MAX);
-        let idr = u64::try_from((u128::from(sell) * u128::from(guard.usd_idr)).div_ceil(1_000_000))
+        let fx = guard
+            .effective_idr_per_usd_micro()
+            .ok_or(CostError::NoSellPrice)?;
+        // micro USD x (IDR per USD x 10^6) / 10^12 = IDR
+        let idr = u64::try_from((u128::from(sell) * u128::from(fx)).div_ceil(1_000_000_000_000))
             .unwrap_or(u64::MAX);
         Ok(Money {
             usd_micro: sell,
@@ -105,8 +109,12 @@ impl<'a> Pricer<'a> {
         Ok(entry.cost_usd_micro(tokens.input, tokens.output))
     }
 
-    pub fn usd_idr(&self) -> u64 {
-        self.cfg.pricing_guard.usd_idr
+    /// The rate in use (buffer included) as rupiah per dollar times 1,000,000.
+    pub fn idr_per_usd_micro(&self) -> u64 {
+        self.cfg
+            .pricing_guard
+            .effective_idr_per_usd_micro()
+            .unwrap_or(0)
     }
 }
 
@@ -226,7 +234,7 @@ pub(crate) mod tests {
                 "standard": {"models": ["mid"]},
                 "pro": {"models": ["big"]},
             },
-            "pricing_guard": {"usd_idr": 16000},
+            "pricing_guard": {"idr_per_usd_micro": 16_000_000_000_u64, "fx_buffer_bp": 0},
         })
         .to_string();
         RoutingConfig::parse(&text).expect("config parses")

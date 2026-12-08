@@ -95,9 +95,9 @@ is checked every `ROUTER_ROUTING_RELOAD_SECS` (30; 0 = never) and picked up with
 
 ## Cost estimates
 
-`pricing_guard.usd_idr` (rupiah per dollar, default 16000) and the shares of `pricing_guard` give
-the sell price that [`/v1/estimate` and the savings calls](savings.md) show. Set them to what billing
-sells at.
+`pricing_guard` (`idr_per_usd_micro`, `fx_buffer_bp` and the shares, with billing's own names and
+defaults) gives the sell price that [`/v1/estimate` and the savings calls](savings.md) show. It is
+an estimate; the final charge follows billing.
 
 ## Not here yet
 
