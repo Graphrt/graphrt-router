@@ -365,6 +365,8 @@ mod tests {
             tools: Vec::new(),
             tool_choice: None,
             parallel_tool_calls: None,
+            seed: None,
+            reasoning_effort: None,
             response_format: None,
             cache: Default::default(),
         }

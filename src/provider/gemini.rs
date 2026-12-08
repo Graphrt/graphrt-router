@@ -189,6 +189,9 @@ fn request_body(req: &NormalizedRequest) -> Value {
         if !req.stop.is_empty() {
             obj.insert("stopSequences".into(), json!(req.stop));
         }
+        if let Some(seed) = req.seed {
+            obj.insert("seed".into(), json!(seed));
+        }
         match &req.response_format {
             None => {}
             Some(ResponseFormat::JsonObject) => {
@@ -610,6 +613,8 @@ mod tests {
             tools: Vec::new(),
             tool_choice: None,
             parallel_tool_calls: None,
+            seed: None,
+            reasoning_effort: None,
             response_format: None,
             cache: Default::default(),
         };

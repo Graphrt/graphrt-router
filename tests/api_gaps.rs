@@ -38,10 +38,10 @@ async fn refused(extra: Value) -> Value {
 
 #[tokio::test]
 async fn parameters_with_an_effect_are_refused_by_name() {
-    let v = refused(json!({"seed": 7, "presence_penalty": 0.5, "reasoning_effort": "high"})).await;
+    let v = refused(json!({"top_logprobs": 3, "presence_penalty": 0.5, "logprobs": true})).await;
     assert_eq!(v["error"]["code"], "unsupported_parameter");
     let msg = v["error"]["message"].as_str().unwrap();
-    for name in ["seed", "presence_penalty", "reasoning_effort"] {
+    for name in ["top_logprobs", "presence_penalty", "logprobs"] {
         assert!(msg.contains(name), "{msg}");
     }
 }
@@ -221,4 +221,105 @@ async fn models_needs_a_token() {
     let (router, _mock) = mock_router(Arc::new(NoopMeter));
     let r = send(&router, get_models("wrong")).await;
     assert_eq!(r.status, 401, "{}", r.body);
+}
+
+#[tokio::test]
+async fn seed_and_reasoning_effort_are_accepted_and_passed_where_the_provider_knows_them() {
+    let (url, fake) = start(Answer::Json(json!({
+        "id": "c", "model": "gpt-5",
+        "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 5, "completion_tokens": 3}
+    })))
+    .await;
+    let p = OpenAiProvider::new(&url, Some("sk-test".into())).unwrap();
+    let router = router_with(
+        Registry::new().with(Arc::new(p)),
+        Arc::new(NoopMeter),
+        &config(&[]),
+    );
+    let ask = |model: &str| {
+        json!({"model": model, "seed": 7, "reasoning_effort": "low",
+            "messages": [{"role": "user", "content": "one"}]})
+    };
+    let r = send(&router, post(&ask("gpt-5"), &[])).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let (_, _, sent) = fake.last();
+    assert_eq!(sent["seed"], 7);
+    assert_eq!(sent["reasoning_effort"], "low");
+    // A model that does not reason would answer 400 to the field, so it is not sent.
+    let r = send(&router, post(&ask("gpt-4o-mini"), &[])).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let (_, _, sent) = fake.last();
+    assert_eq!(sent["seed"], 7);
+    assert!(sent.get("reasoning_effort").is_none());
+}
+
+#[tokio::test]
+async fn gemini_gets_the_seed_and_claude_is_not_sent_one() {
+    let (url, fake) = start(Answer::Json(json!({
+        "candidates": [{"content": {"role": "model", "parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+        "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 3}
+    })))
+    .await;
+    let p = GeminiProvider::new(&url, Some("k".into())).unwrap();
+    let router = router_with(
+        Registry::new().with(Arc::new(p)),
+        Arc::new(NoopMeter),
+        &config(&[]),
+    );
+    let body = json!({"model": "gemini-2.5-flash-lite", "seed": 9, "reasoning_effort": "high",
+        "messages": [{"role": "user", "content": "one"}]});
+    let r = send(&router, post(&body, &[])).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let (_, _, sent) = fake.last();
+    assert_eq!(sent["generationConfig"]["seed"], 9);
+
+    let (url, fake) = common::fake::start_fake(common::fake::Answer::Json(json!({
+        "id": "m", "type": "message", "role": "assistant", "model": "claude-haiku-5-5",
+        "content": [{"type": "text", "text": "ok"}], "stop_reason": "end_turn",
+        "usage": {"input_tokens": 5, "output_tokens": 3}
+    })))
+    .await;
+    let p = AnthropicProvider::new(&url, Some("k".into())).unwrap();
+    let router = router_with(
+        Registry::new().with(Arc::new(p)),
+        Arc::new(NoopMeter),
+        &config(&[]),
+    );
+    let body = json!({"model": "claude-haiku-5-5", "seed": 9, "reasoning_effort": "high",
+        "messages": [{"role": "user", "content": "one"}]});
+    let r = send(&router, post(&body, &[])).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let seen = fake.seen.lock().unwrap();
+    assert!(seen[0].1.get("seed").is_none() && seen[0].1.get("reasoning_effort").is_none());
+}
+
+#[tokio::test]
+async fn a_bad_reasoning_effort_is_refused() {
+    let v = refused(json!({"reasoning_effort": "extreme"})).await;
+    assert_eq!(v["error"]["code"], "invalid_reasoning_effort");
+}
+
+#[tokio::test]
+async fn every_field_the_graphrt_runtime_sends_by_default_is_accepted() {
+    // graphrt-llm builds: model, messages, stream, stream_options, tools, tool_choice,
+    // temperature, top_p, max_tokens or max_completion_tokens, stop and response_format.
+    let (router, mock) = mock_router(Arc::new(NoopMeter));
+    for key in ["max_tokens", "max_completion_tokens"] {
+        mock.push(graphrt_router::provider::mock::Script::Reply {
+            pieces: vec!["ok".into()],
+            usage: Default::default(),
+            finish: graphrt_router::provider::FinishReason::Stop,
+        });
+        let body = chat_request(json!({
+            "stream": false, "stream_options": {"include_usage": true},
+            "temperature": 0.2, "top_p": 0.9, key: 200, "stop": ["END"],
+            "tools": [{"type": "function", "function": {"name": "t", "description": "d",
+                "parameters": {"type": "object", "properties": {}}}}],
+            "tool_choice": "auto",
+            "response_format": {"type": "json_object"}
+        }));
+        let r = send(&router, post(&body, &[])).await;
+        assert_eq!(r.status, 200, "{key}: {}", r.body);
+    }
 }

@@ -225,8 +225,8 @@ fn is_default_value(name: &str, v: &Value) -> bool {
     match name {
         "presence_penalty" | "frequency_penalty" => v.as_f64() == Some(0.0),
         "logprobs" => v.is_null() || v == &Value::Bool(false),
-        "top_logprobs" | "seed" | "reasoning_effort" | "service_tier" | "prediction" | "audio"
-        | "modalities" | "web_search_options" | "logit_bias" => {
+        "top_logprobs" | "service_tier" | "prediction" | "audio" | "modalities"
+        | "web_search_options" | "logit_bias" => {
             v.is_null() || v.as_object().is_some_and(serde_json::Map::is_empty)
         }
         _ => false,
@@ -294,6 +294,14 @@ fn parse_response_format(raw: Option<&Value>) -> Result<Option<ResponseFormat>, 
 pub fn normalize(req: ChatRequest, limits: &Limits) -> Result<NormalizedRequest, ApiError> {
     check_unsupported(&req.other)?;
     let response_format = parse_response_format(req.response_format.as_ref())?;
+    if let Some(e) = &req.reasoning_effort
+        && !["none", "minimal", "low", "medium", "high"].contains(&e.as_str())
+    {
+        return Err(ApiError::invalid_request(
+            "invalid_reasoning_effort",
+            "reasoning_effort must be none, minimal, low, medium or high",
+        ));
+    }
     if req.functions.is_some() {
         return Err(unsupported(
             "unsupported_feature",
@@ -458,6 +466,8 @@ pub fn normalize(req: ChatRequest, limits: &Limits) -> Result<NormalizedRequest,
         tool_choice,
         cache,
         response_format,
+        seed: req.seed,
+        reasoning_effort: req.reasoning_effort,
     })
 }
 

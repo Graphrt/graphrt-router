@@ -46,6 +46,10 @@ pub struct ChatRequest {
     /// on to the provider; the router also checks the answer is JSON when routing on its own.
     #[serde(default)]
     pub response_format: Option<Value>,
+    #[serde(default)]
+    pub seed: Option<i64>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
     /// Every field the router has no meaning for. `normalize` refuses the ones that would change
     /// the answer, so a client never thinks a parameter was applied when it was not.
     #[serde(flatten)]
