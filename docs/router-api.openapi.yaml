@@ -478,7 +478,7 @@ components:
                 description: >
                   A string, or an array of parts: `{"type": "text", "text"}` and, in a user message,
                   `{"type": "image_url", "image_url": {"url", "detail"?}}` (or the URL as a string).
-                  The url is a data URL (png, jpeg, gif, webp, 5 MiB, 16 per request) or a public
+                  The url is a data URL (png, jpeg, gif, webp, 5 MiB, 10 per request) or a public
                   https host name, which the provider fetches (the router never does); see
                   docs/images.md. null for an assistant message that only made tool calls. For
                   role tool it is the result of the call, as text.

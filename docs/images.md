@@ -21,8 +21,8 @@ Azure act on it. Text and pictures keep their order for every provider.
 | Where | `user` messages only. A picture in a `system`, `assistant` or `tool` message is `unsupported_content` |
 | Type | `image/png`, `image/jpeg`, `image/gif`, `image/webp`. The bytes must really be that type (checked from the first bytes), an SVG or a lying type is refused |
 | Size | 5 MiB per picture after base64 decoding (`ROUTER_MAX_IMAGE_BYTES`), the limit of Anthropic |
-| Count | 16 per request, over all its messages (`ROUTER_MAX_IMAGES`) |
-| Body | The request body may be 16 MiB (`ROUTER_MAX_BODY_BYTES`, it was 2 MiB; a base64 screenshot is 1.3 to 2 MiB) |
+| Count | 10 per request, over all its messages (`ROUTER_MAX_IMAGES`) |
+| Body | The request body may be 8 MiB (`ROUTER_MAX_BODY_BYTES`, it was 2 MiB; a base64 screenshot is 0.3 to 2 MiB. The router task has 512 MB of memory and holds a request several times over, so the limit is not raised further. The edge (nginx `client_max_body_size`) must allow the same) |
 | Address | `https` only, port 443, a host name. No IP number (so no `169.254.169.254`, loopback or private network, in any spelling), no `localhost`, no name ending in `.local`, `.internal`, `.localhost`, `.lan`, a name without a dot, no user name or password in it, at most 2048 bytes |
 
 ### Why an address is not downloaded

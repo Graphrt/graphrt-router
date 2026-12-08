@@ -67,8 +67,8 @@ impl Default for Limits {
     fn default() -> Self {
         Self {
             // Room for a few base64 screenshots (a picture is 4/3 of its size in the body).
-            max_body_bytes: 16 * 1024 * 1024,
-            max_images: 16,
+            max_body_bytes: 8 * 1024 * 1024,
+            max_images: 10,
             max_image_bytes: 5 * 1024 * 1024,
             default_max_tokens: 4096,
             max_output_tokens: 32_000,

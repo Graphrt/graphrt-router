@@ -303,7 +303,7 @@ async fn size_and_count_limits_hold() {
     let (url, _fake) = start(Answer::Json(openai_reply())).await;
     let router = openai_router(&url, Arc::new(NoopMeter));
     let mut messages = Vec::new();
-    for _ in 0..17 {
+    for _ in 0..11 {
         messages.push(json!({"role": "user", "content": [image(&png_url())]}));
         messages.push(json!({"role": "assistant", "content": "ok"}));
     }
