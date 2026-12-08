@@ -39,6 +39,8 @@ pub struct RoutePlan {
     pub config_version: u64,
     /// Tokens the scorer spent at a paid service, to be billed with the request.
     pub scorer_cost: Option<ScorerCost>,
+    /// Jev's weights were nudged by `jev.hint_bias` for the request's task hint.
+    pub bias_applied: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -91,7 +93,7 @@ impl Planner {
     ) -> Result<RoutePlan, NoModel> {
         let cfg = self.store.current();
         let remembered = key.and_then(|k| self.remembered(k));
-        let (score, scored_by, fallback_reason) = match &self.hosted {
+        let (mut score, scored_by, fallback_reason) = match &self.hosted {
             _ if remembered.is_some() => (
                 TierScore {
                     weights: TierWeights {
@@ -111,6 +113,21 @@ impl Planner {
             },
             None => (self.rules.score_now(ctx, &cfg), "rules", None),
         };
+
+        // A nudge on Jev's weights for this task hint. Jev still decides; the confidence floor,
+        // the cost ceiling and the escalation below apply as ever.
+        let mut bias_applied = false;
+        if scored_by == "jev"
+            && remembered.is_none()
+            && let Some(bias) = ctx.hint.as_ref().and_then(|h| cfg.jev.hint_bias.get(h))
+        {
+            score.weights = TierWeights {
+                lite: score.weights.lite + bias.lite,
+                standard: score.weights.standard + bias.standard,
+                pro: score.weights.pro + bias.pro,
+            };
+            bias_applied = true;
+        }
 
         let mut tier = remembered.unwrap_or_else(|| score.weights.best());
         let mut raised = false;
@@ -163,6 +180,7 @@ impl Planner {
             capped_by_cost: capped,
             config_version: cfg.version,
             scorer_cost: score.cost,
+            bias_applied,
         })
     }
 }
@@ -329,6 +347,91 @@ mod tests {
         assert_eq!(plan.target.tier, Tier::Pro, "jev, not the hint, decides");
         assert_eq!(plan.scored_by, "jev");
         assert_eq!(plan.scorer_cost.map(|c| c.input_tokens), Some(10));
+    }
+
+    #[tokio::test]
+    async fn a_hint_bias_nudges_jevs_weights_but_jev_and_its_floor_still_decide() {
+        let bias = |edit: &mut serde_json::Value| {
+            edit["jev"] = serde_json::json!({"hint_bias": {"extract": {"lite": 0.3}}});
+        };
+        // Jev leans standard (0.5 vs 0.4); the nudge for this hint tips it to lite.
+        let p = Planner::new(store(bias), Some(Stub::ok(w(0.4, 0.5, 0.1), 0.9)));
+        let plan = p
+            .plan(&ctx(Some("extract"), 100), 100, None)
+            .await
+            .expect("plan");
+        assert_eq!((plan.target.tier, plan.bias_applied), (Tier::Lite, true));
+        assert!((plan.weights.lite - 0.7).abs() < 1e-9);
+        // Another hint, or none, is untouched.
+        let p = Planner::new(store(bias), Some(Stub::ok(w(0.4, 0.5, 0.1), 0.9)));
+        let plan = p
+            .plan(&ctx(Some("code"), 100), 100, None)
+            .await
+            .expect("plan");
+        assert_eq!(
+            (plan.target.tier, plan.bias_applied),
+            (Tier::Standard, false)
+        );
+        // A nudge does not beat a clear Jev answer.
+        let p = Planner::new(store(bias), Some(Stub::ok(w(0.0, 0.1, 0.9), 0.9)));
+        let plan = p
+            .plan(&ctx(Some("extract"), 100), 100, None)
+            .await
+            .expect("plan");
+        assert_eq!(plan.target.tier, Tier::Pro);
+        // Jev unsure: the tier still goes up one from where the nudge put it.
+        let p = Planner::new(store(bias), Some(Stub::ok(w(0.4, 0.5, 0.1), 0.2)));
+        let plan = p
+            .plan(&ctx(Some("extract"), 100), 100, None)
+            .await
+            .expect("plan");
+        assert_eq!(
+            (plan.target.tier, plan.raised_for_confidence),
+            (Tier::Standard, true)
+        );
+        // The rules alone (no Jev) have their own hint rule and ignore the nudge.
+        let p = Planner::new(store(bias), None);
+        let plan = p
+            .plan(&ctx(Some("extract"), 100), 100, None)
+            .await
+            .expect("plan");
+        assert!(!plan.bias_applied);
+    }
+
+    #[test]
+    fn a_bias_outside_the_range_or_for_a_bad_hint_is_refused() {
+        let v = |edit: &dyn Fn(&mut serde_json::Value)| {
+            let mut v: serde_json::Value =
+                serde_json::from_str(include_str!("../../config/routing.default.json"))
+                    .expect("json");
+            edit(&mut v);
+            RoutingConfig::parse(&v.to_string()).expect("parses")
+        };
+        let registry = {
+            use crate::provider::Registry;
+            Registry::new()
+                .with(Arc::new(
+                    AnthropicProvider::new("http://unused", None).expect("client"),
+                ))
+                .with(Arc::new(
+                    crate::provider::openai::OpenAiProvider::new("http://unused", None)
+                        .expect("client"),
+                ))
+                .with(Arc::new(
+                    crate::provider::gemini::GeminiProvider::new("http://unused", None)
+                        .expect("client"),
+                ))
+        };
+        let too_big =
+            v(&|c| c["jev"] = serde_json::json!({"hint_bias": {"extract": {"lite": 1.5}}}));
+        assert!(too_big.validate(&registry).is_err());
+        let bad_name =
+            v(&|c| c["jev"] = serde_json::json!({"hint_bias": {"Bad Hint!": {"lite": 0.2}}}));
+        assert!(bad_name.validate(&registry).is_err());
+        let fine =
+            v(&|c| c["jev"] = serde_json::json!({"hint_bias": {" Extract ": {"lite": 0.2}}}));
+        assert!(fine.validate(&registry).is_ok());
+        assert!(fine.jev.hint_bias.contains_key("extract"));
     }
 
     #[tokio::test]

@@ -17,6 +17,7 @@ pub mod openai;
 pub mod provider;
 pub mod ratelimit;
 pub mod routing;
+pub mod savings;
 pub mod shutdown;
 pub mod topup;
 pub mod wallet;

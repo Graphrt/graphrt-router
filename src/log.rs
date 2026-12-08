@@ -15,6 +15,8 @@ pub struct RouteInfo {
     /// Why the hosted scorer did not answer, when it was asked.
     pub fallback_reason: Option<&'static str>,
     pub raised_for_confidence: bool,
+    /// `jev.hint_bias` nudged Jev's weights for the task hint.
+    pub hint_bias: bool,
     pub capped_by_cost: bool,
     /// Why the answer was sent up one tier, when it was.
     pub escalation: Option<&'static str>,
@@ -74,6 +76,7 @@ impl RequestLog<'_> {
             scored_by = self.route.map(|r| r.scored_by),
             route_fallback = self.route.and_then(|r| r.fallback_reason),
             tier_raised = self.route.map(|r| r.raised_for_confidence),
+            hint_bias = self.route.map(|r| r.hint_bias),
             cost_capped = self.route.map(|r| r.capped_by_cost),
             escalation = self.route.and_then(|r| r.escalation),
             routing_version = self.route.map(|r| r.config_version),

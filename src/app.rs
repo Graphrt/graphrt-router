@@ -182,6 +182,7 @@ pub fn app(state: AppState) -> Router {
         )
         .route("/byok/settings", axum::routing::put(byok_put_settings))
         .route("/trial/claim", post(claim_trial))
+        .merge(crate::savings::http::routes())
         .route_layer(middleware::from_fn_with_state(state.clone(), guard));
     Router::new()
         .route("/healthz", get(healthz))
@@ -383,7 +384,7 @@ async fn guard(
     Ok(next.run(req).await)
 }
 
-struct ApiJson<T>(T);
+pub(crate) struct ApiJson<T>(pub(crate) T);
 
 impl<S, T> FromRequest<S> for ApiJson<T>
 where
@@ -917,6 +918,7 @@ fn route_info(plan: &RoutePlan) -> RouteInfo {
         scored_by: plan.scored_by,
         fallback_reason: plan.fallback_reason,
         raised_for_confidence: plan.raised_for_confidence,
+        hint_bias: plan.bias_applied,
         capped_by_cost: plan.capped_by_cost,
         escalation: None,
         config_version: plan.config_version,

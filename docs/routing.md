@@ -22,6 +22,15 @@ The answer carries `x-graphrt-tier`. The log line carries `tier`, `scored_by`, `
 (why Jev did not answer), `tier_raised`, `cost_capped`, `escalation`, `routing_version` and
 `scorer_input_tokens`. No prompt text.
 
+## Leaning Jev's weights for a task hint
+
+`jev.hint_bias` maps a task hint (`x-graphrt-task`) to a number per tier, between -1 and 1, **added**
+to the weights Jev gives that tier before the heaviest tier is chosen. It is how a finding such as
+"the `extract` node is served as well by the lite tier" ([savings.md](savings.md)) reaches routing
+without replacing Jev: Jev still weighs every request, a clear answer for another tier is not
+overruled, and the confidence floor, the cost ceiling and the escalation apply as before. It does
+nothing when Jev is not the scorer. The log line carries `hint_bias` (true when it was applied).
+
 ## Escalation
 
 When a non streaming answer from `lite` or `standard` fails a simple check, it is redone once on
@@ -71,7 +80,7 @@ is checked every `ROUTER_ROUTING_RELOAD_SECS` (30; 0 = never) and picked up with
   "rules": { "default_tier": "standard", "lite_max_input_tokens": 8000,
              "hints": { "extract": "lite", "analyze": "pro" },
              "keywords": { "lite": ["translate"], "pro": ["architecture"] } },
-  "jev": { "confidence_floor": 0.6 },
+  "jev": { "confidence_floor": 0.6, "hint_bias": { "extract": { "lite": 0.25 } } },
   "escalation": { "enabled": true },
   "max_request_cost_usd_micro": 500000
 }
@@ -92,6 +101,12 @@ is checked every `ROUTER_ROUTING_RELOAD_SECS` (30; 0 = never) and picked up with
   invalid, or whose `version` is not higher than the running one, is **refused**, an error is
   logged, and the configuration in use stays. To roll back, publish the old content under a new
   higher version.
+
+## Cost estimates
+
+`pricing_guard` (`idr_per_usd_micro`, `fx_buffer_bp` and the shares, with billing's own names and
+defaults) gives the sell price that [`/v1/estimate` and the savings calls](savings.md) show. It is
+an estimate; the final charge follows billing.
 
 ## Not here yet
 
