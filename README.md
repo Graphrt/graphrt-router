@@ -83,6 +83,7 @@ off (never use it on a public address).
 | `ROUTER_IP_RATE_PER_MIN`, `ROUTER_IP_RATE_BURST` | 300, 60 | Per client address, checked before any token |
 | `ROUTER_CLIENT_IP_HEADER` | none | Header the edge sets with the client address (`cf-connecting-ip`). Set it only when every request comes through an edge that overwrites it; otherwise the peer address is used |
 | `ANTHROPIC_API_KEY` | none | Provider key. Without it only requests that bring their own key work |
+| `ANTHROPIC_WORKSPACE_ID` | none | Sent as `anthropic-workspace-id` on calls made with the router's own key. A key that is not tied to one workspace needs it (Anthropic answers 400 without). Not sent with a key the caller brings |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | |
 | `ROUTER_ENABLE_MOCK` | off | Serve `mock-*` models |
 | `ROUTER_MAX_BODY_BYTES` | 2 MiB | Largest request body |

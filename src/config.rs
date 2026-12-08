@@ -75,6 +75,8 @@ pub struct Config {
     pub insecure_no_auth: bool,
     pub anthropic_base_url: String,
     pub anthropic_api_key: Option<String>,
+    /// `anthropic-workspace-id` for calls made with the router's own key (a key not tied to a workspace needs it).
+    pub anthropic_workspace_id: Option<String>,
     pub openai_base_url: String,
     pub openai_api_key: Option<String>,
     /// Azure OpenAI resource address, for example `https://<resource>.cognitiveservices.azure.com`. Without it there is no `azure` provider.
@@ -382,6 +384,7 @@ impl Config {
             anthropic_base_url: get("ANTHROPIC_BASE_URL")
                 .unwrap_or_else(|| "https://api.anthropic.com".into()),
             anthropic_api_key: get("ANTHROPIC_API_KEY").filter(|k| !k.trim().is_empty()),
+            anthropic_workspace_id: get("ANTHROPIC_WORKSPACE_ID").filter(|k| !k.trim().is_empty()),
             openai_base_url: get("OPENAI_BASE_URL")
                 .unwrap_or_else(|| "https://api.openai.com".into()),
             openai_api_key: get("OPENAI_API_KEY").filter(|k| !k.trim().is_empty()),

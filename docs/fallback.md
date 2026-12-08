@@ -20,6 +20,10 @@ under the guard below, so they cannot be backups of a Claude first tier; a deplo
 hosted routing config in the private deploy repo). A replacement is picked later (the price per token has to
 stay under the `pricing_guard` limit of the tier it backs up, see below).
 
+Anthropic's own account running out of credit counts as the provider being unavailable too: a 402, or a 400 whose message
+says the credit balance is too low, billing, or a spend limit. The caller did nothing wrong, so a routed request goes to the next provider of
+its tier, and the circuit breaker pauses Anthropic after a few of them (the log shows `passed_over: unavailable`).
+
 A provider without a key is still there; its turn in a fallback list is just skipped.
 
 ## Fallback

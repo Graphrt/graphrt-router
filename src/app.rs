@@ -725,6 +725,10 @@ fn route_info(plan: &RoutePlan) -> RouteInfo {
         escalation: None,
         config_version: plan.config_version,
         scorer_input_tokens: plan.scorer_cost.as_ref().map_or(0, |c| c.input_tokens),
+        weight_lite: plan.weights.lite,
+        weight_standard: plan.weights.standard,
+        weight_pro: plan.weights.pro,
+        confidence: plan.confidence,
         fallback_hops: 0,
         passed_over: None,
     }
