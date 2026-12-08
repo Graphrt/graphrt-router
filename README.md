@@ -104,6 +104,7 @@ off (never use it on a public address).
 | `ROUTER_DEFAULT_MAX_TOKENS` | 4096 | Used when the request has no `max_tokens` |
 | `ROUTER_MAX_OUTPUT_TOKENS` | 32000 | Larger `max_tokens` is a 400 |
 | `ROUTER_MAX_STREAM_SECS` | 600 | A stream running longer is cut |
+| `ROUTER_DRAIN_SECS` | 100 | After SIGTERM (or Ctrl-C) the router stops accepting connections, `/healthz` answers 503, and running requests get this long to finish before the process exits. Keep it under the container stop timeout (ECS Fargate allows at most 120 s) |
 | `ROUTER_KEEPALIVE_SECS` | 15 | SSE keepalive comment interval |
 | `ROUTER_CONFIRM_THRESHOLD_PCT` | 25 | See "Expensive requests" |
 | `BILLING_URL` | none | Base URL of a billing service. Setting it turns on `BillingMeter`; without it the router uses `NoopMeter` |
