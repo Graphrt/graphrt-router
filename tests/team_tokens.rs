@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+
 //! A service token labeled `team:<ws_id>=<token>` may only spend that team's wallet.
 //! The model is the mock provider: no paid call.
 
