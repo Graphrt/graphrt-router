@@ -590,6 +590,43 @@ async fn client_going_away_cancels_the_provider_and_commits_known_usage() {
 }
 
 #[tokio::test]
+async fn client_hanging_up_before_the_first_token_still_commits_the_input() {
+    use tower::ServiceExt;
+
+    for _ in 0..20 {
+        let meter = TestMeter::new();
+        let (router, mock) = mock_router(meter.clone());
+        // The provider took the request: it answers its first event, the client is already gone.
+        mock.push(Script::Reply {
+            pieces: vec!["abcdefgh".into(); 50],
+            usage: usage(0, 0),
+            finish: FinishReason::Stop,
+        });
+        let req = post(
+            &chat_request(json!({"stream": true})),
+            &[("x-graphrt-user", "u")],
+        );
+        let res = router.clone().oneshot(req).await.expect("answers");
+        drop(res);
+
+        let events = meter.wait_for(2).await;
+        match &events[1] {
+            Event::Commit {
+                outcome,
+                usage: u,
+                estimated,
+                ..
+            } => {
+                assert_eq!(*outcome, "client_disconnected");
+                assert!(u.input > 0, "the input is charged at least as an estimate");
+                assert!(*estimated);
+            }
+            other => panic!("a provider that has the input is paid, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
 async fn stream_that_ends_without_a_finish_is_truncated() {
     // An upstream that just stops (no stop reason) must not look like a clean answer.
     let meter = TestMeter::new();

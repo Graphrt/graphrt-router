@@ -482,6 +482,48 @@ async fn stream_dropped_halfway_charges_what_was_produced() {
 }
 
 #[tokio::test]
+async fn client_gone_before_the_first_token_is_charged_for_the_input() {
+    use tower::ServiceExt;
+
+    // Whether the hang up is seen before or after the first event is a race; both must charge.
+    for _ in 0..20 {
+        let r = rig().await;
+        r.mock.push(Script::Reply {
+            pieces: vec!["abcdefgh".into(); 50],
+            usage: usage(0, 0),
+            finish: FinishReason::Stop,
+        });
+        let req = post(
+            &chat_request(json!({"stream": true, "max_tokens": 100})),
+            &alice(),
+        );
+        let res = r.router.clone().oneshot(req).await.expect("answers");
+        drop(res);
+
+        let calls = r.billing.wait_for_calls(2).await;
+        assert!(
+            calls[1].path.ends_with("/commit"),
+            "{:?}",
+            calls.iter().map(|c| &c.path).collect::<Vec<_>>()
+        );
+        assert_eq!(calls[1].body["outcome"], "client_disconnected+estimated");
+        assert!(
+            calls[1].body["primary"]["tokens"]["input"]
+                .as_i64()
+                .unwrap()
+                > 0
+        );
+        let holds = r.billing.holds();
+        assert_eq!(holds[0].status, HoldStatus::Committed);
+        assert!(holds[0].charged > 0, "the input is not free");
+        assert_eq!(
+            r.billing.balance("user", "alice"),
+            BALANCE - holds[0].charged
+        );
+    }
+}
+
+#[tokio::test]
 async fn stream_that_breaks_before_any_token_releases_the_hold() {
     let r = rig().await;
     // The router tries once more on the same provider before it gives up.
