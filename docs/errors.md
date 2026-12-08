@@ -42,12 +42,32 @@ prose after the word may change. Errors inside a stream have the same shape (`da
 | Code word | Status | Meaning |
 |---|---|---|
 | `invalid_body`, `invalid_messages`, `invalid_max_tokens`, `max_tokens_too_large`, `request_too_large` | 400, 413 | The body is not valid |
-| `invalid_owner`, `owner_required`, `actor_required`, `ambiguous_owner`, `ambiguous_team` | 400 | The owner headers are missing, wrong or contradict each other |
+| `invalid_owner`, `owner_required` (400, see top up), `actor_required`, `ambiguous_owner`, `ambiguous_team` | 400 | The owner headers are missing, wrong or contradict each other |
 | `unsupported_feature`, `unsupported_content`, `unsupported_role` | 400 | Something the router does not serve (images, the legacy `functions` field, other roles) |
 | `routing_needs_credit` | 400 | The routed model cannot be used with your own provider key |
 | `invalid_tools`, `invalid_tool_choice`, `invalid_tool_calls`, `invalid_tool_message` | 400 | Tool calling input is wrong (see `tools.md`) |
 | `model_not_found` | 404 | No such model on this router |
 | `provider_rejected` | 400 | The provider refused the request as invalid |
+
+## Top up
+
+`POST /v1/topups` and `GET /v1/topups/{id}`. The words that are not new keep their meaning: `invalid_token`
+(401, also for a service token, which names no account), `team_not_found` (404, not a member of that team),
+`rate_limit_exceeded` (429), `ambiguous_team` (400), `invalid_body` (400), `identity_unavailable` (503),
+`billing_unavailable` (503), `billing_error` (502).
+
+| Code word | Status | Meaning | Extra fields |
+|---|---|---|---|
+| `invalid_request` | 400 | A rule about the top up: below the minimum of Rp 50.000, an amount that is not positive, a missing `team_id` or `Idempotency-Key`, a bad `channel_code` | `reason` when billing refused it (`amount_too_small`, `amount_out_of_range`, `unsupported_channel`, ...) |
+| `owner_required` | 403 | Only the owner of a team may top up its wallet (the account is an operator or a viewer there). The same word with status 400 means the owner headers of a model call are missing: tell them apart by the status | |
+| `idempotency_conflict` | 409 | The `Idempotency-Key` was already used for another request | |
+| `topup_not_found` | 404 | No such top up, or it belongs to someone else | |
+| `payments_not_configured` | 503 | Billing has no payment gateway set up, so nobody can top up yet | |
+| `payment_gateway_unavailable` | 503 | The payment gateway is busy, with `Retry-After`. Send the same request again with the same key | |
+| `payment_gateway_rejected` | 502 | The payment gateway refused to create the payment | |
+
+`rate_limit_exceeded` is the word for a 429 here too (a top up asked too often). `invalid_request` is the
+word of the top up endpoints only; the model calls keep their more specific words for a bad body.
 
 ## The providers
 

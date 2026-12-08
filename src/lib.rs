@@ -14,6 +14,7 @@ pub mod openai;
 pub mod provider;
 pub mod ratelimit;
 pub mod routing;
+pub mod topup;
 pub mod wallet;
 
 use std::sync::Arc;

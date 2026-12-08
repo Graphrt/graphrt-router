@@ -160,6 +160,76 @@ pub enum MeterError {
     Rejected(String),
 }
 
+/// Which wallet a top up is for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TopupWallet {
+    Personal,
+    /// The team workspace id (`ws_...`).
+    Team(String),
+}
+
+/// A top up asked by an account the router has already verified with collab.
+#[derive(Debug, Clone)]
+pub struct TopupRequest {
+    pub account_id: String,
+    pub wallet: TopupWallet,
+    /// The role of the account in the team, as collab said it. Only for a team wallet.
+    pub team_role: Option<crate::auth::TeamRole>,
+    pub amount_idr: i64,
+    /// Left out: one hosted page where the payer picks the channel.
+    pub channel_code: Option<String>,
+    pub idempotency_key: String,
+}
+
+/// A top up as billing reports it, with whose it is so the router can decide who may look.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TopupInfo {
+    pub topup_id: String,
+    /// `pending`, `paid`, `expired`, `failed` or `mismatch`.
+    pub status: String,
+    pub amount_idr: i64,
+    pub fee_idr: i64,
+    pub total_idr: i64,
+    pub expires_at: String,
+    pub paid_at: Option<String>,
+    pub payment_url: Option<String>,
+    pub channel_code: Option<String>,
+    /// How to pay when a channel was named: QR string, account number, link.
+    pub actions: serde_json::Value,
+    pub account_id: String,
+    pub owner_kind: OwnerKind,
+    pub owner_ref: String,
+}
+
+#[derive(Debug, Error)]
+pub enum TopupError {
+    /// This meter has no top up, or billing has no payment gateway configured.
+    #[error("top up is not configured")]
+    NotConfigured,
+    /// 400 or 409 from billing: a rule about the request. `message` is billing's own, for the caller.
+    #[error("top up refused: {code}")]
+    Refused {
+        status: u16,
+        code: String,
+        message: String,
+    },
+    /// The account may not top this wallet up.
+    #[error("only the owner may top up")]
+    Forbidden,
+    #[error("not found")]
+    NotFound,
+    #[error("rate limited")]
+    RateLimited { retry_after_secs: u64 },
+    /// The payment gateway behind billing is busy (503) or refused the payment (502).
+    #[error("payment gateway {0}")]
+    Gateway(u16),
+    /// Billing could not be reached or failed.
+    #[error("billing unavailable")]
+    Unavailable,
+    #[error("billing rejected the call: {0}")]
+    Rejected(String),
+}
+
 #[async_trait]
 pub trait Meter: Send + Sync {
     /// Whether this meter charges anybody. A request needs an owner only when it does.
@@ -179,5 +249,15 @@ pub trait Meter: Send + Sync {
     /// (`NoopMeter`) says `Unavailable`.
     async fn wallet(&self, _kind: OwnerKind, _owner_ref: &str) -> Result<WalletInfo, MeterError> {
         Err(MeterError::Unavailable)
+    }
+
+    /// Start a top up for a verified account. The default is for a meter with no payments.
+    async fn start_topup(&self, _req: &TopupRequest) -> Result<TopupInfo, TopupError> {
+        Err(TopupError::NotConfigured)
+    }
+
+    /// One top up, with its owner. Billing asks the payment gateway while it is pending.
+    async fn topup(&self, _topup_id: &str) -> Result<TopupInfo, TopupError> {
+        Err(TopupError::NotConfigured)
     }
 }

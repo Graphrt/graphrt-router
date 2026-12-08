@@ -91,3 +91,27 @@ For a provider failure before any token. `200 {hold_id, status}`, repeatable.
 | 5xx or timeout on commit or release | retries a few times with backoff (the key makes it safe), then logs and leaves the hold to expire |
 | 409 `hold_not_open` on commit | logs `hold_closed`, the answer is still delivered |
 | 402 on hold | 402 to the client with the same fields |
+
+## Top ups (optional)
+
+A billing service that sells credit also answers two calls for the router's `POST /v1/topups` and
+`GET /v1/topups/{id}`. They carry the service token, because the router, not billing, confirmed the
+account with the sign in service. The router never holds a payment key and never sees the payment gateway.
+
+- `POST /v1/service/topups` with `Idempotency-Key`. Body: `account_id` (the verified account), `wallet`
+  (`personal` or `team`), for a team `team_id` and `team_role` (the role of the account in it, as the sign in
+  service said; only `owner` may), `amount_idr`, optional `channel_code`. The same key returns the same top up
+  and never a second payment; the same key with another body is `409 idempotency_conflict`.
+  - `201`: `{topup_id, status, amount_idr, fee_idr, total_idr, expires_at, payment_url, channel_code, actions,
+    account_id, owner_kind, owner_ref}`. Without `channel_code` the payer gets one hosted page
+    (`payment_url`), without a fixed fee. With one, `actions` say how to pay, `fee_idr` may be a fixed fee, and
+    `payment_url` is the `WEB_URL` action when there is one. `channel_code` is `PAYMENT_SESSION` for the hosted page.
+  - `400` (`amount_too_small`, `amount_out_of_range`, `unsupported_channel`, `invalid_request`, ...),
+    `403 forbidden_role`, `404 team_not_found`, `429 rate_limited` with `Retry-After`,
+    `502 payment_gateway_rejected`, `503 payment_gateway_unavailable`,
+    **`503 payments_not_configured`** when billing has no payment gateway (it is not retried by the router).
+- `GET /v1/service/topups/{id}`: the same body. Billing asks the gateway while it is pending. It says whose it
+  is (`account_id`, `owner_kind`, `owner_ref`) and the router decides who may look.
+  `404 topup_not_found`, `503 payments_not_configured`.
+
+A router with no billing, or with a billing that has no top up, answers `503 payments_not_configured` itself.

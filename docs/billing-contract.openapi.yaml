@@ -238,6 +238,43 @@ paths:
       responses:
         '200': { description: The top up, content: { application/json: { schema: { $ref: '#/components/schemas/Topup' } } } }
         '404': { $ref: '#/components/responses/Error' }
+  /v1/service/topups:
+    post:
+      summary: Start a top up for an account the router verified (service token)
+      security: [{ serviceToken: [] }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [account_id, wallet, amount_idr]
+              properties:
+                account_id: { type: string, description: The account the router confirmed with collab }
+                wallet: { type: string, enum: [personal, team] }
+                team_id: { type: string, description: Required for a team wallet }
+                team_role: { type: string, enum: [viewer, operator, owner], description: 'The role of the account in team_id as collab said it. Absent: not a member (404). Only owner may top up.' }
+                amount_idr: { type: integer, minimum: 50000 }
+                channel_code: { type: string, description: 'Optional. Left out: one hosted page (payment_url) with no fixed fee.' }
+      responses:
+        '201': { description: Pending top up with its owner, content: { application/json: { schema: { $ref: '#/components/schemas/Topup' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+        '403': { description: forbidden_role, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: team_not_found, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: idempotency_conflict, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/Error' }
+        '502': { $ref: '#/components/responses/Error' }
+        '503': { description: 'payments_not_configured (no payment gateway) or payment_gateway_unavailable', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /v1/service/topups/{id}:
+    get:
+      summary: One top up with its owner. While pending, the gateway is asked first.
+      security: [{ serviceToken: [] }]
+      parameters: [{ name: id, in: path, required: true, schema: { type: string, format: uuid } }]
+      responses:
+        '200': { description: The top up, content: { application/json: { schema: { $ref: '#/components/schemas/Topup' } } } }
+        '404': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
   /webhooks/xendit:
     post:
       summary: Xendit payment events. The body is a pointer; the payment is read back from Xendit.
@@ -354,6 +391,10 @@ components:
         expires_at: { type: string, format: date-time }
         created_at: { type: string, format: date-time }
         paid_at: { type: string, format: date-time, nullable: true }
+        payment_url: { type: string, description: 'The hosted page, or the WEB_URL action. Absent when there is none.' }
+        account_id: { type: string, description: 'Only from /v1/service/topups' }
+        owner_kind: { type: string, enum: [user, team], description: 'Only from /v1/service/topups' }
+        owner_ref: { type: string, description: 'Only from /v1/service/topups' }
         actions:
           type: array
           items:

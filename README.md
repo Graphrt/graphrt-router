@@ -26,6 +26,13 @@ For an account caller the owner comes from collab, not from headers: `x-graphrt-
 caller's own id (else 403 `owner_mismatch`), `x-graphrt-actor` is ignored, and `x-graphrt-team` only works for a
 team where the account is operator or owner (viewer: 403 `viewer_cannot_call_models`, stranger: 404).
 
+**Top up** (`POST /v1/topups`, `GET /v1/topups/{id}`, account tokens only): the router checks with collab who asks (a
+personal wallet is the account's own, a team wallet only the team's owner) and passes the request to billing with the
+service token; billing talks to the payment gateway. Without `channel_code` the answer has one `payment_url`, a hosted
+page where the payer picks the method. `Idempotency-Key` is required. With no billing, or billing without a payment
+gateway, the answer is 503 `payments_not_configured`. See [`docs/billing-contract.md`](docs/billing-contract.md) and
+[`docs/errors.md`](docs/errors.md).
+
 Rate limits are token buckets in memory per process: per client address first (so junk tokens never reach
 collab), then per account, or per team for a service caller. 429 `rate_limit_exceeded` with `Retry-After`. The coarse
 per IP limit also belongs at the edge (Cloudflare). Not yet: a lower limit for trial accounts and a cap on

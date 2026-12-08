@@ -154,6 +154,8 @@ pub fn app(state: AppState) -> Router {
     let v1 = Router::new()
         .route("/chat/completions", post(chat_completions))
         .route("/wallet", get(wallet_balance))
+        .route("/topups", post(create_topup))
+        .route("/topups/{id}", get(topup_status))
         .route_layer(middleware::from_fn_with_state(state.clone(), guard));
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
@@ -762,6 +764,25 @@ async fn wallet_balance(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     crate::wallet::wallet(state.meter.as_ref(), &caller, &headers).await
+}
+
+/// `POST /v1/topups`: start a top up for the account (see `topup.rs`).
+async fn create_topup(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
+    ApiJson(body): ApiJson<crate::topup::TopupBody>,
+) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
+    crate::topup::create(state.meter.as_ref(), &caller, &headers, body).await
+}
+
+/// `GET /v1/topups/{id}`: where a top up stands.
+async fn topup_status(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    crate::topup::status(state.meter.as_ref(), &caller, &id).await
 }
 
 async fn chat_completions(
