@@ -169,5 +169,14 @@ A billing service that stores provider keys answers these calls (service token).
 - `GET /v1/service/usage/summary?account_id=&days=`: `{days, models, today, month, free_requests_left, route_fee_micro, free_requests_per_month}` for the
   console dashboard. Rows of `GET /v1/service/usage` carry `byok`.
 
+**Team wallets.** Every call above takes an optional `team_id` (`ws_...`) next to `account_id` (the member). Rows,
+ciphertext (AAD `team:<id>` plus provider), mode, pool, free allowance and route fee are then those of the team
+wallet; `usage` records the member as actor and sets `context_team_id`. The calls that read or change a team
+(`keys`, `settings`, `usage/summary`) need the person's own collab token in `x-graphrt-proof`: billing asks collab
+for the role itself. Owner: everything. Operator: `resolve`, `usage/summary`, reads. Viewer: reads only (`keys`,
+`settings`). Anybody else `404 team_not_found`; too low a role `403 forbidden_role` (audited as `denied`). `resolve`
+for a team is proven by the team's service token (`BILLING_TEAM_TOKENS`) or the token of an operator or owner,
+never by a `grt_` key. `usage/summary` of a team adds `members` (what each actor used this month).
+
 A billing without the master key answers `503 not_configured`; the router then says `503 byok_not_configured`
 for the console calls and treats every account as `credit`.

@@ -359,6 +359,11 @@ impl FakeBilling {
     }
 
     /// Provider, key and address stored for an account.
+    /// Same, for a team wallet.
+    pub fn byok_keys_of_team(&self, team: &str) -> Vec<StoredKey> {
+        self.byok_keys_of(&format!("team:{team}"))
+    }
+
     pub fn byok_keys_of(&self, account: &str) -> Vec<StoredKey> {
         self.inner
             .lock()
@@ -1005,6 +1010,41 @@ async fn claim_trial(
 
 // ------------------------------------------------------------------------------ BYOK
 
+/// Whose BYOK rows a call is about: the team when `team_id` is given, else the account.
+fn byok_owner(account: &str, team: Option<&str>) -> String {
+    match team {
+        Some(t) => format!("team:{t}"),
+        None => account.to_owned(),
+    }
+}
+
+fn body_owner(body: &Value) -> String {
+    byok_owner(
+        body["account_id"].as_str().unwrap_or(""),
+        body["team_id"].as_str(),
+    )
+}
+
+fn query_owner(q: &HashMap<String, String>) -> String {
+    byok_owner(
+        q.get("account_id").map_or("", String::as_str),
+        q.get("team_id").map(String::as_str),
+    )
+}
+
+/// Remember a team management call with the proof the router sent.
+fn log_proof(s: &mut State_, path: &str, headers: &HeaderMap, body: &Value) {
+    s.calls.push(Call {
+        path: path.into(),
+        key: headers
+            .get("x-graphrt-proof")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned(),
+        body: body.clone(),
+    });
+}
+
 fn last4(key: &str) -> String {
     let chars: Vec<char> = key.chars().collect();
     chars[chars.len().saturating_sub(4)..].iter().collect()
@@ -1019,7 +1059,8 @@ async fn byok_put_key(
         return respond(err(401, "unauthorized", json!({})));
     }
     let mut s = st.lock().unwrap();
-    let account = body["account_id"].as_str().unwrap_or("").to_owned();
+    log_proof(&mut s, "/v1/service/byok/keys", &headers, &body);
+    let account = body_owner(&body);
     let provider = body["provider"].as_str().unwrap_or("").to_owned();
     let api_key = body["api_key"].as_str().unwrap_or("").to_owned();
     let label = body["label"].as_str().unwrap_or("").to_owned();
@@ -1061,7 +1102,7 @@ async fn byok_keys(
     let s = st.lock().unwrap();
     let keys = s
         .byok
-        .get(q.get("account_id").map_or("", String::as_str))
+        .get(&query_owner(&q))
         .map(key_infos)
         .unwrap_or_default();
     respond((200, json!({ "keys": keys })))
@@ -1077,7 +1118,7 @@ async fn byok_delete_key(
         return respond(err(401, "unauthorized", json!({})));
     }
     let mut s = st.lock().unwrap();
-    let account = q.get("account_id").cloned().unwrap_or_default();
+    let account = query_owner(&q);
     let Some(b) = s.byok.get_mut(&account) else {
         return respond(err(404, "key_not_found", json!({})));
     };
@@ -1101,11 +1142,7 @@ async fn byok_settings(
         return respond(err(401, "unauthorized", json!({})));
     }
     let s = st.lock().unwrap();
-    let b = s
-        .byok
-        .get(q.get("account_id").map_or("", String::as_str))
-        .cloned()
-        .unwrap_or_default();
+    let b = s.byok.get(&query_owner(&q)).cloned().unwrap_or_default();
     let mode = if b.mode.is_empty() { "credit" } else { &b.mode };
     let pool = if b.pool.is_null() {
         json!({})
@@ -1124,7 +1161,8 @@ async fn byok_put_settings(
         return respond(err(401, "unauthorized", json!({})));
     }
     let mut s = st.lock().unwrap();
-    let account = body["account_id"].as_str().unwrap_or("").to_owned();
+    log_proof(&mut s, "/v1/service/byok/settings", &headers, &body);
+    let account = body_owner(&body);
     let b = s.byok.entry(account).or_default();
     b.mode = body["mode"].as_str().unwrap_or("credit").to_owned();
     b.pool = body["pool"].clone();
@@ -1153,8 +1191,7 @@ async fn byok_resolve(
             .to_owned(),
         body: body.clone(),
     });
-    let account = body["account_id"].as_str().unwrap_or("");
-    let b = s.byok.get(account).cloned().unwrap_or_default();
+    let b = s.byok.get(&body_owner(&body)).cloned().unwrap_or_default();
     let byok_on = b.mode == "byok";
     let keys: Vec<Value> = if byok_on {
         b.keys

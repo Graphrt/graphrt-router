@@ -58,4 +58,28 @@ Graphrt charges only the **route fee** (the routing, the Jev scoring, the fallba
   nothing else (`400 invalid_endpoint`): the router connects to it with the key.
 - The answer carries `x-graphrt-byok: true`. A provider that refuses the key is `401 invalid_provider_key`
   and is not charged. `402 insufficient_credit` when the wallet cannot pay the route fee.
-- Team wallets (`x-graphrt-team`), service tokens and `x-graphrt-provider-key` are not affected.
+- `x-graphrt-provider-key` is not affected (the request is the caller's own, nothing is stored).
+
+### BYOK of a team
+
+The same calls serve a team wallet when the request names the team (`x-graphrt-team: ws_...`, or a token
+scoped to it). Keys, mode and pool then belong to the team wallet; the route fee and its free allowance
+(1,000 requests per calendar month, WIB, when the owner sets them) are counted and charged per **wallet**,
+whoever in the team sent the request.
+
+| Who | May |
+|---|---|
+| owner | store or remove keys, change mode and pool, read everything |
+| operator | call models with the team's keys, read the page and the team's usage (`GET /v1/byok` shows `can_manage: false`) |
+| viewer | read the page (last 4 only). No model calls (`403 viewer_cannot_call_models`), no usage (`403 forbidden_role`) |
+| not a member | `404 team_not_found`, like a team that does not exist |
+
+- A change by a non-owner is `403 forbidden_role`. The router refuses it first; billing checks the role again
+  from the person's own token, so the router is not believed about roles.
+- `GET /v1/teams` lists the teams of the signed in person with `role`, `can_manage` and `can_use`, for a context picker.
+- A request with the team's service token (`team:<ws_id>=...` in `ROUTER_SERVICE_TOKENS`, what Studio uses for the
+  `graphrt` provider) and `x-graphrt-actor` uses the team's keys and pool when the team is in `byok` mode, with no
+  hold. The actor is recorded on the usage row. The token itself is the proof billing is shown (billing holds the
+  same `team:` entries, `BILLING_TEAM_TOKENS`). A token that is bound to no team never uses a team's keys.
+- A member's own token with `x-graphrt-team` does the same for operators and owners. A personal `grt_` key has no team.
+- The browser sends `x-graphrt-team` (allowed by CORS).
