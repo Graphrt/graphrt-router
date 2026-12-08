@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
 
-use super::breaker::{CircuitBreaker, Health};
+use super::breaker::{CircuitBreaker, Health, SlowCheck};
 use super::{
     Credentials, EventStream, NormalizedRequest, NormalizedResponse, Provider, ProviderError,
     StreamEvent,
@@ -208,9 +208,15 @@ fn request_for<'a>(norm: &'a NormalizedRequest, model: &str) -> Cow<'a, Normaliz
 
 /// Run `attempt` on each candidate in turn. `health` is `None` for a request with the
 /// caller's own key: their key failing says nothing about the provider.
+///
+/// `scope` names the conversation. A model that missed its first token for it is left to the end
+/// of the line for a while (`Health::note_slow`), so the next calls of the conversation go to the
+/// backup at once instead of waiting for the same timeout again. It is still tried when everything
+/// before it failed, so it is never the reason a request has no answer.
 async fn run<T, F, Fut>(
     candidates: &[Candidate],
     health: Option<&Health>,
+    scope: Option<&str>,
     settings: &FallbackSettings,
     input_tokens: u64,
     attempt: F,
@@ -224,7 +230,59 @@ where
     let mut skipped: Vec<Skipped> = Vec::new();
     let mut provider_failed = false;
 
-    for (index, cand) in candidates.iter().enumerate() {
+    // Models left alone for this conversation go to the end of the line, unless all of them are.
+    let memory = health.zip(scope);
+    let mut left_alone: Vec<usize> = Vec::new();
+    if let Some((h, s)) = memory {
+        for (i, c) in candidates.iter().enumerate() {
+            match h.slow_check(s, &c.model) {
+                SlowCheck::Skip { remaining } => {
+                    left_alone.push(i);
+                    tracing::info!(
+                        target: "graphrt_router::fallback",
+                        provider = c.provider.id(),
+                        model = %c.model,
+                        remaining_secs = remaining.as_secs(),
+                        "model left alone for this conversation, it was too slow a moment ago"
+                    );
+                }
+                SlowCheck::TryAgain => tracing::info!(
+                    target: "graphrt_router::fallback",
+                    provider = c.provider.id(),
+                    model = %c.model,
+                    "model tried again for this conversation, the time it was left alone is over"
+                ),
+                SlowCheck::Unknown => {}
+            }
+        }
+        if left_alone.len() == candidates.len() {
+            left_alone.clear();
+        }
+    }
+    let order: Vec<usize> = (0..candidates.len())
+        .filter(|i| !left_alone.contains(i))
+        .chain(left_alone.iter().copied())
+        .collect();
+    for &i in &left_alone {
+        let c = &candidates[i];
+        passed_over.push("skipped");
+        skipped.push(Skipped {
+            model: c.model.clone(),
+            provider: c.provider.id(),
+            reason: "skipped",
+            detail: "slow_recently",
+        });
+    }
+
+    for index in order {
+        let cand = &candidates[index];
+        // Tried after all, because nothing before it answered: it is no longer passed over.
+        if left_alone.contains(&index) {
+            skipped.retain(|k| k.model != cand.model);
+            if let Some(pos) = passed_over.iter().position(|r| *r == "skipped") {
+                passed_over.remove(pos);
+            }
+        }
         let breaker = health.map(|h| h.breaker(cand.provider.id()));
         let mut retried = false;
         loop {
@@ -286,6 +344,21 @@ where
                     let retry = !retried && retryable(&err);
                     let why = reason(&err);
                     let why_detail = detail(&err);
+                    // Too slow (no first token, or no answer in time): leave this model alone for
+                    // this conversation for a while.
+                    if why_detail.ends_with("timeout")
+                        && let Some((h, s)) = memory
+                        && let Some(for_how_long) = h.note_slow(s, &cand.model)
+                    {
+                        tracing::warn!(
+                            target: "graphrt_router::fallback",
+                            provider = cand.provider.id(),
+                            model = %cand.model,
+                            detail = why_detail,
+                            skip_secs = for_how_long.as_secs(),
+                            "model will be left alone for this conversation, the next calls go to the backup"
+                        );
+                    }
                     // What a person on call needs to tell a slow provider from a dead one:
                     // who, which cause, how long the call lasted, how big the input was. No
                     // prompt text, and the provider's own message is not logged here.
@@ -336,9 +409,22 @@ pub async fn chat(
     health: Option<&Health>,
     settings: &FallbackSettings,
 ) -> Result<(NormalizedResponse, Served), ProviderError> {
+    chat_in(candidates, norm, creds, health, None, settings).await
+}
+
+/// [`chat`] for a conversation (`scope`), which remembers the models that were too slow.
+pub async fn chat_in(
+    candidates: &[Candidate],
+    norm: &NormalizedRequest,
+    creds: &Credentials,
+    health: Option<&Health>,
+    scope: Option<&str>,
+    settings: &FallbackSettings,
+) -> Result<(NormalizedResponse, Served), ProviderError> {
     run(
         candidates,
         health,
+        scope,
         settings,
         estimate::input_tokens(norm),
         |i| async move {
@@ -366,9 +452,22 @@ pub async fn chat_stream(
     health: Option<&Health>,
     settings: &FallbackSettings,
 ) -> Result<(EventStream, Served), ProviderError> {
+    chat_stream_in(candidates, norm, creds, health, None, settings).await
+}
+
+/// [`chat_stream`] for a conversation (`scope`), which remembers the models that were too slow.
+pub async fn chat_stream_in(
+    candidates: &[Candidate],
+    norm: &NormalizedRequest,
+    creds: &Credentials,
+    health: Option<&Health>,
+    scope: Option<&str>,
+    settings: &FallbackSettings,
+) -> Result<(EventStream, Served), ProviderError> {
     run(
         candidates,
         health,
+        scope,
         settings,
         estimate::input_tokens(norm),
         |i| async move {

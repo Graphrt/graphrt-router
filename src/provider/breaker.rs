@@ -8,6 +8,7 @@
 //! Time comes from `tokio::time`, so tests can move it.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -219,18 +220,101 @@ impl Drop for Permit {
     }
 }
 
-/// The breakers of all providers, made on first use.
+/// What the memory of slow models says about a model for one conversation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlowCheck {
+    /// Nothing is known: try it as usual.
+    Unknown,
+    /// It was too slow a moment ago: leave it for this long more, use the next model.
+    Skip { remaining: Duration },
+    /// The time is up: it is tried again now.
+    TryAgain,
+}
+
+/// The most (conversation, model) pairs kept at once. When full of live ones, new ones are not
+/// remembered, which only means the model is tried as before.
+const MAX_SLOW: usize = 20_000;
+
+/// The breakers of all providers, made on first use, and the models that were too slow to answer
+/// for a conversation (see `fallback.rs`, "A slow model is left alone for a while").
 pub struct Health {
     settings: BreakerSettings,
     breakers: Mutex<HashMap<&'static str, Arc<CircuitBreaker>>>,
+    /// How long a model that missed its first token is left alone for that conversation.
+    /// Zero turns it off.
+    skip_for_ms: AtomicU64,
+    /// (conversation, model) -> until when the model is left alone.
+    slow: Mutex<HashMap<(String, String), Instant>>,
 }
+
+/// Five minutes: long enough to cover the slow stretch of a provider (round 17: Opus was slow
+/// for about five minutes), short enough that a recovered model is back in the next build.
+pub const DEFAULT_SKIP_SLOW_MODEL: Duration = Duration::from_secs(300);
 
 impl Health {
     pub fn new(settings: BreakerSettings) -> Self {
         Self {
             settings,
             breakers: Mutex::new(HashMap::new()),
+            skip_for_ms: AtomicU64::new(
+                u64::try_from(DEFAULT_SKIP_SLOW_MODEL.as_millis()).unwrap_or(u64::MAX),
+            ),
+            slow: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// How long a model that missed its first token is left alone for the conversation. Zero: never.
+    pub fn set_skip_for(&self, skip_for: Duration) {
+        self.skip_for_ms.store(
+            u64::try_from(skip_for.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+
+    pub fn skip_for(&self) -> Duration {
+        Duration::from_millis(self.skip_for_ms.load(Ordering::Relaxed))
+    }
+
+    /// Is this model left alone for this conversation right now? A model whose time is up is
+    /// forgotten and reported once as `TryAgain`.
+    pub fn slow_check(&self, scope: &str, model: &str) -> SlowCheck {
+        if self.skip_for().is_zero() {
+            return SlowCheck::Unknown;
+        }
+        let mut map = self.slow.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = (scope.to_owned(), model.to_owned());
+        let Some(until) = map.get(&key).copied() else {
+            return SlowCheck::Unknown;
+        };
+        let now = Instant::now();
+        if until <= now {
+            map.remove(&key);
+            SlowCheck::TryAgain
+        } else {
+            SlowCheck::Skip {
+                remaining: until - now,
+            }
+        }
+    }
+
+    /// The model missed its first token for this conversation: leave it alone for `skip_for`.
+    /// Returns for how long, or `None` when this is off or the memory is full.
+    pub fn note_slow(&self, scope: &str, model: &str) -> Option<Duration> {
+        if self.skip_for().is_zero() {
+            return None;
+        }
+        let mut map = self.slow.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        let key = (scope.to_owned(), model.to_owned());
+        if map.len() >= MAX_SLOW && !map.contains_key(&key) {
+            map.retain(|_, until| *until > now);
+            if map.len() >= MAX_SLOW {
+                return None;
+            }
+        }
+        let skip_for = self.skip_for();
+        map.insert(key, now + skip_for);
+        Some(skip_for)
     }
 
     pub fn breaker(&self, provider: &'static str) -> Arc<CircuitBreaker> {

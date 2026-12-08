@@ -189,6 +189,13 @@ impl AppState {
         self
     }
 
+    /// How long a model that missed its first token is left alone for that conversation (zero: never).
+    #[must_use]
+    pub fn with_skip_slow_model(self, skip_for: Duration) -> Self {
+        self.health.set_skip_for(skip_for);
+        self
+    }
+
     /// Serve the virtual model of the planner (`graphrt-auto` by default).
     #[must_use]
     pub fn with_routing(mut self, planner: Arc<Planner>) -> Self {
@@ -1492,6 +1499,7 @@ async fn chat_completions(
     let fingerprint = confirm::fingerprint(&norm);
 
     let has_images = norm.images().next().is_some();
+    let mut skip_scope: Option<String> = None;
     let (chain, route) = match (named, planner) {
         (Some(only), _) => {
             match &hosted {
@@ -1521,6 +1529,7 @@ async fn chat_completions(
                     .is_some_and(|p| norm.served_by(&*p, m))
             };
             let session = session_key(&headers, &norm, principal.as_ref());
+            skip_scope.clone_from(&session);
             let pin = header_str(&headers, HEADER_PIN_TIER)
                 .map(str::to_ascii_lowercase)
                 .and_then(|t| Tier::ALL.into_iter().find(|x| x.as_str() == t));
@@ -1660,6 +1669,7 @@ async fn chat_completions(
             run_id: header_str(&headers, HEADER_RUN)
                 .filter(|v| valid_id(v))
                 .map(str::to_owned),
+            skip_scope,
             fit_output: match header_str(&headers, HEADER_FIT_OUTPUT)
                 .map(str::to_ascii_lowercase)
                 .as_deref()
@@ -1716,6 +1726,8 @@ struct Job {
     run_id: Option<String>,
     /// A hold the wallet cannot cover is asked again with a lower `max_tokens` (`fit.rs`).
     fit_output: bool,
+    /// The conversation of a routed request: a model that was too slow for it is left alone for a while.
+    skip_scope: Option<String>,
     confirm: ConfirmCtx,
     route: Option<Route>,
     /// Circuit breakers. Not used for a request with its own key: that key failing says
@@ -2108,7 +2120,16 @@ async fn escalate(
         }
         Some(s)
     };
-    match fallback::chat(chain, &norm2, creds, job.health.as_deref(), &job.fallback).await {
+    match fallback::chat_in(
+        chain,
+        &norm2,
+        creds,
+        job.health.as_deref(),
+        job.skip_scope.as_deref(),
+        &job.fallback,
+    )
+    .await
+    {
         Ok((resp, served)) => {
             let (usage, estimated) = answer_usage(&resp, &norm2);
             let settlement = match &mut settler {
@@ -2206,7 +2227,16 @@ async fn execute(
     let mut served_facts: Option<ServedFacts> = None;
     let health = job.health.as_deref();
     let mut response = if stream {
-        match fallback::chat_stream(&chain, &norm, &creds, health, &job.fallback).await {
+        match fallback::chat_stream_in(
+            &chain,
+            &norm,
+            &creds,
+            health,
+            job.skip_scope.as_deref(),
+            &job.fallback,
+        )
+        .await
+        {
             Ok((events, served)) => {
                 note_served(&mut ctx, &served, &primary.model);
                 if let Some(s) = &mut settler {
@@ -2231,7 +2261,16 @@ async fn execute(
             }
         }
     } else {
-        match fallback::chat(&chain, &norm, &creds, health, &job.fallback).await {
+        match fallback::chat_in(
+            &chain,
+            &norm,
+            &creds,
+            health,
+            job.skip_scope.as_deref(),
+            &job.fallback,
+        )
+        .await
+        {
             Ok((first, served)) => {
                 let (usage, estimated) = answer_usage(&first, &norm);
                 let settlement = match &mut settler {

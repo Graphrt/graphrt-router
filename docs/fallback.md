@@ -59,6 +59,24 @@ headers), `model`, `waited_ms` and `bytes_received` (whether Anthropic had sent 
 `message_start`, before it went quiet). The same line appears when the client hangs up before the first
 token.
 
+### A slow model is left alone for a while
+
+A model that times out (`first_token_timeout` or `attempt_timeout`) is remembered for that **conversation**
+of a routed request (the `x-graphrt-session` the client sent, or the derived one, see `docs/routing.md`)
+for `ROUTER_SKIP_SLOW_MODEL_SECS` (300; 0 = never). While it lasts, that conversation's calls put the model
+at the end of the line: the backup answers at once instead of every call waiting for the same timeout again.
+Other conversations are not told, and it is only a timeout that starts it (a 503 is the breaker's business).
+The model is still the last resort: when nothing before it answers it is tried, so it is never the reason a
+request fails. When the time is up the next call tries it again. The answer says it like any fallback:
+`x-graphrt-fallback-reason: <model>:skipped/slow_recently`. Billing is unchanged: held as the tier's model,
+charged as the cheaper of the tier's model and the one that answered.
+
+Three `graphrt_router::fallback` lines tell the story (the conversation id is never logged): `model will be
+left alone for this conversation` (WARN, with `skip_secs`, when it starts), `model left alone for this
+conversation, it was too slow a moment ago` (INFO, with `remaining_secs`, at each call that goes to the
+backup because of it) and `model tried again for this conversation` (INFO, when the time is up). The memory is
+per router task and is lost on a restart, which only means the model is tried again.
+
 The wait for a first token is `ROUTER_FIRST_TOKEN_TIMEOUT_SECS` plus one second per 2,000 input
 tokens above 16,000, at most twice the base (a 50,000 token prompt waits 47 s of 30 s).
 
