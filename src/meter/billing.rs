@@ -681,14 +681,24 @@ impl Meter for BillingMeter {
         Ok(models)
     }
 
-    async fn byok_resolve(&self, account_id: &str) -> Result<Value, ConsoleError> {
-        self.service_json(
-            Method::POST,
-            "/v1/service/byok/resolve",
-            Some(&json!({ "account_id": account_id })),
-            true,
-        )
-        .await
+    async fn byok_resolve(&self, account_id: &str, proof: &str) -> Result<Value, ConsoleError> {
+        let token = self.settings.service_token.clone();
+        // The proof travels in a header that is never logged.
+        let x = self
+            .console_exchange(
+                Method::POST,
+                "/v1/service/byok/resolve",
+                &token,
+                &[("x-graphrt-proof", proof)],
+                Some(&json!({ "account_id": account_id })),
+                true,
+            )
+            .await?;
+        if x.status.is_success() {
+            Ok(x.body)
+        } else {
+            Err(console_failure(&x))
+        }
     }
 
     async fn byok_record(

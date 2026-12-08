@@ -1111,7 +1111,12 @@ async fn byok_resolve(
     }
     s.calls.push(Call {
         path: "/v1/service/byok/resolve".into(),
-        key: String::new(),
+        // The proof header the router sent (the caller's own credential).
+        key: headers
+            .get("x-graphrt-proof")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned(),
         body: body.clone(),
     });
     let account = body["account_id"].as_str().unwrap_or("");

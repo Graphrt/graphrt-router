@@ -332,8 +332,10 @@ pub trait Meter: Send + Sync {
     }
 
     /// What billing says about the BYOK setup of an account: mode, model pool, stored keys in
-    /// plaintext (only in `byok` mode) and what the route would cost.
-    async fn byok_resolve(&self, _account_id: &str) -> Result<Value, ConsoleError> {
+    /// plaintext (only in `byok` mode) and what the route would cost. `proof` is the credential
+    /// the end user presented (collab access token or `grt_` key): billing checks that it belongs
+    /// to `account_id` before it hands out any key.
+    async fn byok_resolve(&self, _account_id: &str, _proof: &str) -> Result<Value, ConsoleError> {
         Err(ConsoleError::NotConfigured)
     }
 

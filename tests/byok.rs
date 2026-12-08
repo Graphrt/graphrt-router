@@ -495,6 +495,59 @@ async fn only_a_signed_in_person_manages_keys_not_a_service_token_or_an_api_key(
     assert!(r.billing.byok_keys_of("acct_alice").is_empty());
 }
 
+fn resolve_proofs(r: &Rig) -> Vec<String> {
+    r.billing
+        .calls()
+        .iter()
+        .filter(|c| c.path == "/v1/service/byok/resolve")
+        .map(|c| c.key.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn billing_gets_the_persons_own_credential_with_every_key_resolution() {
+    // F13: the service token alone is not enough to read stored keys; billing checks the person's
+    // collab token (or `grt_` key) names the account.
+    let r = rig().await;
+    alice_byok(&r).await;
+    let res = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        "alice",
+        &[("idempotency-key", "req-p1")],
+        Some(hi("claude-haiku-5-5")),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.text);
+    assert_eq!(resolve_proofs(&r), ["alice"]);
+    let made = call(
+        &r,
+        "POST",
+        "/v1/keys",
+        "alice",
+        &[],
+        Some(json!({"label": "k"})),
+    )
+    .await;
+    let grt = made.body["key"].as_str().unwrap().to_owned();
+    // The key's own request resolves under its own proof (another account's token is never sent).
+    let res = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        &grt,
+        &[("x-graphrt-user", "acct_bob")],
+        Some(hi("claude-haiku-5-5")),
+    )
+    .await;
+    assert_ne!(res.status, 200);
+    assert!(
+        resolve_proofs(&r).iter().all(|p| p == "alice" || *p == grt),
+        "only the caller's credential is ever sent"
+    );
+}
+
 #[tokio::test]
 async fn an_api_key_uses_the_account_byok_setup() {
     let r = rig().await;

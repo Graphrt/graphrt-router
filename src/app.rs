@@ -1645,9 +1645,17 @@ async fn hosted_byok(
     if header_str(headers, HEADER_USER).is_some_and(|u| u != who.account_id) {
         return Ok(None);
     }
+    // What the person showed us (collab token or API key): billing checks it names this account
+    // before it returns any key, so a stolen service token alone cannot read stored keys.
+    let proof = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .unwrap_or_default();
     match state
         .byok_cache
-        .resolve(state.meter.as_ref(), &who.account_id)
+        .resolve(state.meter.as_ref(), &who.account_id, proof)
         .await
     {
         Ok(res) if res.mode == ByokMode::Byok => Ok(Some(res)),
