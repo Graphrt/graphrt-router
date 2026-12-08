@@ -56,6 +56,8 @@ pub enum Script {
 #[derive(Debug, Clone, Copy)]
 pub enum MockFailure {
     Unavailable,
+    /// A timeout (not retried on the same provider).
+    Timeout,
     RateLimited,
     Rejected,
     Auth,
@@ -66,6 +68,7 @@ impl MockFailure {
     fn error(self) -> ProviderError {
         match self {
             MockFailure::Unavailable => ProviderError::Unavailable("upstream"),
+            MockFailure::Timeout => ProviderError::Unavailable("timeout"),
             MockFailure::RateLimited => ProviderError::RateLimited {
                 retry_after_secs: Some(2),
             },

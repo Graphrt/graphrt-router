@@ -156,6 +156,74 @@ async fn a_dead_provider_does_not_stop_the_service_and_billing_is_exact() {
 }
 
 #[tokio::test]
+async fn the_answer_says_who_served_it_and_why_a_backup_did() {
+    let r = rig().await;
+    r.alpha.set_down(Some(MockFailure::Unavailable));
+    r.beta.push(reply(40, 7));
+    let res = auto(&r, "extract").await;
+    assert_eq!(res.status, 200, "{}", res.body);
+    let h = &res.headers;
+    assert_eq!(h["x-graphrt-tier"], "lite");
+    assert_eq!(h["x-graphrt-served-model"], "beta-lite");
+    assert_eq!(h["x-graphrt-served-provider"], "beta");
+    assert_eq!(h["x-graphrt-priced-model"], "alpha-lite");
+    assert_eq!(h["x-graphrt-fallback"], "true");
+    assert_eq!(
+        h["x-graphrt-fallback-reason"],
+        "alpha-lite:unavailable/upstream"
+    );
+    let x = &res.json()["x_graphrt"];
+    assert_eq!(x["tier"], "lite");
+    assert_eq!(x["served_model"], "beta-lite");
+    assert_eq!(x["priced_model"], "alpha-lite");
+    assert_eq!(x["fallback"], true);
+    assert_eq!(x["fallback_reason"], "alpha-lite:unavailable/upstream");
+}
+
+#[tokio::test]
+async fn no_fallback_means_no_fallback_headers() {
+    let r = rig().await;
+    let res = auto(&r, "extract").await;
+    assert_eq!(res.status, 200, "{}", res.body);
+    assert_eq!(res.headers["x-graphrt-served-model"], "alpha-lite");
+    assert_eq!(res.headers["x-graphrt-priced-model"], "alpha-lite");
+    assert!(res.headers.get("x-graphrt-fallback").is_none());
+    assert!(res.headers.get("x-graphrt-fallback-reason").is_none());
+    let x = &res.json()["x_graphrt"];
+    assert_eq!(x["fallback"], false);
+    assert!(x["fallback_reason"].is_null());
+}
+
+#[tokio::test]
+async fn a_stream_says_it_too() {
+    let r = rig().await;
+    r.alpha.set_down(Some(MockFailure::Timeout));
+    r.beta.push(reply(12, 3));
+    let res = send(
+        &r.router,
+        post(
+            &auto_request(json!({"stream": true, "stream_options": {"include_usage": true}})),
+            &hint("extract"),
+        ),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.body);
+    assert_eq!(res.headers["x-graphrt-fallback"], "true");
+    assert_eq!(res.headers["x-graphrt-served-model"], "beta-lite");
+    assert_eq!(r.alpha.calls(), 1, "a timeout is not retried");
+    let usage_chunk = sse_data(&res.body)
+        .iter()
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .find(|v| v.get("x_graphrt").is_some())
+        .expect("a chunk with x_graphrt");
+    assert_eq!(
+        usage_chunk["x_graphrt"]["fallback_reason"],
+        "alpha-lite:unavailable/timeout"
+    );
+    assert_eq!(usage_chunk["x_graphrt"]["served_model"], "beta-lite");
+}
+
+#[tokio::test]
 async fn the_first_choice_serving_leaves_served_by_out() {
     let r = rig().await;
     let res = auto(&r, "extract").await;

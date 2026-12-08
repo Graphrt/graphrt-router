@@ -210,6 +210,9 @@ pub struct ChatCompletion {
     pub model: String,
     pub choices: Vec<Choice>,
     pub usage: UsageBody,
+    /// How a routed request was served: tier, who answered, whether a backup did and why.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x_graphrt: Option<Value>,
 }
 
 #[derive(Serialize)]

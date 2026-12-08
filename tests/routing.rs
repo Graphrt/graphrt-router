@@ -297,9 +297,17 @@ async fn low_confidence_goes_up_one_tier_and_at_the_floor_it_stays() {
         weights: [0.8, 0.1, 0.1],
         confidence: 0.6,
     });
+    // Another conversation: the first one would keep its tier (see the stickiness tests).
     let res = send(
         &rig.router,
-        post(&auto_request(json!({})), &hint("extract")),
+        post(
+            &auto_request(json!({})),
+            &[
+                ("x-graphrt-user", "alice"),
+                ("x-graphrt-task", "extract"),
+                ("x-graphrt-session", "second"),
+            ],
+        ),
     )
     .await;
     assert_eq!(res.headers["x-graphrt-tier"], "lite");
@@ -837,4 +845,46 @@ async fn a_retry_with_the_same_key_keeps_the_first_tier_even_if_jev_changes_its_
     )
     .await;
     assert_eq!(r.headers["x-graphrt-tier"], "pro");
+}
+
+#[tokio::test]
+async fn a_client_can_pin_the_tier_and_the_task_hint_does_not_override_it() {
+    fn post(
+        body: &serde_json::Value,
+        extra: &[(&str, &str)],
+    ) -> axum::http::Request<axum::body::Body> {
+        let mut h = vec![("x-graphrt-user", "alice")];
+        h.extend_from_slice(extra);
+        crate::common::post(body, &h)
+    }
+    let rig = routed(TestMeter::new(), &routing_json(1), None);
+    for (pin, tier) in [("pro", "pro"), ("LITE", "lite"), ("standard", "standard")] {
+        let res = send(
+            &rig.router,
+            post(
+                &auto_request(json!({})),
+                &[("x-graphrt-task", "extract"), ("x-graphrt-pin-tier", pin)],
+            ),
+        )
+        .await;
+        assert_eq!(res.status, 200, "{}", res.body);
+        assert_eq!(res.headers["x-graphrt-tier"], tier);
+        assert_eq!(
+            res.headers["x-graphrt-priced-model"],
+            res.headers["x-graphrt-served-model"]
+        );
+    }
+    // A word that is not a tier is ignored: the hint decides as usual.
+    let res = send(
+        &rig.router,
+        post(
+            &auto_request(json!({})),
+            &[
+                ("x-graphrt-task", "extract"),
+                ("x-graphrt-pin-tier", "ultra"),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(res.headers["x-graphrt-tier"], "lite");
 }

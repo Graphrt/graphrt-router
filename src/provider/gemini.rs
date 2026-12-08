@@ -188,6 +188,26 @@ fn content_json(m: &NormMessage) -> Value {
     json!({ "role": role, "parts": parts })
 }
 
+/// Below this many output tokens a Gemini 3 model left to think as long as it likes can spend
+/// the whole limit on thoughts: `maxOutputTokens` counts them. Round 16 saw 7,866 of 8,188
+/// tokens go to thinking, a 322 token answer cut off in the middle, and over a minute of wait.
+const THINKING_DEFAULT_BELOW: u64 = 16_384;
+
+/// The `thinkingLevel` to send: what the caller asked for (`reasoning_effort`), else `low` when
+/// the output limit is small enough for thoughts to eat it, else the model's own default.
+/// Only Gemini 3 models take the field (older ones answer 400 to it).
+fn thinking_level(req: &NormalizedRequest) -> Option<&'static str> {
+    if !req.model.starts_with("gemini-3") {
+        return None;
+    }
+    match req.reasoning_effort.as_deref() {
+        Some("none" | "minimal" | "low") => Some("low"),
+        Some("medium") => Some("medium"),
+        Some("high") => Some("high"),
+        _ => (req.max_tokens < THINKING_DEFAULT_BELOW).then_some("low"),
+    }
+}
+
 fn request_body(req: &NormalizedRequest) -> Value {
     let contents: Vec<Value> = req.messages.iter().map(content_json).collect();
     let mut config = json!({ "maxOutputTokens": req.max_tokens });
@@ -203,6 +223,9 @@ fn request_body(req: &NormalizedRequest) -> Value {
         }
         if let Some(seed) = req.seed {
             obj.insert("seed".into(), json!(seed));
+        }
+        if let Some(level) = thinking_level(req) {
+            obj.insert("thinkingConfig".into(), json!({ "thinkingLevel": level }));
         }
         match &req.response_format {
             None => {}
@@ -655,6 +678,48 @@ mod tests {
         assert_eq!(body["generationConfig"]["maxOutputTokens"], 77);
         assert_eq!(body["generationConfig"]["stopSequences"], json!(["END"]));
         assert!(body["generationConfig"].get("topP").is_none());
+    }
+
+    #[test]
+    fn gemini_3_thinks_low_when_thoughts_could_eat_the_output_limit() {
+        let mut req = NormalizedRequest {
+            model: "gemini-3.1-pro-preview".into(),
+            system: None,
+            messages: vec![NormMessage::text(Role::User, "a")],
+            max_tokens: 8192,
+            temperature: None,
+            top_p: None,
+            stop: Vec::new(),
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: None,
+            seed: None,
+            reasoning_effort: None,
+            response_format: None,
+            cache: Default::default(),
+        };
+        let level = |r: &NormalizedRequest| {
+            request_body(r)["generationConfig"]["thinkingConfig"]["thinkingLevel"].clone()
+        };
+        assert_eq!(
+            level(&req),
+            json!("low"),
+            "round 16: 7,866 of 8,188 tokens were thoughts"
+        );
+        req.max_tokens = 32_000;
+        assert_eq!(
+            level(&req),
+            Value::Null,
+            "room enough: the model's own default"
+        );
+        req.reasoning_effort = Some("high".into());
+        assert_eq!(level(&req), json!("high"), "what the caller asks for wins");
+        req.max_tokens = 100;
+        req.reasoning_effort = Some("minimal".into());
+        assert_eq!(level(&req), json!("low"));
+        // Older models do not take the field.
+        req.model = "gemini-2.5-flash".into();
+        assert_eq!(level(&req), Value::Null);
     }
 
     #[test]

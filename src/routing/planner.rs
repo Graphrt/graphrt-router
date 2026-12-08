@@ -41,6 +41,21 @@ pub struct RoutePlan {
     pub scorer_cost: Option<ScorerCost>,
     /// Jev's weights were nudged by `jev.hint_bias` for the request's task hint.
     pub bias_applied: bool,
+    /// What the conversation memory did: `new` (first request seen), `held` (kept the earlier
+    /// tier), `promoted` (the scorer was clearly for a higher tier) or `pinned` (the client
+    /// named the tier). Absent when the request had no session or stickiness is off.
+    pub sticky: Option<&'static str>,
+}
+
+/// What the caller adds to a plan request besides the prompt facts.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlanOptions<'a> {
+    /// The client's `Idempotency-Key` (see [`Planner::plan`]).
+    pub key: Option<&'a str>,
+    /// Identifies the conversation: already scoped to the caller, never raw prompt text.
+    pub session: Option<&'a str>,
+    /// The tier the client asked for (`x-graphrt-pin-tier`). The scorer is not asked.
+    pub pin: Option<Tier>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -60,6 +75,8 @@ pub struct Planner {
     /// gets the same tier, whatever the scorer would say now, so the hold billing already knows
     /// is not contradicted (that would be a 409).
     decisions: Mutex<HashMap<String, (Instant, Tier)>>,
+    /// The tier a conversation is on, with when it was last seen (see `StickinessConfig`).
+    sessions: Mutex<HashMap<String, (Instant, Tier)>>,
 }
 
 impl Planner {
@@ -69,6 +86,7 @@ impl Planner {
             rules: RuleScorer,
             hosted,
             decisions: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
         }
     }
 
@@ -109,10 +127,34 @@ impl Planner {
         key: Option<&str>,
         serves: Option<&(dyn Fn(&str) -> bool + Sync)>,
     ) -> Result<RoutePlan, NoModel> {
+        let opts = PlanOptions {
+            key,
+            ..PlanOptions::default()
+        };
+        self.plan_with(ctx, max_output_tokens, serves, opts).await
+    }
+
+    /// [`Planner::plan_for`] with a conversation id and a tier the client may have pinned.
+    pub async fn plan_with(
+        &self,
+        ctx: &RouteContext,
+        max_output_tokens: u64,
+        serves: Option<&(dyn Fn(&str) -> bool + Sync)>,
+        opts: PlanOptions<'_>,
+    ) -> Result<RoutePlan, NoModel> {
         let cfg = self.store.current();
+        let key = opts.key;
         let remembered = key.and_then(|k| self.remembered(k));
+        let pinned = opts.pin.filter(|_| remembered.is_none());
+        // Without the hosted scorer the rules are deterministic already (same hint, same tier).
+        let sticky_on = cfg.stickiness.enabled
+            && self.hosted.is_some()
+            && pinned.is_none()
+            && remembered.is_none();
+        let session = opts.session.filter(|_| sticky_on);
+        let held = session.and_then(|k| self.held(k, &cfg));
         let (mut score, scored_by, fallback_reason) = match &self.hosted {
-            _ if remembered.is_some() => (
+            _ if remembered.is_some() || pinned.is_some() => (
                 TierScore {
                     weights: TierWeights {
                         lite: 0.0,
@@ -122,7 +164,7 @@ impl Planner {
                     confidence: 1.0,
                     cost: None,
                 },
-                "replay",
+                if pinned.is_some() { "pinned" } else { "replay" },
                 None,
             ),
             Some(hosted) => match hosted.score(ctx, &cfg).await {
@@ -147,15 +189,39 @@ impl Planner {
             bias_applied = true;
         }
 
-        let mut tier = remembered.unwrap_or_else(|| score.weights.best());
+        let mut sticky = pinned.map(|_| "pinned");
+        let mut tier = remembered
+            .or(pinned)
+            .unwrap_or_else(|| score.weights.best());
+        if let Some(h) = held {
+            // The conversation keeps its tier unless the scorer clearly wants a higher one.
+            let clear = scored_by == "jev"
+                && tier > h
+                && score.weights.get(tier) >= cfg.stickiness.promote_weight
+                && score.confidence >= cfg.jev.confidence_floor;
+            if clear {
+                sticky = Some("promoted");
+            } else {
+                tier = h;
+                sticky = Some("held");
+            }
+        } else if session.is_some() {
+            sticky = Some("new");
+        }
         tier = nearest_serving(&cfg, tier, serves).ok_or(NoModel(tier))?;
         let mut raised = false;
         if scored_by == "jev"
+            && sticky != Some("held")
+            && sticky != Some("promoted")
             && score.confidence < cfg.jev.confidence_floor
             && let Some(up) = tier.up().and_then(|u| nearest_up(&cfg, u, serves))
         {
             tier = up;
             raised = true;
+        }
+
+        if let Some(k) = session {
+            self.hold(k, tier, &cfg);
         }
 
         let mut capped = false;
@@ -203,6 +269,7 @@ impl Planner {
             config_version: cfg.version,
             scorer_cost: score.cost,
             bias_applied,
+            sticky,
         })
     }
 }
@@ -216,6 +283,28 @@ impl Planner {
         map.get(key)
             .filter(|(at, _)| at.elapsed() < DECISION_TTL)
             .map(|(_, tier)| *tier)
+    }
+
+    /// The tier a conversation is on, if it was seen within the time to live.
+    fn held(&self, session: &str, cfg: &RoutingConfig) -> Option<Tier> {
+        let ttl = Duration::from_secs(cfg.stickiness.ttl_secs);
+        let map = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        map.get(session)
+            .filter(|(at, _)| at.elapsed() < ttl)
+            .map(|(_, tier)| *tier)
+    }
+
+    /// Notes the tier of a conversation and when it was seen. When the table is full, expired
+    /// entries go first; if there is still no room a new conversation is simply not kept.
+    fn hold(&self, session: &str, tier: Tier, cfg: &RoutingConfig) {
+        let ttl = Duration::from_secs(cfg.stickiness.ttl_secs);
+        let mut map = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        if map.len() >= DECISION_MAX && !map.contains_key(session) {
+            map.retain(|_, (at, _)| at.elapsed() < ttl);
+        }
+        if map.len() < DECISION_MAX || map.contains_key(session) {
+            map.insert(session.to_owned(), (Instant::now(), tier));
+        }
     }
 
     fn remember(&self, key: &str, tier: Tier) {
@@ -580,6 +669,197 @@ mod tests {
             .await
             .expect("plan");
         assert!(plan.escalate_to.is_none());
+    }
+
+    /// Plans `n` requests of one conversation, each with the scorer answering the next weights.
+    async fn conversation(
+        edit: impl FnOnce(&mut serde_json::Value),
+        answers: &[(TierWeights, f64)],
+    ) -> Vec<RoutePlan> {
+        struct Seq(Mutex<std::collections::VecDeque<(TierWeights, f64)>>);
+        #[async_trait]
+        impl Scorer for Seq {
+            fn name(&self) -> &'static str {
+                "jev"
+            }
+            async fn score(
+                &self,
+                _: &RouteContext,
+                _: &RoutingConfig,
+            ) -> Result<TierScore, ScorerError> {
+                let (weights, confidence) = self
+                    .0
+                    .lock()
+                    .expect("lock")
+                    .pop_front()
+                    .ok_or(ScorerError::Unavailable)?;
+                Ok(TierScore {
+                    weights,
+                    confidence,
+                    cost: None,
+                })
+            }
+        }
+        let scorer: Arc<dyn Scorer> = Arc::new(Seq(Mutex::new(answers.iter().copied().collect())));
+        let p = Planner::new(store(edit), Some(scorer));
+        let mut plans = Vec::new();
+        for _ in answers {
+            let opts = PlanOptions {
+                session: Some("conv-1"),
+                ..PlanOptions::default()
+            };
+            plans.push(
+                p.plan_with(&ctx(None, 100), 100, None, opts)
+                    .await
+                    .expect("plan"),
+            );
+        }
+        plans
+    }
+
+    fn tiers(plans: &[RoutePlan]) -> Vec<Tier> {
+        plans.iter().map(|p| p.target.tier).collect()
+    }
+
+    #[tokio::test]
+    async fn the_round_16_pattern_no_longer_flaps_in_one_conversation() {
+        // What Jev said for the five builder calls of round 16 (weights and confidence from
+        // the production log): pro, standard, pro, standard, standard.
+        let answers = [
+            (w(0.0, 0.11, 0.89), 0.83),
+            (w(0.26, 0.73, 0.01), 0.60),
+            (w(0.01, 0.28, 0.71), 0.56),
+            (w(0.13, 0.85, 0.02), 0.77),
+            (w(0.01, 0.78, 0.21), 0.67),
+        ];
+        let plans = conversation(|_| {}, &answers).await;
+        assert_eq!(tiers(&plans), vec![Tier::Pro; 5], "{:?}", tiers(&plans));
+        assert_eq!(plans[0].sticky, Some("new"));
+        assert!(plans[1..].iter().all(|p| p.sticky == Some("held")));
+        // The same without stickiness is the flapping that was measured.
+        let off = conversation(
+            |v| v["stickiness"] = serde_json::json!({"enabled": false}),
+            &answers,
+        )
+        .await;
+        assert_eq!(
+            tiers(&off),
+            vec![
+                Tier::Pro,
+                Tier::Standard,
+                Tier::Pro,
+                Tier::Standard,
+                Tier::Standard
+            ]
+        );
+        assert!(off.iter().all(|p| p.sticky.is_none()));
+    }
+
+    #[tokio::test]
+    async fn a_conversation_starting_standard_stays_standard_on_a_vague_pro_lean() {
+        let answers = [
+            (w(0.1, 0.8, 0.1), 0.9),
+            (w(0.0, 0.29, 0.71), 0.9),
+            (w(0.3, 0.6, 0.1), 0.9),
+        ];
+        let plans = conversation(|_| {}, &answers).await;
+        assert_eq!(tiers(&plans), vec![Tier::Standard; 3]);
+    }
+
+    #[tokio::test]
+    async fn a_clear_and_confident_harder_signal_moves_the_conversation_up_for_good() {
+        let answers = [
+            (w(0.1, 0.8, 0.1), 0.9),
+            (w(0.0, 0.05, 0.95), 0.9),
+            (w(0.1, 0.8, 0.1), 0.9),
+        ];
+        let plans = conversation(|_| {}, &answers).await;
+        assert_eq!(tiers(&plans), vec![Tier::Standard, Tier::Pro, Tier::Pro]);
+        assert_eq!(plans[1].sticky, Some("promoted"));
+        // Clear but unsure is not enough.
+        let plans = conversation(
+            |_| {},
+            &[(w(0.1, 0.8, 0.1), 0.9), (w(0.0, 0.05, 0.95), 0.3)],
+        )
+        .await;
+        assert_eq!(tiers(&plans), vec![Tier::Standard, Tier::Standard]);
+    }
+
+    #[tokio::test]
+    async fn conversations_do_not_share_a_tier_and_an_unknown_one_is_scored_fresh() {
+        let p = Planner::new(store(|_| {}), Some(Stub::ok(w(0.0, 0.1, 0.9), 0.9)));
+        let a = PlanOptions {
+            session: Some("a"),
+            ..PlanOptions::default()
+        };
+        assert_eq!(
+            p.plan_with(&ctx(None, 1), 1, None, a)
+                .await
+                .expect("plan")
+                .target
+                .tier,
+            Tier::Pro
+        );
+        let p2 = Planner::new(store(|_| {}), Some(Stub::ok(w(0.9, 0.1, 0.0), 0.9)));
+        let b = PlanOptions {
+            session: Some("b"),
+            ..PlanOptions::default()
+        };
+        assert_eq!(
+            p2.plan_with(&ctx(None, 1), 1, None, b)
+                .await
+                .expect("plan")
+                .target
+                .tier,
+            Tier::Lite
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tier_pinned_by_the_client_skips_the_scorer_and_is_kept() {
+        // The stub would be used up by a scorer call; a pinned request must not make one.
+        let p = Planner::new(store(|_| {}), Some(Stub::err(ScorerError::Unavailable)));
+        let pin = PlanOptions {
+            pin: Some(Tier::Pro),
+            session: Some("s"),
+            ..PlanOptions::default()
+        };
+        let plan = p
+            .plan_with(&ctx(None, 10), 10, None, pin)
+            .await
+            .expect("plan");
+        assert_eq!(plan.target.tier, Tier::Pro);
+        assert_eq!(
+            (plan.scored_by, plan.fallback_reason, plan.sticky),
+            ("pinned", None, Some("pinned"))
+        );
+        // A pin does not become the conversation's tier: the next request without one is scored.
+        let next = PlanOptions {
+            session: Some("s"),
+            ..PlanOptions::default()
+        };
+        let plan = p
+            .plan_with(&ctx(Some("extract"), 10), 10, None, next)
+            .await
+            .expect("plan");
+        assert_eq!(plan.target.tier, Tier::Lite);
+        assert_eq!(plan.sticky, Some("new"));
+    }
+
+    #[test]
+    fn stickiness_settings_out_of_range_are_refused() {
+        let registry = Registry::new();
+        for bad in [
+            serde_json::json!({"promote_weight": 1.5}),
+            serde_json::json!({"ttl_secs": 0}),
+        ] {
+            let mut v: serde_json::Value =
+                serde_json::from_str(include_str!("../../config/routing.default.json"))
+                    .expect("json");
+            v["stickiness"] = bad;
+            let cfg = RoutingConfig::parse(&v.to_string()).expect("parses");
+            assert!(cfg.validate(&registry).is_err());
+        }
     }
 
     #[tokio::test]
