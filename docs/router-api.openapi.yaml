@@ -200,6 +200,24 @@ paths:
               required: [original, candidates]
               properties:
                 original: { type: string }
+                judge:
+                  type: object
+                  additionalProperties: false
+                  description: 'Ask for a judge plan (prompts and their cost) for the answer pairs the local check could not decide. See docs/savings.md.'
+                  properties:
+                    model: { type: string, description: Default the model of the lite tier }
+                    max_cost_idr: { type: integer, minimum: 0, description: 'High end of the cost of judging. Default 500.' }
+                judgements:
+                  type: array
+                  description: 'Verdicts for the pairs of the judge plan, by id'
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [id, same]
+                    properties:
+                      id: { type: string }
+                      same: { type: boolean }
+                      reason: { type: string }
                 candidates:
                   type: array
                   minItems: 1

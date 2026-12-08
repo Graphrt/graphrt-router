@@ -140,20 +140,38 @@ impl Default for RulesConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct JevPolicy {
     /// Below this confidence the tier goes up by one.
     pub confidence_floor: f64,
+    /// A nudge to Jev's weights for a task hint (`x-graphrt-task`), in the same units as the
+    /// weights. Added to what Jev says, never in its place: Jev still weighs every request, and
+    /// its confidence floor and the escalation still apply. `graphrt savings` suggests it for a
+    /// node a cheaper tier served as well ([savings.md](savings.md)).
+    pub hint_bias: BTreeMap<String, TierBias>,
 }
 
 impl Default for JevPolicy {
     fn default() -> Self {
         Self {
             confidence_floor: 0.6,
+            hint_bias: BTreeMap::new(),
         }
     }
 }
+
+/// How much to add to the weight of each tier. Between -1 and 1.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TierBias {
+    pub lite: f64,
+    pub standard: f64,
+    pub pro: f64,
+}
+
+/// The most a bias may move a weight.
+pub const MAX_BIAS: f64 = 1.0;
 
 /// Billing sells a tier at `provider cost / (1 - margin - fee - ppn)`. A backup answers at the
 /// tier's price, so a backup whose own price per token is above that sell price would lose
@@ -223,6 +241,10 @@ impl RoutingConfig {
     pub fn parse(text: &str) -> Result<Self, RoutingConfigError> {
         let mut cfg: RoutingConfig = serde_json::from_str(text)
             .map_err(|e| RoutingConfigError::Parse(e.classify_str().to_owned()))?;
+        cfg.jev.hint_bias = std::mem::take(&mut cfg.jev.hint_bias)
+            .into_iter()
+            .map(|(k, v)| (k.trim().to_ascii_lowercase(), v))
+            .collect();
         cfg.rules.hints = cfg
             .rules
             .hints
@@ -335,6 +357,19 @@ impl RoutingConfig {
         {
             if w.is_empty() {
                 issues.push("rules.keywords has an empty word".into());
+            }
+        }
+        for (hint, bias) in &self.jev.hint_bias {
+            if !valid_hint(hint) {
+                issues.push("jev.hint_bias has a name that is not a valid hint".into());
+            }
+            if [bias.lite, bias.standard, bias.pro]
+                .iter()
+                .any(|b| !b.is_finite() || b.abs() > MAX_BIAS)
+            {
+                issues.push(format!(
+                    "jev.hint_bias.{hint} must be between -{MAX_BIAS} and {MAX_BIAS} for every tier"
+                ));
             }
         }
         if !(0.0..=1.0).contains(&self.jev.confidence_floor) {

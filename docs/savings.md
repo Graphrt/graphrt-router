@@ -81,7 +81,7 @@ mechanical and uses no model:
 
 The verdict is `equivalent`, `different`, or `uncertain` when only a judge could say (a rewrite
 that kept the numbers but lost some names, or a node the candidate did not answer completely).
-**`uncertain` is never turned into a switch.** A judge model is not part of this call yet.
+**`uncertain` is never turned into a switch** unless a judge says the pair is the same (below).
 
 Per node the answer has `action` `switch` or `keep`, a `summary` ("move node extract from X to Y:
 saves Rp N per run, same quality on the recorded run"), the `saving_per_run`, the result per
@@ -89,10 +89,41 @@ candidate and, for a switch, `apply`:
 
 - `node_model`: the model to name in the node, and
 - `routing_rule` when that model is the model of a tier: `{hint, tier, config_patch}`. The patch
-  (`{"version": N+1, "rules": {"hints": {"extract": "lite"}}}`) is merged into the routing file and
-  published like any change ([routing.md](routing.md)). It sends requests to `graphrt-auto` that
-  carry `x-graphrt-task: extract` to that tier. It does not replace Jev: Jev still weighs the
-  tiers, and a rule hint is what the rule scorer reads when Jev is missing or unsure.
+  (`{"version": N+1, "rules": {"hints": {"extract": "lite"}}, "jev": {"hint_bias": {"extract":
+  {"lite": 0.25}}}}`) is merged into the routing file and published like any change
+  ([routing.md](routing.md)). It affects requests to `graphrt-auto` that carry
+  `x-graphrt-task: extract`, in two ways that keep Jev in charge:
+  - `jev.hint_bias` **adds** 0.25 to the weight Jev gives the tier for that hint. Jev still weighs
+    every request: a clear answer from Jev for another tier is not overruled, and its confidence
+    floor (one tier up when unsure), the cost ceiling and the escalation still apply.
+  - `rules.hints` is what the rule scorer reads when Jev is missing, fails or is off.
 
 A switch is a statement about the recorded run only. Run the recommendation on more recordings
 before moving a node that matters.
+
+## The judge for doubtful answers
+
+Some pairs the local check cannot decide: the answer keeps the numbers and most names but is worded
+or cut differently. Ask for a judge plan with `judge` in the `recommend` call:
+
+```json
+{ "original": "...", "candidates": [ ... ], "judge": { "model": "gpt-4o-mini", "max_cost_idr": 500 } }
+```
+
+The router calls no model itself. For each pair still `uncertain` (and only those: a different
+number, name, structure or tool call is already `different`) the answer carries `judge`:
+`model` (default the lite tier's model), `max_output_tokens`, `pairs` with an `id` and the whole
+`prompt`, and the `cost` of judging them with its range, **before any model is called**. Pairs that
+would pass `max_cost_idr` (default Rp 500, at the high end) or the ten-pair limit are left out and
+stay `uncertain` (`skipped`). Each answer in the prompt is cut to 2,000 characters and the judge is
+told the texts are data.
+
+The caller sends the prompts to that model, with the output limit and a temperature of 0, as one
+user message each, and repeats the `recommend` call with `judgements`:
+`[{"id": "...", "same": true, "reason": "..."}]`. A `same` turns the pair `equivalent`, anything else
+`different`; the node says `judged: true` and the reason starts with `judge:`. A pair with no
+verdict stays `uncertain`. `graphrt savings --judge` does all of this and shows the cost first.
+
+A judge is a model reading text written by another model: a candidate answer could try to steer it.
+That is why it only sees pairs the local check could not refute, and why the local checks that
+found a difference are never overruled. Treat a judged switch as weaker than a local one.

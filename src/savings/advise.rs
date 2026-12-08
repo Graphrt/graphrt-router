@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 
 use super::compare::{Check, Verdict, compare_calls};
 use super::cost::{CostError, Money, Pricer, Span, price_span, span_from_usage};
+use super::judge::{self, Eligible, JudgePlan, JudgeRequest, Judgement};
 use super::quote::usage_or_guess;
 use super::recording::{ModelCall, Recording, RecordingError};
 use crate::routing::config::valid_hint;
@@ -23,6 +24,8 @@ use crate::routing::{RoutingConfig, Tier};
 pub const DEFAULT_TEST_BUDGET_IDR: u64 = 5_000;
 pub const DEFAULT_MAX_CANDIDATES: usize = 3;
 pub const MAX_CANDIDATES: usize = 5;
+/// How far a switch leans Jev's weights toward the tier of the new model (see `jev.hint_bias`).
+pub const JEV_NUDGE: f64 = 0.25;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AdviseError {
@@ -197,6 +200,13 @@ pub struct RecommendRequest {
     /// One recording per candidate model: the file `graphrt run --replay` wrote, or only its new
     /// calls. Calls made by another model than `model` are not read.
     pub candidates: Vec<CandidateRecording>,
+    /// Ask for a judge plan: the prompts and their cost, for the answer pairs the local check
+    /// could not decide. Nothing is judged by the router (see `judge`).
+    #[serde(default)]
+    pub judge: Option<JudgeRequest>,
+    /// The verdicts the caller got for a judge plan. They settle the pairs they name.
+    #[serde(default)]
+    pub judgements: Vec<Judgement>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -214,6 +224,9 @@ pub struct CandidateResult {
     pub node_calls: usize,
     pub verdict: Verdict,
     pub reasons: Vec<String>,
+    /// A judge settled at least one pair of answers the local check could not decide.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub judged: bool,
     /// What the node costs per run on the original and on this model (expected).
     pub original_cost: Money,
     pub cost: Money,
@@ -241,7 +254,9 @@ pub struct RoutingRule {
     pub hint: String,
     pub tier: Tier,
     /// Merge this into the routing configuration (a higher `version`, then the same rules as
-    /// any change). It only affects requests to `graphrt-auto` that send `x-graphrt-task: <hint>`.
+    /// any change). It only affects requests to `graphrt-auto` that send `x-graphrt-task: <hint>`:
+    /// `rules.hints` is what the rule scorer reads, and `jev.hint_bias` nudges Jev's own weights
+    /// toward the tier. Jev still decides, and its confidence floor and the escalation apply.
     pub config_patch: Value,
 }
 
@@ -260,6 +275,9 @@ pub struct NodeAdvice {
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Advice {
     pub nodes: Vec<NodeAdvice>,
+    /// What a judge would cost for the pairs still `uncertain`, when asked for with `judge`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub judge: Option<JudgePlan>,
     /// What all the `switch` recommendations save together in one run.
     pub saving_per_run: Money,
     pub notes: Vec<&'static str>,
@@ -299,6 +317,9 @@ pub fn recommend(cfg: &RoutingConfig, req: &RecommendRequest) -> Result<Advice, 
         parsed.push((c.model.as_str(), Recording::parse(&c.recording)?));
     }
     let original_nodes = by_node(&original.calls);
+    let verdicts: BTreeMap<&str, &Judgement> =
+        req.judgements.iter().map(|j| (j.id.as_str(), j)).collect();
+    let mut undecided: Vec<Eligible> = Vec::new();
 
     let mut nodes = Vec::new();
     for (node, calls) in &original_nodes {
@@ -310,7 +331,9 @@ pub fn recommend(cfg: &RoutingConfig, req: &RecommendRequest) -> Result<Advice, 
                 .iter()
                 .filter(|c| same_model(&c.model, model) && c.label() == *node)
                 .collect();
-            results.push(judge(&pricer, model, calls, &theirs)?);
+            let (result, open) = compare_node(&pricer, node, model, calls, &theirs, &verdicts)?;
+            undecided.extend(open);
+            results.push(result);
         }
         nodes.push(advice(cfg, node, &first.model, results));
     }
@@ -318,22 +341,32 @@ pub fn recommend(cfg: &RoutingConfig, req: &RecommendRequest) -> Result<Advice, 
         .iter()
         .filter(|n| n.action == Action::Switch)
         .fold(Money::default(), |a, n| a.saturating_add(n.saving_per_run));
+    // A plan only when asked for, and only before the caller has judged anything.
+    let judge = match (&req.judge, req.judgements.is_empty()) {
+        (Some(wanted), true) => judge::plan(cfg, wanted, undecided)?,
+        _ => None,
+    };
     Ok(Advice {
         nodes,
+        judge,
         saving_per_run,
         notes: vec![
-            "checked with no model: tool calls, numbers, JSON structure, names and wording; `uncertain` is never turned into a switch",
+            "checked with no model: tool calls, numbers, JSON structure, names and wording; `uncertain` is never turned into a switch without a judge's `same`",
             "the saving is at the router's price table, from the tokens each run used",
         ],
     })
 }
 
-fn judge(
+fn compare_node(
     pricer: &Pricer<'_>,
+    node: &str,
     model: &str,
     original: &[&ModelCall],
     theirs: &[&ModelCall],
-) -> Result<CandidateResult, AdviseError> {
+    verdicts: &BTreeMap<&str, &Judgement>,
+) -> Result<(CandidateResult, Vec<Eligible>), AdviseError> {
+    let mut open = Vec::new();
+    let mut judged = false;
     let original_cost = original.iter().try_fold(Money::default(), |a, c| {
         Ok::<_, CostError>(a.saturating_add(pricer.money(&c.model, usage_or_guess(c))?))
     })?;
@@ -353,8 +386,31 @@ fn judge(
             )],
         };
     }
-    for (o, t) in original.iter().zip(theirs) {
-        let c = compare_calls(o, t);
+    for (index, (o, t)) in original.iter().zip(theirs).enumerate() {
+        let mut c = compare_calls(o, t);
+        if c.verdict == Verdict::Uncertain {
+            let id = judge::pair_id(node, model, index);
+            match verdicts.get(id.as_str()) {
+                Some(j) => {
+                    judged = true;
+                    c = Check {
+                        verdict: if j.same {
+                            Verdict::Equivalent
+                        } else {
+                            Verdict::Different
+                        },
+                        reasons: vec![format!("judge: {}", j.clean_reason())],
+                    };
+                }
+                None => open.push(Eligible {
+                    id,
+                    node: node.to_owned(),
+                    model: model.to_owned(),
+                    original: o.text.clone(),
+                    candidate: t.text.clone(),
+                }),
+            }
+        }
         check.verdict = check.verdict.and(c.verdict);
         for r in c.reasons {
             if check.reasons.len() < 3 {
@@ -371,16 +427,20 @@ fn judge(
             cost = cost.saturating_add(pricer.money(model, usage_or_guess(o))?);
         }
     }
-    Ok(CandidateResult {
-        model: model.to_owned(),
-        tested_calls: theirs.len().min(original.len()),
-        node_calls: original.len(),
-        verdict: check.verdict,
-        reasons: check.reasons,
-        original_cost,
-        cost,
-        saving_per_run: original_cost.saturating_sub(cost),
-    })
+    Ok((
+        CandidateResult {
+            model: model.to_owned(),
+            tested_calls: theirs.len().min(original.len()),
+            node_calls: original.len(),
+            verdict: check.verdict,
+            reasons: check.reasons,
+            judged,
+            original_cost,
+            cost,
+            saving_per_run: original_cost.saturating_sub(cost),
+        },
+        open,
+    ))
 }
 
 fn advice(
@@ -440,6 +500,8 @@ fn apply_for(cfg: &RoutingConfig, node: &str, model: &str) -> Apply {
         config_patch: json!({
             "version": cfg.version.saturating_add(1),
             "rules": {"hints": {hint.clone(): tier.as_str()}},
+            // Jev keeps weighing every request; the hint only leans its weights toward the tier.
+            "jev": {"hint_bias": {hint.clone(): {tier.as_str(): JEV_NUDGE}}},
         }),
         hint,
         tier,
@@ -623,6 +685,8 @@ mod tests {
         let advice = recommend(
             &cfg,
             &RecommendRequest {
+                judge: None,
+                judgements: vec![],
                 original: original(),
                 candidates: vec![candidate(
                     "small",
@@ -654,7 +718,11 @@ mod tests {
         assert_eq!((rule.hint.as_str(), rule.tier), ("extract", Tier::Lite));
         assert_eq!(
             rule.config_patch,
-            json!({"version": 2, "rules": {"hints": {"extract": "lite"}}})
+            json!({
+                "version": 2,
+                "rules": {"hints": {"extract": "lite"}},
+                "jev": {"hint_bias": {"extract": {"lite": 0.25}}},
+            })
         );
         let write = advice
             .nodes
@@ -681,6 +749,8 @@ mod tests {
         let advice = recommend(
             &cfg,
             &RecommendRequest {
+                judge: None,
+                judgements: vec![],
                 original: original(),
                 candidates: vec![c],
             },
@@ -710,6 +780,8 @@ mod tests {
         let advice = recommend(
             &cfg,
             &RecommendRequest {
+                judge: None,
+                judgements: vec![],
                 original: original(),
                 candidates: vec![
                     candidate("mid", [same, "x"]),
@@ -732,11 +804,15 @@ mod tests {
     fn candidates_must_be_priced_and_present() {
         let cfg = config();
         let bad = RecommendRequest {
+            judge: None,
+            judgements: vec![],
             original: original(),
             candidates: vec![candidate("nope", ["a", "b"])],
         };
         assert!(matches!(recommend(&cfg, &bad), Err(AdviseError::Cost(_))));
         let none = RecommendRequest {
+            judge: None,
+            judgements: vec![],
             original: original(),
             candidates: vec![],
         };
@@ -744,5 +820,142 @@ mod tests {
             recommend(&cfg, &none),
             Err(AdviseError::CandidateRecordings)
         ));
+    }
+
+    fn doubtful(model: &str) -> CandidateRecording {
+        // The `write` answer keeps the number and two of three names: the local check cannot say.
+        candidate(
+            model,
+            [
+                "{\"total\": 1250.5, \"currency\": \"IDR\"}",
+                "Dear Rina, order 123 shipped by courier DHL; arrives soon in town.",
+            ],
+        )
+    }
+
+    fn doubtful_request(
+        judge: Option<JudgeRequest>,
+        judgements: Vec<Judgement>,
+    ) -> RecommendRequest {
+        let mut c = doubtful("small");
+        // Make the original `write` answer the long one the candidate softened.
+        c.recording = c.recording.replace(
+            "\"orig\"",
+            "\"Dear Rina, your order 123 has shipped with DHL and will reach Jakarta soon.\"",
+        );
+        RecommendRequest {
+            original: original(),
+            candidates: vec![c],
+            judge,
+            judgements,
+        }
+    }
+
+    #[test]
+    fn a_doubtful_pair_gets_a_judge_plan_with_its_cost_and_stays_a_keep() {
+        let cfg = config();
+        let advice = recommend(
+            &cfg,
+            &doubtful_request(
+                Some(JudgeRequest {
+                    model: None,
+                    max_cost_idr: Some(1_000),
+                }),
+                vec![],
+            ),
+        )
+        .expect("recommends");
+        let write = advice
+            .nodes
+            .iter()
+            .find(|n| n.node == "write")
+            .expect("write");
+        assert_eq!(write.action, Action::Keep);
+        assert_eq!(write.results[0].verdict, Verdict::Uncertain);
+        let plan = advice.judge.expect("a judge plan");
+        assert_eq!(
+            plan.pairs.len(),
+            1,
+            "only the undecided pair, not the matching extract"
+        );
+        assert_eq!(plan.pairs[0].id, "write|small|0");
+        assert!(plan.cost.high.idr > 0 && plan.cost.high.idr <= 1_000);
+        // Without `judge` nothing is planned.
+        let quiet = recommend(&cfg, &doubtful_request(None, vec![])).expect("recommends");
+        assert!(quiet.judge.is_none());
+    }
+
+    #[test]
+    fn a_judge_saying_same_turns_the_pair_into_a_switch_and_different_into_a_keep() {
+        let cfg = config();
+        let verdict = |same: bool| {
+            recommend(
+                &cfg,
+                &doubtful_request(
+                    Some(JudgeRequest {
+                        model: None,
+                        max_cost_idr: None,
+                    }),
+                    vec![Judgement {
+                        id: "write|small|0".into(),
+                        same,
+                        reason: Some("same facts".into()),
+                    }],
+                ),
+            )
+            .expect("recommends")
+        };
+        let yes = verdict(true);
+        let write = yes.nodes.iter().find(|n| n.node == "write").expect("write");
+        assert_eq!(write.action, Action::Switch);
+        assert!(write.results[0].judged);
+        assert!(
+            write.results[0]
+                .reasons
+                .iter()
+                .any(|r| r == "judge: same facts")
+        );
+        assert!(yes.judge.is_none(), "nothing left to judge");
+        let no = verdict(false);
+        let write = no.nodes.iter().find(|n| n.node == "write").expect("write");
+        assert_eq!(write.action, Action::Keep);
+        assert_eq!(write.results[0].verdict, Verdict::Different);
+    }
+
+    #[test]
+    fn a_verdict_for_a_pair_that_is_not_doubtful_changes_nothing() {
+        let cfg = config();
+        // `extract` already matched and a made-up id matches nothing.
+        let advice = recommend(
+            &cfg,
+            &doubtful_request(
+                None,
+                vec![
+                    Judgement {
+                        id: "extract|small|0".into(),
+                        same: false,
+                        reason: None,
+                    },
+                    Judgement {
+                        id: "nope".into(),
+                        same: true,
+                        reason: None,
+                    },
+                ],
+            ),
+        )
+        .expect("recommends");
+        let extract = advice
+            .nodes
+            .iter()
+            .find(|n| n.node == "extract")
+            .expect("extract");
+        assert_eq!(extract.action, Action::Switch);
+        let write = advice
+            .nodes
+            .iter()
+            .find(|n| n.node == "write")
+            .expect("write");
+        assert_eq!(write.action, Action::Keep);
     }
 }

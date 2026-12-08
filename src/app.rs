@@ -918,6 +918,7 @@ fn route_info(plan: &RoutePlan) -> RouteInfo {
         scored_by: plan.scored_by,
         fallback_reason: plan.fallback_reason,
         raised_for_confidence: plan.raised_for_confidence,
+        hint_bias: plan.bias_applied,
         capped_by_cost: plan.capped_by_cost,
         escalation: None,
         config_version: plan.config_version,

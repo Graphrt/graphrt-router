@@ -6,6 +6,7 @@ mod common;
 
 use axum::body::Body;
 use axum::http::Request;
+use common::jev_fake::{FakeJev, JevMode};
 use common::*;
 use serde_json::{Value, json};
 
@@ -264,7 +265,11 @@ async fn plan_then_recommend_gives_a_switch_with_the_routing_rule() {
     assert_eq!(extract["apply"]["routing_rule"]["tier"], "lite");
     assert_eq!(
         extract["apply"]["routing_rule"]["config_patch"],
-        json!({"version": 2, "rules": {"hints": {"extract": "lite"}}})
+        json!({
+            "version": 2,
+            "rules": {"hints": {"extract": "lite"}},
+            "jev": {"hint_bias": {"extract": {"lite": 0.25}}},
+        })
     );
     // The reply lost the name, the city and the id: keep the original model.
     let write = node("write");
@@ -282,6 +287,7 @@ async fn the_patch_the_advice_gives_is_a_valid_routing_change() {
     let rig = routed(TestMeter::new(), &routing_json(1), None);
     let mut cfg = routing_json(2);
     cfg["rules"]["hints"]["write"] = json!("lite");
+    cfg["jev"] = json!({"hint_bias": {"write": {"lite": 0.25}}});
     std::fs::write(&rig.path, cfg.to_string()).expect("write config");
     assert!(matches!(
         rig.store.reload(),
@@ -301,4 +307,133 @@ async fn the_patch_the_advice_gives_is_a_valid_routing_change() {
             .and_then(|v| v.to_str().ok()),
         Some("lite")
     );
+}
+
+#[tokio::test]
+async fn the_bias_the_advice_gives_leans_jevs_weights_and_jev_still_decides() {
+    let jev = FakeJev::start(JevMode::Answer {
+        weights: [0.35, 0.5, 0.15],
+        confidence: 0.9,
+    })
+    .await;
+    let mut cfg = routing_json(1);
+    cfg["jev"] = json!({"hint_bias": {"extract": {"lite": 0.25}}});
+    let rig = routed(
+        TestMeter::new(),
+        &cfg,
+        Some(jev_scorer(&jev.url, 2_000, 2_000)),
+    );
+    let ask = |task: &'static str| {
+        post(
+            &auto_request(json!({})),
+            &[("x-graphrt-user", "alice"), ("x-graphrt-task", task)],
+        )
+    };
+    // Jev alone leans standard; with the nudge for `extract` it is lite. Another task is as before.
+    let nudged = send(&rig.router, ask("extract")).await;
+    assert_eq!(nudged.headers["x-graphrt-tier"], "lite", "{}", nudged.body);
+    let plain = send(&rig.router, ask("code")).await;
+    assert_eq!(plain.headers["x-graphrt-tier"], "standard");
+    // A clear Jev answer is not overruled by the nudge.
+    jev.set(JevMode::Answer {
+        weights: [0.0, 0.2, 0.8],
+        confidence: 0.9,
+    });
+    let clear = send(&rig.router, ask("extract")).await;
+    assert_eq!(clear.headers["x-graphrt-tier"], "pro");
+}
+
+#[tokio::test]
+async fn a_doubtful_answer_gets_a_judge_plan_then_a_verdict_settles_it() {
+    let rig = routed(TestMeter::new(), &routing_json(1), None);
+    let original = recording(&[model_line(
+        1,
+        "write",
+        "mock-pro",
+        "Dear Rina, your order 123 has shipped with DHL and will reach Jakarta soon.",
+        (1200, 80),
+    )]);
+    let mut lines = vec![model_line(
+        1,
+        "write",
+        "mock-pro",
+        "Dear Rina, your order 123 has shipped with DHL and will reach Jakarta soon.",
+        (1200, 80),
+    )];
+    lines.push(model_line(
+        2,
+        "write",
+        "mock-lite",
+        "Dear Rina, order 123 shipped by courier DHL; arrives soon in town.",
+        (1200, 40),
+    ));
+    let candidates = json!([{"model": "mock-lite", "recording": recording(&lines)}]);
+
+    // Without `judge`: a keep, and nothing about judging.
+    let plain = send(
+        &rig.router,
+        call(
+            "/v1/savings/recommend",
+            &json!({"original": original, "candidates": candidates}),
+            Some(TOKEN),
+        ),
+    )
+    .await;
+    assert_eq!(plain.status, 200, "{}", plain.body);
+    assert!(plain.json().get("judge").is_none());
+    assert_eq!(plain.json()["nodes"][0]["action"], "keep");
+    assert_eq!(
+        plain.json()["nodes"][0]["results"][0]["verdict"],
+        "uncertain"
+    );
+
+    // With `judge`: the prompt and its cost, before anything is called.
+    let asked = send(
+        &rig.router,
+        call(
+            "/v1/savings/recommend",
+            &json!({"original": original, "candidates": candidates, "judge": {"max_cost_idr": 1000}}),
+            Some(TOKEN),
+        ),
+    )
+    .await;
+    let plan = asked.json()["judge"].clone();
+    assert_eq!(plan["model"], "mock-lite");
+    assert_eq!(plan["pairs"].as_array().unwrap().len(), 1);
+    assert!(plan["cost"]["high"]["idr"].as_u64().unwrap() <= 1000);
+    assert!(
+        plan["pairs"][0]["prompt"]
+            .as_str()
+            .unwrap()
+            .contains("<answer_b>")
+    );
+    let id = plan["pairs"][0]["id"].as_str().unwrap().to_owned();
+
+    // The verdict from the judge turns it into a switch, marked as judged.
+    let settled = send(
+        &rig.router,
+        call(
+            "/v1/savings/recommend",
+            &json!({"original": original, "candidates": candidates, "judge": {"max_cost_idr": 1000},
+                    "judgements": [{"id": id, "same": true, "reason": "same facts"}]}),
+            Some(TOKEN),
+        ),
+    )
+    .await;
+    let node = &settled.json()["nodes"][0];
+    assert_eq!(node["action"], "switch", "{}", settled.body);
+    assert_eq!(node["results"][0]["judged"], true);
+    assert!(settled.json().get("judge").is_none());
+
+    // An unknown judge model is refused.
+    let bad = send(
+        &rig.router,
+        call(
+            "/v1/savings/recommend",
+            &json!({"original": original, "candidates": candidates, "judge": {"model": "nope"}}),
+            Some(TOKEN),
+        ),
+    )
+    .await;
+    assert_eq!(bad.status, 400);
 }
