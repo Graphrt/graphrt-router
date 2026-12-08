@@ -1584,7 +1584,7 @@ async fn reserve(
             run_id: run_id.map(str::to_owned),
             provider: provider.to_owned(),
             model: norm.model.clone(),
-            input_tokens: estimate::input_tokens(norm),
+            input_tokens: estimate::hold_input_tokens(norm),
             max_output_tokens: norm.max_tokens,
         })
         .await

@@ -73,7 +73,7 @@ fn alice() -> [(&'static str, &'static str); 1] {
     [("x-graphrt-user", "alice")]
 }
 
-// hold 111_000 (11 estimated input + 100 max output, 1000 micro each in the fake),
+// hold 116_000 (16 estimated input: chars * 0,5 + framing, plus 20 percent; + 100 max output, 1000 micro each in the fake),
 // charge for 10 in + 5 out = 10_000 + 25_000.
 const CHARGE: i64 = 35_000;
 
@@ -158,7 +158,7 @@ async fn not_enough_credit_is_402_and_the_provider_is_never_called() {
     let e = &res.json()["error"];
     assert_eq!(e["code"], "insufficient_credit");
     assert_eq!(e["resumable"], true);
-    assert_eq!(e["requested_micro"], 111_000);
+    assert_eq!(e["requested_micro"], 116_000);
     assert_eq!(e["available_micro"], 50_000);
     assert_eq!(r.mock.calls(), 0);
     assert_eq!(
@@ -221,7 +221,7 @@ async fn expensive_request_is_released_and_asks_for_confirmation() {
     assert_eq!(res.status, 402);
     let e = &res.json()["error"];
     assert_eq!(e["code"], "confirm_required");
-    assert_eq!(e["estimate_micro"], 111_000);
+    assert_eq!(e["estimate_micro"], 116_000);
     assert_eq!(e["balance_micro"], 300_000);
     assert_eq!(
         r.billing.available("user", "alice"),
@@ -383,7 +383,7 @@ async fn a_commit_that_never_works_is_released_after_the_retries_so_the_credit_i
     assert_eq!(res.status, 200, "the user already has the answer");
     assert_eq!(
         r.billing.available("user", "alice"),
-        BALANCE - 111_000,
+        BALANCE - 116_000,
         "while the retries run the credit is still held"
     );
 
@@ -600,7 +600,7 @@ async fn stream_dropped_halfway_charges_what_was_produced() {
         BALANCE - holds[0].charged
     );
     assert!(
-        holds[0].charged < 111_000,
+        holds[0].charged < 116_000,
         "less than the hold: only what was produced"
     );
 }
