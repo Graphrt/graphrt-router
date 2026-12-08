@@ -52,6 +52,13 @@ Every provider that does not answer leaves one `WARN` line (`provider did not an
 `error_type` and `provider_request_id` (Anthropic's `request-id`, to ask them about a call). No
 prompt text and no provider message is logged.
 
+A call to Anthropic that goes quiet after its headers (a `first_token_timeout`) has no error status,
+so it leaves another `WARN` line, `provider stream dropped before its first token` (target
+`graphrt_router::provider`), with `provider_request_id` (Anthropic's `request-id`, which comes with the
+headers), `model`, `waited_ms` and `bytes_received` (whether Anthropic had sent anything, the
+`message_start`, before it went quiet). The same line appears when the client hangs up before the first
+token.
+
 The wait for a first token is `ROUTER_FIRST_TOKEN_TIMEOUT_SECS` plus one second per 2,000 input
 tokens above 16,000, at most twice the base (a 50,000 token prompt waits 47 s of 30 s).
 

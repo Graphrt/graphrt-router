@@ -647,15 +647,42 @@ impl Provider for AnthropicProvider {
         creds: &Credentials,
     ) -> Result<EventStream, ProviderError> {
         let res = self.send(req, creds, true).await?;
+        // Anthropic's id of this call comes with the headers, before any token. Kept so that a
+        // stream that goes quiet can be asked about (see below).
+        let provider_request_id = res
+            .headers()
+            .get("request-id")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.chars().take(64).collect::<String>());
+        let model = req.model.clone();
         let mut bytes = res.bytes_stream();
         let stream = spawn_stream(move |tx| async move {
             let mut decoder = SseDecoder::new();
             let mut tools = ToolIndexer::default();
+            let opened = std::time::Instant::now();
+            let mut bytes_seen = false;
+            let mut token_seen = false;
             loop {
                 // Stop at once when the consumer is gone, so the provider call is cancelled
                 // even while the provider is quiet.
                 let next = tokio::select! {
-                    () = tx.closed() => return,
+                    () = tx.closed() => {
+                        // Gone before the first token: the router gave up waiting (first token
+                        // timeout) or the client hung up. Say which call it was, and whether
+                        // Anthropic had said anything yet, so it can be asked about with its id.
+                        if !token_seen {
+                            tracing::warn!(
+                                target: "graphrt_router::provider",
+                                provider = "anthropic",
+                                model = %model,
+                                provider_request_id = provider_request_id.as_deref(),
+                                bytes_received = bytes_seen,
+                                waited_ms = u64::try_from(opened.elapsed().as_millis()).unwrap_or(u64::MAX),
+                                "provider stream dropped before its first token"
+                            );
+                        }
+                        return;
+                    }
                     next = bytes.next() => next,
                 };
                 let Some(chunk) = next else { break };
@@ -666,6 +693,7 @@ impl Provider for AnthropicProvider {
                         return;
                     }
                 };
+                bytes_seen = true;
                 let events = match decoder.push(&chunk) {
                     Ok(e) => e,
                     Err(_) => {
@@ -677,6 +705,12 @@ impl Provider for AnthropicProvider {
                     match translate(ev.event.as_deref(), &ev.data, &mut tools) {
                         Ok(items) => {
                             for item in items {
+                                token_seen |= matches!(
+                                    item,
+                                    StreamEvent::Delta(_)
+                                        | StreamEvent::ToolCall(_)
+                                        | StreamEvent::Finish(_)
+                                );
                                 if tx.send(Ok(item)).await.is_err() {
                                     return;
                                 }
