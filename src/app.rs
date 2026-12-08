@@ -2025,22 +2025,23 @@ fn stream_response(
             estimated = true;
         }
 
+        // `stream_response` only starts once a provider has answered with its first event, so
+        // the provider has the input and bills it even if the client hangs up before a token.
+        // That input is charged (estimated when the provider reported none). The hold is only
+        // given back when the provider itself failed with nothing delivered.
+        let release_hold = nothing_produced && !complete && !matches!(end, End::ClientGone);
         let mut settlement = None;
         if let Some(s) = &settler {
-            if nothing_produced && !complete {
+            if release_hold {
                 s.release().await;
             } else {
                 settlement = s.commit(charge, outcome, estimated).await;
             }
         }
-        let logged_outcome = if nothing_produced && !complete {
-            "error"
-        } else {
-            outcome
-        };
+        let logged_outcome = if release_hold { "error" } else { outcome };
         ctx.log(logged_outcome, error_code, charge, estimated);
         if let Some(report) = &report
-            && !(nothing_produced && !complete)
+            && !release_hold
         {
             report.send(
                 &ctx,
