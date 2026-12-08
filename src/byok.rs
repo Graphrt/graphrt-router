@@ -48,6 +48,7 @@ pub struct StoredKey {
     pub provider: String,
     pub api_key: String,
     pub endpoint: Option<String>,
+    pub workspace_id: Option<String>,
 }
 
 impl fmt::Debug for StoredKey {
@@ -56,6 +57,7 @@ impl fmt::Debug for StoredKey {
             .field("provider", &self.provider)
             .field("api_key", &"<redacted>")
             .field("endpoint", &self.endpoint)
+            .field("workspace_id", &self.workspace_id)
             .finish()
     }
 }
@@ -66,6 +68,7 @@ impl StoredKey {
         Credentials {
             api_key: Some(self.api_key.clone()),
             endpoint: self.endpoint.clone(),
+            workspace_id: self.workspace_id.clone(),
         }
     }
 }
@@ -104,6 +107,7 @@ impl Resolution {
                     provider: k["provider"].as_str()?.to_owned(),
                     api_key: k["api_key"].as_str()?.to_owned(),
                     endpoint: k["endpoint"].as_str().map(str::to_owned),
+                    workspace_id: k["workspace_id"].as_str().map(str::to_owned),
                 })
             })
             .collect::<Option<Vec<_>>>()?;
@@ -240,6 +244,15 @@ pub fn catalog(cfg: &RoutingConfig) -> Vec<CatalogEntry> {
         .collect();
     out.sort_by(|a, b| (a.tier, &a.model).cmp(&(b.tier, &b.model)));
     out
+}
+
+/// An Anthropic workspace id, for a key that is not scoped to one.
+#[must_use]
+pub fn valid_workspace_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// A deployment name of the person's own Azure resource.
@@ -425,6 +438,7 @@ mod tests {
                     provider: (*p).to_owned(),
                     api_key: format!("key-for-{p}-0000"),
                     endpoint: None,
+                    workspace_id: None,
                 })
                 .collect(),
             route_fee_micro: 0,
@@ -567,6 +581,14 @@ mod tests {
             "",
         ] {
             assert!(azure_endpoint(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn workspace_ids_are_plain() {
+        assert!(valid_workspace_id("wrkspc_01Abc-9"));
+        for bad in ["", "a b", "a/b", "x\ny", &"x".repeat(65)] {
+            assert!(!valid_workspace_id(bad), "{bad}");
         }
     }
 

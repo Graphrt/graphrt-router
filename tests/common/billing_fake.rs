@@ -103,12 +103,15 @@ struct State_ {
     byok_usage: Vec<(String, Value)>,
 }
 
+/// provider, label, api key, endpoint, workspace id
+type FakeProviderKey = (String, String, String, Option<String>, Option<String>);
+
 #[derive(Debug, Clone, Default)]
 struct FakeByok {
     mode: String,
     pool: Value,
     /// provider, label, api key, endpoint
-    keys: Vec<(String, String, String, Option<String>)>,
+    keys: Vec<FakeProviderKey>,
 }
 
 #[derive(Debug, Clone)]
@@ -978,11 +981,12 @@ async fn byok_put_key(
         label.clone(),
         api_key.clone(),
         endpoint.clone(),
+        body["workspace_id"].as_str().map(str::to_owned),
     ));
     respond((
         200,
         json!({"provider": provider, "label": label, "last4": last4(&api_key),
-               "endpoint": endpoint, "updated_at": "2026-12-08T00:00:00Z"}),
+               "endpoint": endpoint, "workspace_id": body["workspace_id"], "updated_at": "2026-12-08T00:00:00Z"}),
     ))
 }
 
@@ -1097,7 +1101,7 @@ async fn byok_resolve(
     let keys: Vec<Value> = if byok_on {
         b.keys
             .iter()
-            .map(|k| json!({"provider": k.0, "api_key": k.2, "endpoint": k.3}))
+            .map(|k| json!({"provider": k.0, "api_key": k.2, "endpoint": k.3, "workspace_id": k.4}))
             .collect()
     } else {
         Vec::new()

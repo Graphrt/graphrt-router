@@ -653,3 +653,65 @@ async fn the_key_is_in_no_response() {
     }
     assert!(seen.iter().all(|t| !t.contains("USERS-OWN-KEY")));
 }
+
+#[tokio::test]
+async fn an_anthropic_key_that_is_not_scoped_sends_the_persons_workspace_and_only_theirs() {
+    let r = rig().await;
+    let put = call(
+        &r,
+        "PUT",
+        "/v1/byok/keys/anthropic",
+        "alice",
+        &[],
+        Some(json!({"api_key": USER_KEY, "workspace_id": "wrkspc_01Abc"})),
+    )
+    .await;
+    assert_eq!(put.status, 200, "{}", put.text);
+    assert_eq!(put.body["workspace_id"], "wrkspc_01Abc");
+    let set = call(
+        &r,
+        "PUT",
+        "/v1/byok/settings",
+        "alice",
+        &[],
+        Some(json!({"mode": "byok", "pool": {"lite": ["claude-haiku-5-5"]}})),
+    )
+    .await;
+    assert_eq!(set.status, 200, "{}", set.text);
+    let res = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        "alice",
+        &[],
+        Some(hi("claude-haiku-5-5")),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.text);
+    let seen = r.anthropic.seen.lock().unwrap();
+    assert_eq!(seen[0].0["anthropic-workspace-id"], "wrkspc_01Abc");
+    assert_eq!(seen[0].0["x-api-key"], USER_KEY);
+}
+
+#[tokio::test]
+async fn a_workspace_id_is_refused_for_other_providers_and_when_it_is_not_plain() {
+    let r = rig().await;
+    for (provider, ws) in [
+        ("openai", "wrkspc_01Abc"),
+        ("anthropic", "has space"),
+        ("anthropic", "a/b"),
+    ] {
+        let res = call(
+            &r,
+            "PUT",
+            &format!("/v1/byok/keys/{provider}"),
+            "alice",
+            &[],
+            Some(json!({"api_key": USER_KEY, "workspace_id": ws})),
+        )
+        .await;
+        assert_eq!(res.status, 400, "{provider} {ws}: {}", res.text);
+        assert_eq!(res.body["error"]["code"], "invalid_workspace");
+    }
+    assert!(r.billing.byok_keys_of("acct_alice").is_empty());
+}

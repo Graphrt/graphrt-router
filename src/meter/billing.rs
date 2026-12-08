@@ -708,13 +708,14 @@ impl Meter for BillingMeter {
         label: &str,
         api_key: &str,
         endpoint: Option<&str>,
+        workspace_id: Option<&str>,
     ) -> Result<Value, ConsoleError> {
         self.service_json(
             Method::PUT,
             "/v1/service/byok/keys",
             Some(&json!({
                 "account_id": account_id, "provider": provider, "label": label,
-                "api_key": api_key, "endpoint": endpoint,
+                "api_key": api_key, "endpoint": endpoint, "workspace_id": workspace_id,
             })),
             true,
         )

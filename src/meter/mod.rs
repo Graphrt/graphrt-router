@@ -356,6 +356,7 @@ pub trait Meter: Send + Sync {
         _label: &str,
         _api_key: &str,
         _endpoint: Option<&str>,
+        _workspace_id: Option<&str>,
     ) -> Result<Value, ConsoleError> {
         Err(ConsoleError::NotConfigured)
     }

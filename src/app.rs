@@ -1248,6 +1248,7 @@ async fn chat_completions(
     let creds = Credentials {
         api_key: byok_key,
         endpoint: None,
+        workspace_id: None,
     };
 
     // The rest runs in its own task. A client that hangs up drops this handler, and the

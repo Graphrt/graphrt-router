@@ -72,6 +72,9 @@ pub(crate) struct KeyBody {
     /// Azure only: the address of the resource.
     #[serde(default)]
     endpoint: Option<String>,
+    /// Anthropic only: the workspace of a key that is not scoped to one.
+    #[serde(default)]
+    workspace_id: Option<String>,
 }
 
 // A body with a key in it must never print, whatever logs a rejected request.
@@ -123,6 +126,19 @@ pub(crate) async fn put_key(
         }
         (_, None) => None,
     };
+    let workspace = body
+        .workspace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|w| !w.is_empty());
+    if let Some(w) = workspace
+        && (provider != "anthropic" || !byok::valid_workspace_id(w))
+    {
+        return Err(ApiError::invalid_request(
+            "invalid_workspace",
+            "only an Anthropic key takes a workspace id, 1 to 64 letters, digits, hyphens or underscores",
+        ));
+    }
     let label = body
         .label
         .as_deref()
@@ -136,7 +152,14 @@ pub(crate) async fn put_key(
         ));
     }
     let info = meter
-        .byok_put_key(&who.account_id, provider, label, &key, endpoint.as_deref())
+        .byok_put_key(
+            &who.account_id,
+            provider,
+            label,
+            &key,
+            endpoint.as_deref(),
+            workspace,
+        )
         .await
         .map_err(|e| failed(&e))?;
     cache.forget(&who.account_id);

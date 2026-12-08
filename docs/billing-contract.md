@@ -143,12 +143,12 @@ A router with no billing, or a billing without these calls, answers the console 
 
 A billing service that stores provider keys answers these calls (service token). The router never keeps a key.
 
-- `PUT /v1/service/byok/keys` `{account_id, provider, label, api_key, endpoint?}`: `200 {provider, label, last4,
-  endpoint, updated_at}`. Stored encrypted. `GET /v1/service/byok/keys?account_id=` lists them the same way,
+- `PUT /v1/service/byok/keys` `{account_id, provider, label, api_key, endpoint?, workspace_id?}`: `200 {provider, label, last4,
+  endpoint, workspace_id, updated_at}`. Stored encrypted. `GET /v1/service/byok/keys?account_id=` lists them the same way,
   `DELETE /v1/service/byok/keys/{provider}?account_id=` removes one (`204`, `404 key_not_found`).
 - `GET` and `PUT /v1/service/byok/settings` `{account_id, mode, pool}`: `mode` is `credit` or `byok`, `pool` is
   models per tier (`lite`, `standard`, `pro`). `byok` needs a stored key and one model.
-- `POST /v1/service/byok/resolve` `{account_id}`: `{mode, pool, keys: [{provider, api_key, endpoint}],
+- `POST /v1/service/byok/resolve` `{account_id}`: `{mode, pool, keys: [{provider, api_key, endpoint, workspace_id}],
   route_fee_micro, can_pay_route}`. `keys` carries plaintext and is filled only in `byok` mode. `route_fee_micro`
   is what the next request would pay (0 inside a free allowance), `can_pay_route` false when the wallet cannot
   cover it. The router remembers the answer for 15 seconds.

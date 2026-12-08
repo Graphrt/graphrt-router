@@ -219,6 +219,8 @@ pub struct Credentials {
     /// The address of the caller's own Azure OpenAI resource. Read only by the Azure adapter,
     /// and only an address that passed `byok::azure_endpoint`.
     pub endpoint: Option<String>,
+    /// Anthropic only: the workspace of a key that is not scoped to one.
+    pub workspace_id: Option<String>,
 }
 
 impl fmt::Debug for Credentials {
@@ -226,6 +228,7 @@ impl fmt::Debug for Credentials {
         f.debug_struct("Credentials")
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("endpoint", &self.endpoint)
+            .field("workspace_id", &self.workspace_id)
             .finish()
     }
 }

@@ -13,7 +13,7 @@ shown to the sign in service like any account token. A service token or an API k
 | `GET /v1/usage?before=&limit=` | Requests of the personal wallet, newest first. `next_before` continues |
 | `GET /v1/usage/summary?days=` | Totals per day and per model, today and this month, the route fee and the free allowance left (the dashboard) |
 | `GET /v1/byok` | BYOK: mode, model pool, stored provider keys (last 4 characters only) and the models on offer |
-| `PUT /v1/byok/keys/{provider}` `{api_key, label?, endpoint?}` | Store the key of `anthropic`, `openai`, `gemini` or `azure` (Azure also needs `endpoint`). The key is never returned |
+| `PUT /v1/byok/keys/{provider}` `{api_key, label?, endpoint?, workspace_id?}` | Store the key of `anthropic`, `openai`, `gemini` or `azure` (Azure also needs `endpoint`, an Anthropic key that is not scoped to one workspace needs `workspace_id`). The key is never returned |
 | `DELETE /v1/byok/keys/{provider}` | Remove it for good. Removing the last key puts the account back in `credit` mode |
 | `PUT /v1/byok/settings` `{mode, pool}` | `mode` is `credit` or `byok`. `pool` is `{"lite": [models], "standard": [...], "pro": [...]}` |
 | `POST /v1/trial/claim` `{device_id}` | Claim the trial credit. Needs `Idempotency-Key`. Billing decides |

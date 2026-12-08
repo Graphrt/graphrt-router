@@ -72,7 +72,14 @@ impl AnthropicProvider {
             .header("x-api-key", key)
             .header("anthropic-version", ANTHROPIC_VERSION)
             .json(&body);
-        if let (Some(workspace), None) = (&self.workspace_id, &creds.api_key) {
+        // The workspace the caller stored with its own key wins; the router's own workspace only
+        // goes with the router's own key.
+        let workspace = match (&creds.workspace_id, &creds.api_key) {
+            (Some(own), _) => Some(own),
+            (None, None) => self.workspace_id.as_ref(),
+            (None, Some(_)) => None,
+        };
+        if let Some(workspace) = workspace {
             builder = builder.header("anthropic-workspace-id", workspace);
         }
         if !stream {
