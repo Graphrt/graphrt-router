@@ -77,6 +77,10 @@ pub struct Config {
     pub anthropic_api_key: Option<String>,
     pub openai_base_url: String,
     pub openai_api_key: Option<String>,
+    /// Azure OpenAI resource address, for example `https://<resource>.cognitiveservices.azure.com`. Without it there is no `azure` provider.
+    pub azure_openai_endpoint: Option<String>,
+    pub azure_openai_api_key: Option<String>,
+    pub azure_openai_api_version: String,
     pub gemini_base_url: String,
     pub gemini_api_key: Option<String>,
     pub enable_mock_provider: bool,
@@ -381,6 +385,11 @@ impl Config {
             openai_base_url: get("OPENAI_BASE_URL")
                 .unwrap_or_else(|| "https://api.openai.com".into()),
             openai_api_key: get("OPENAI_API_KEY").filter(|k| !k.trim().is_empty()),
+            azure_openai_endpoint: get("AZURE_OPENAI_ENDPOINT").filter(|v| !v.trim().is_empty()),
+            azure_openai_api_key: get("AZURE_OPENAI_API_KEY").filter(|k| !k.trim().is_empty()),
+            azure_openai_api_version: get("AZURE_OPENAI_API_VERSION")
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| "2025-04-01-preview".into()),
             gemini_base_url: get("GEMINI_BASE_URL")
                 .unwrap_or_else(|| "https://generativelanguage.googleapis.com".into()),
             gemini_api_key: get("GEMINI_API_KEY").filter(|k| !k.trim().is_empty()),

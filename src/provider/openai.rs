@@ -1,4 +1,10 @@
-//! OpenAI Chat Completions adapter.
+//! OpenAI Chat Completions adapter, for OpenAI itself and for Azure OpenAI.
+//!
+//! Azure speaks the same Chat Completions bodies and stream chunks. Only the address
+//! (`<endpoint>/openai/deployments/<deployment>/chat/completions?api-version=<version>`),
+//! the key header (`api-key`) and the model name differ. Models of an Azure provider are named
+//! `azure/<deployment>`, so they never collide with the `gpt-*` names of OpenAI itself; the
+//! deployment name is what Azure is asked for.
 
 use std::time::Duration;
 
@@ -17,10 +23,20 @@ use super::{
 
 pub const DEFAULT_BASE_URL: &str = "https://api.openai.com";
 
+/// Prefix of the model names of the Azure provider.
+pub const AZURE_PREFIX: &str = "azure/";
+
+#[derive(Clone)]
+enum Flavor {
+    OpenAi,
+    Azure { api_version: String },
+}
+
 pub struct OpenAiProvider {
     http: Client,
     base_url: String,
     api_key: Option<String>,
+    flavor: Flavor,
 }
 
 impl OpenAiProvider {
@@ -36,7 +52,22 @@ impl OpenAiProvider {
             http,
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             api_key,
+            flavor: Flavor::OpenAi,
         })
+    }
+
+    /// An Azure OpenAI resource: `endpoint` is `https://<resource>.cognitiveservices.azure.com` (or
+    /// `.openai.azure.com`), `api_version` for example `2025-04-01-preview`.
+    pub fn azure(
+        endpoint: impl Into<String>,
+        api_key: Option<String>,
+        api_version: impl Into<String>,
+    ) -> Result<Self, reqwest::Error> {
+        let mut p = Self::new(endpoint, api_key)?;
+        p.flavor = Flavor::Azure {
+            api_version: api_version.into(),
+        };
+        Ok(p)
     }
 
     fn key<'a>(&'a self, creds: &'a Credentials) -> Result<&'a str, ProviderError> {
@@ -54,11 +85,27 @@ impl OpenAiProvider {
         stream: bool,
     ) -> Result<reqwest::Response, ProviderError> {
         let key = self.key(creds)?;
-        let mut builder = self
-            .http
-            .post(format!("{}/v1/chat/completions", self.base_url))
-            .bearer_auth(key)
-            .json(&request_body(req, stream));
+        let mut builder = match &self.flavor {
+            Flavor::OpenAi => self
+                .http
+                .post(format!("{}/v1/chat/completions", self.base_url))
+                .bearer_auth(key)
+                .json(&request_body(req, stream)),
+            Flavor::Azure { api_version } => {
+                let deployment = req.model.strip_prefix(AZURE_PREFIX).unwrap_or(&req.model);
+                // The body names the deployment too, and the reasoning model rules look at it.
+                let mut named = req.clone();
+                named.model = deployment.to_owned();
+                self.http
+                    .post(format!(
+                        "{}/openai/deployments/{deployment}/chat/completions",
+                        self.base_url
+                    ))
+                    .query(&[("api-version", api_version.as_str())])
+                    .header("api-key", key)
+                    .json(&request_body(&named, stream))
+            }
+        };
         if !stream {
             builder = builder.timeout(Duration::from_secs(300));
         }
@@ -300,11 +347,23 @@ fn arguments_text(raw: Option<&Value>) -> String {
 #[async_trait]
 impl Provider for OpenAiProvider {
     fn id(&self) -> &'static str {
-        "openai"
+        match self.flavor {
+            Flavor::OpenAi => "openai",
+            Flavor::Azure { .. } => "azure",
+        }
     }
 
     fn supports(&self, model: &str) -> bool {
-        model.starts_with("gpt-") || model.starts_with("chatgpt-") || is_reasoning_model(model)
+        match self.flavor {
+            Flavor::OpenAi => {
+                model.starts_with("gpt-")
+                    || model.starts_with("chatgpt-")
+                    || is_reasoning_model(model)
+            }
+            Flavor::Azure { .. } => model
+                .strip_prefix(AZURE_PREFIX)
+                .is_some_and(|deployment| !deployment.is_empty()),
+        }
     }
 
     async fn chat(
