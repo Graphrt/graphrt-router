@@ -27,7 +27,7 @@ use anyhow::Context;
 use crate::config::Config;
 use crate::meter::{BillingMeter, BillingSettings, Meter, NoopMeter};
 use crate::provider::Registry;
-use crate::provider::anthropic::AnthropicProvider;
+use crate::provider::anthropic::{AnthropicProvider, CachePolicy};
 use crate::provider::breaker::BreakerSettings;
 use crate::provider::fallback::FallbackSettings;
 use crate::provider::gemini::GeminiProvider;
@@ -42,7 +42,11 @@ pub fn build_state(config: &Config) -> anyhow::Result<app::AppState> {
         config.anthropic_api_key.clone(),
     )
     .context("could not build the anthropic client")?
-    .with_workspace(config.anthropic_workspace_id.clone());
+    .with_workspace(config.anthropic_workspace_id.clone())
+    .with_cache_policy(CachePolicy {
+        auto: config.anthropic_auto_cache,
+        min_tokens: config.anthropic_cache_min_tokens,
+    });
     let openai = OpenAiProvider::new(
         config.openai_base_url.clone(),
         config.openai_api_key.clone(),

@@ -17,12 +17,39 @@ use super::{
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
+/// Anthropic refuses a request with more than 4 cache breakpoints.
+const MAX_BREAKPOINTS: usize = 4;
+
+/// Default for [`CachePolicy::min_tokens`]. This is the highest minimum a cacheable prefix has
+/// on the Claude models (below it Anthropic caches nothing), so a prefix this long is cached on
+/// every model of the tiers.
+pub const DEFAULT_CACHE_MIN_TOKENS: u64 = 4_096;
+
+/// When the router adds prompt cache breakpoints the client did not ask for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CachePolicy {
+    /// Mark the tool definitions and the system prompt when the request has no `cache_control`.
+    pub auto: bool,
+    /// Prefixes shorter than this (in estimated tokens) are not marked.
+    pub min_tokens: u64,
+}
+
+impl Default for CachePolicy {
+    fn default() -> Self {
+        Self {
+            auto: true,
+            min_tokens: DEFAULT_CACHE_MIN_TOKENS,
+        }
+    }
+}
+
 pub struct AnthropicProvider {
     http: Client,
     base_url: String,
     api_key: Option<String>,
     /// Sent as `anthropic-workspace-id` when set. A key that is not tied to one workspace needs it.
     workspace_id: Option<String>,
+    cache: CachePolicy,
 }
 
 impl AnthropicProvider {
@@ -39,7 +66,15 @@ impl AnthropicProvider {
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             api_key,
             workspace_id: None,
+            cache: CachePolicy::default(),
         })
+    }
+
+    /// Automatic breakpoints (see [`CachePolicy`]). Breakpoints the client sets are always sent.
+    #[must_use]
+    pub fn with_cache_policy(mut self, cache: CachePolicy) -> Self {
+        self.cache = cache;
+        self
     }
 
     /// The workspace every call is made in (header `anthropic-workspace-id`). Not sent with a
@@ -65,7 +100,7 @@ impl AnthropicProvider {
         stream: bool,
     ) -> Result<reqwest::Response, ProviderError> {
         let key = self.key(creds)?;
-        let body = request_body(req, stream);
+        let body = request_body(req, stream, self.cache);
         let mut builder = self
             .http
             .post(format!("{}/v1/messages", self.base_url))
@@ -114,8 +149,15 @@ fn tool_id(id: &str) -> String {
         .collect()
 }
 
-fn message_json(m: &NormMessage) -> Value {
-    if m.tool_calls.is_empty() && m.tool_results.is_empty() {
+fn ephemeral() -> Value {
+    json!({ "type": "ephemeral" })
+}
+
+/// `cache` puts a breakpoint after the last block of the message. A message with no block
+/// (empty text) cannot carry one: Anthropic refuses `cache_control` on an empty text block.
+fn message_json(m: &NormMessage, cache: bool) -> Value {
+    let plain = m.tool_calls.is_empty() && m.tool_results.is_empty();
+    if plain && !cache {
         return json!({ "role": m.role.as_str(), "content": m.text });
     }
     let mut blocks: Vec<Value> = Vec::new();
@@ -140,11 +182,138 @@ fn message_json(m: &NormMessage) -> Value {
             "input": input,
         }));
     }
+    if cache && let Some(o) = blocks.last_mut().and_then(Value::as_object_mut) {
+        o.insert("cache_control".into(), ephemeral());
+    }
     json!({ "role": m.role.as_str(), "content": blocks })
 }
 
-fn request_body(req: &NormalizedRequest, stream: bool) -> Value {
-    let messages: Vec<Value> = req.messages.iter().map(message_json).collect();
+/// Where the breakpoints of one request go: indices into the system blocks, the tools and the
+/// messages.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Breakpoints {
+    system: Vec<usize>,
+    tools: Vec<usize>,
+    messages: Vec<usize>,
+}
+
+/// The system prompt as separate texts, one per system message.
+fn system_blocks(req: &NormalizedRequest) -> Vec<&str> {
+    if !req.cache.system_blocks.is_empty() {
+        return req.cache.system_blocks.iter().map(String::as_str).collect();
+    }
+    req.system
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .into_iter()
+        .collect()
+}
+
+/// Rough token count of a text. Bytes over 3 leans high on purpose: a prefix marked a little
+/// under the real minimum is simply not cached by Anthropic (no write, no charge), while one
+/// left unmarked above it would be paid in full on every call.
+fn estimate_tokens(bytes: usize) -> u64 {
+    u64::try_from(bytes).unwrap_or(u64::MAX).div_ceil(3)
+}
+
+fn tool_bytes(t: &super::ToolDef) -> usize {
+    t.name.len() + t.description.as_deref().map_or(0, str::len) + t.parameters.to_string().len()
+}
+
+fn breakpoints(req: &NormalizedRequest, policy: CachePolicy) -> Breakpoints {
+    let blocks = system_blocks(req);
+    let mut found = if req.cache.explicit() {
+        Breakpoints {
+            system: req
+                .cache
+                .system
+                .iter()
+                .copied()
+                .filter(|i| *i < blocks.len())
+                .collect(),
+            tools: req
+                .cache
+                .tools
+                .iter()
+                .copied()
+                .filter(|i| *i < req.tools.len())
+                .collect(),
+            messages: req
+                .cache
+                .messages
+                .iter()
+                .copied()
+                .filter(|i| *i < req.messages.len())
+                .collect(),
+        }
+    } else if policy.auto {
+        // The client set none: mark the tool definitions and the system prompt, the part of the
+        // prompt that repeats on every call. The prefix order is tools, system, messages, so a
+        // mark on the last tool caches the tools and one on the system caches both.
+        let tools = estimate_tokens(req.tools.iter().map(tool_bytes).sum());
+        let system = estimate_tokens(blocks.iter().map(|b| b.len()).sum());
+        Breakpoints {
+            tools: if tools >= policy.min_tokens && !req.tools.is_empty() {
+                vec![req.tools.len() - 1]
+            } else {
+                Vec::new()
+            },
+            system: if tools.saturating_add(system) >= policy.min_tokens && !blocks.is_empty() {
+                vec![blocks.len() - 1]
+            } else {
+                Vec::new()
+            },
+            messages: Vec::new(),
+        }
+    } else {
+        Breakpoints::default()
+    };
+    // Over the limit of 4, the earliest in prefix order (tools, system, messages) go first:
+    // the later a breakpoint, the more of the conversation it covers.
+    let mut excess = (found.tools.len() + found.system.len() + found.messages.len())
+        .saturating_sub(MAX_BREAKPOINTS);
+    for list in [&mut found.tools, &mut found.system, &mut found.messages] {
+        let drop = excess.min(list.len());
+        list.drain(..drop);
+        excess -= drop;
+    }
+    found
+}
+
+/// The system prompt: a plain string, or blocks when a breakpoint falls inside it. Each block
+/// runs up to a breakpoint (neighbours without one are folded into the next block), and a
+/// rest after the last breakpoint is a block of its own.
+fn system_json(blocks: &[&str], marks: &[usize]) -> Value {
+    if marks.is_empty() {
+        return json!(blocks.join("\n\n"));
+    }
+    let mut out: Vec<Value> = Vec::new();
+    let mut start = 0;
+    let mut ends: Vec<usize> = marks.to_vec();
+    ends.sort_unstable();
+    ends.dedup();
+    for end in ends {
+        out.push(json!({
+            "type": "text",
+            "text": blocks[start..=end].join("\n\n"),
+            "cache_control": ephemeral(),
+        }));
+        start = end + 1;
+    }
+    if start < blocks.len() {
+        out.push(json!({ "type": "text", "text": blocks[start..].join("\n\n") }));
+    }
+    Value::Array(out)
+}
+
+fn request_body(req: &NormalizedRequest, stream: bool, policy: CachePolicy) -> Value {
+    let marks = breakpoints(req, policy);
+    let messages: Vec<Value> = req
+        .messages
+        .iter()
+        .enumerate()
+        .map(|(i, m)| message_json(m, marks.messages.contains(&i)))
+        .collect();
     let mut body = json!({
         "model": req.model,
         "max_tokens": req.max_tokens,
@@ -152,8 +321,9 @@ fn request_body(req: &NormalizedRequest, stream: bool) -> Value {
         "stream": stream,
     });
     if let Some(obj) = body.as_object_mut() {
-        if let Some(system) = &req.system {
-            obj.insert("system".into(), json!(system));
+        let blocks = system_blocks(req);
+        if !blocks.is_empty() {
+            obj.insert("system".into(), system_json(&blocks, &marks.system));
         }
         if let Some(t) = req.temperature {
             obj.insert("temperature".into(), json!(t));
@@ -168,10 +338,14 @@ fn request_body(req: &NormalizedRequest, stream: bool) -> Value {
             let tools: Vec<Value> = req
                 .tools
                 .iter()
-                .map(|t| {
+                .enumerate()
+                .map(|(i, t)| {
                     let mut tool = json!({ "name": t.name, "input_schema": t.parameters });
                     if let (Some(o), Some(d)) = (tool.as_object_mut(), &t.description) {
                         o.insert("description".into(), json!(d));
+                    }
+                    if let (Some(o), true) = (tool.as_object_mut(), marks.tools.contains(&i)) {
+                        o.insert("cache_control".into(), ephemeral());
                     }
                     tool
                 })

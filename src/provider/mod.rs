@@ -128,6 +128,25 @@ impl NormMessage {
     }
 }
 
+/// Where the client asked for a prompt cache breakpoint (`cache_control`). Only Anthropic acts
+/// on it; the other providers cache by themselves and ignore it. Indices point into the
+/// request: `system` into `system_blocks`, `tools` into `tools`, `messages` into `messages`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CacheHints {
+    /// Each system or developer message as its own text, in order (joined they are `system`).
+    pub system_blocks: Vec<String>,
+    pub system: Vec<usize>,
+    pub tools: Vec<usize>,
+    pub messages: Vec<usize>,
+}
+
+impl CacheHints {
+    /// The client set at least one breakpoint, so the router adds none of its own.
+    pub fn explicit(&self) -> bool {
+        !(self.system.is_empty() && self.tools.is_empty() && self.messages.is_empty())
+    }
+}
+
 /// Request after validation. System text is lifted out and same role neighbours are merged.
 #[derive(Clone)]
 pub struct NormalizedRequest {
@@ -142,6 +161,7 @@ pub struct NormalizedRequest {
     pub tool_choice: Option<ToolChoice>,
     /// `Some(false)`: at most one tool call per answer.
     pub parallel_tool_calls: Option<bool>,
+    pub cache: CacheHints,
 }
 
 impl fmt::Debug for NormalizedRequest {

@@ -405,7 +405,8 @@ components:
         prompt_tokens_details:
           type: object
           properties:
-            cached_tokens: { type: integer }
+            cached_tokens: { type: integer, description: Tokens read from the prompt cache (billed at the cache read price) }
+            cache_write_tokens: { type: integer, description: Tokens written to the prompt cache by this call (Anthropic; billed at the cache write price) }
         completion_tokens_details:
           type: object
           properties:
