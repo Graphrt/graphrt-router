@@ -154,7 +154,7 @@ pub(crate) async fn wallet(
                 .map_err(|e| billing_error(&e))?;
             Some(json!({
                 "team_id": id,
-                "role": role.map(role_name),
+                "role": role.map(TeamRole::as_str),
                 // Only an account's role is known; a service caller gets no claim either way.
                 "can_use": role.map(|r| r >= TeamRole::Operator),
                 "can_top_up": role.map(|r| r == TeamRole::Owner),
@@ -168,12 +168,4 @@ pub(crate) async fn wallet(
         "personal": personal.as_ref().map(wallet_json),
         "team": team_view,
     })))
-}
-
-fn role_name(r: TeamRole) -> &'static str {
-    match r {
-        TeamRole::Viewer => "viewer",
-        TeamRole::Operator => "operator",
-        TeamRole::Owner => "owner",
-    }
 }

@@ -46,6 +46,16 @@ pub struct Identity {
     pub team_scope: Option<String>,
 }
 
+impl TeamRole {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TeamRole::Viewer => "viewer",
+            TeamRole::Operator => "operator",
+            TeamRole::Owner => "owner",
+        }
+    }
+}
+
 impl Identity {
     pub fn role_in(&self, team_id: &str) -> Option<TeamRole> {
         self.roles.get(team_id).copied()

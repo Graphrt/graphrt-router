@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use super::{
     CommitRequest, Meter, MeterError, OwnerKind, Reservation, ReserveRequest, Settlement,
-    TrialInfo, WalletInfo,
+    TopupError, TopupInfo, TopupRequest, TopupWallet, TrialInfo, WalletInfo,
 };
 use crate::provider::Usage;
 
@@ -113,6 +113,110 @@ impl BillingMeter {
         }
         Err(Refusal::Unavailable)
     }
+}
+
+/// What billing said to a top up call: the status, the body and `Retry-After`.
+struct Exchange {
+    status: StatusCode,
+    body: Value,
+    retry_after_secs: Option<u64>,
+}
+
+impl BillingMeter {
+    /// One top up call. Unlike the hold calls a 5xx is not retried blindly: billing's 503 can
+    /// say `payments_not_configured` or that the gateway is busy, and the caller needs to hear
+    /// which. Only a lost connection is tried again (the idempotency key makes it safe).
+    async fn exchange(
+        &self,
+        method: Method,
+        path: &str,
+        key: Option<&str>,
+        body: Option<&Value>,
+    ) -> Result<Exchange, TopupError> {
+        let mut delay = self.settings.retry_delay;
+        for attempt in 1..=self.settings.attempts.max(1) {
+            let mut req = self
+                .http
+                .request(method.clone(), format!("{}{path}", self.settings.base_url))
+                .bearer_auth(&self.settings.service_token);
+            if let Some(key) = key {
+                req = req.header("idempotency-key", key);
+            }
+            if let Some(body) = body {
+                req = req.json(body);
+            }
+            match req.send().await {
+                Ok(res) => {
+                    let status = res.status();
+                    let retry_after_secs = res
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.trim().parse().ok());
+                    let body = res.json().await.unwrap_or(Value::Null);
+                    return Ok(Exchange {
+                        status,
+                        body,
+                        retry_after_secs,
+                    });
+                }
+                Err(_) if attempt < self.settings.attempts => {
+                    tokio::time::sleep(delay).await;
+                    delay = delay.saturating_mul(2);
+                }
+                Err(_) => {}
+            }
+        }
+        Err(TopupError::Unavailable)
+    }
+}
+
+fn topup_failure(x: &Exchange) -> TopupError {
+    let code = error_code(&x.body);
+    let message = x.body["error"]["message"].as_str().unwrap_or_default();
+    match (x.status.as_u16(), code) {
+        (_, "payments_not_configured") => TopupError::NotConfigured,
+        (400 | 409, _) => TopupError::Refused {
+            status: x.status.as_u16(),
+            code: code.to_owned(),
+            message: message.to_owned(),
+        },
+        (403, "forbidden_role") => TopupError::Forbidden,
+        (404, _) => TopupError::NotFound,
+        (429, _) => TopupError::RateLimited {
+            retry_after_secs: x.retry_after_secs.unwrap_or(1).max(1),
+        },
+        (502 | 503, c) if c.starts_with("payment_gateway_") => {
+            TopupError::Gateway(x.status.as_u16())
+        }
+        (500..=599, _) => TopupError::Unavailable,
+        (status, code) => TopupError::Rejected(format!("{status} {code}")),
+    }
+}
+
+fn topup_info(v: &Value) -> Result<TopupInfo, TopupError> {
+    let bad = || TopupError::Rejected("unreadable top up".into());
+    let text = |f: &str| v[f].as_str().map(str::to_owned);
+    let owner_kind = match v["owner_kind"].as_str() {
+        Some("user") => OwnerKind::User,
+        Some("team") => OwnerKind::Team,
+        _ => return Err(bad()),
+    };
+    Ok(TopupInfo {
+        topup_id: text("topup_id").ok_or_else(bad)?,
+        status: text("status").ok_or_else(bad)?,
+        amount_idr: v["amount_idr"].as_i64().ok_or_else(bad)?,
+        fee_idr: v["fee_idr"].as_i64().ok_or_else(bad)?,
+        total_idr: v["total_idr"].as_i64().ok_or_else(bad)?,
+        expires_at: text("expires_at").ok_or_else(bad)?,
+        paid_at: text("paid_at"),
+        payment_url: text("payment_url"),
+        channel_code: text("channel_code"),
+        actions: v["actions"].clone(),
+        account_id: text("account_id").ok_or_else(bad)?,
+        owner_kind,
+        owner_ref: text("owner_ref").ok_or_else(bad)?,
+    })
 }
 
 enum Refusal {
@@ -315,6 +419,59 @@ impl Meter for BillingMeter {
                 error_code(&body)
             ))),
             Err(Refusal::Unavailable) => Err(MeterError::Unavailable),
+        }
+    }
+
+    async fn start_topup(&self, req: &TopupRequest) -> Result<TopupInfo, TopupError> {
+        let mut body = json!({
+            "account_id": req.account_id,
+            "amount_idr": req.amount_idr,
+        });
+        if let Some(obj) = body.as_object_mut() {
+            match &req.wallet {
+                TopupWallet::Personal => {
+                    obj.insert("wallet".into(), json!("personal"));
+                }
+                TopupWallet::Team(team) => {
+                    obj.insert("wallet".into(), json!("team"));
+                    obj.insert("team_id".into(), json!(team));
+                    if let Some(role) = req.team_role {
+                        obj.insert("team_role".into(), json!(role.as_str()));
+                    }
+                }
+            }
+            if let Some(channel) = &req.channel_code {
+                obj.insert("channel_code".into(), json!(channel));
+            }
+        }
+        let x = self
+            .exchange(
+                Method::POST,
+                "/v1/service/topups",
+                Some(&req.idempotency_key),
+                Some(&body),
+            )
+            .await?;
+        if x.status.is_success() {
+            topup_info(&x.body)
+        } else {
+            Err(topup_failure(&x))
+        }
+    }
+
+    async fn topup(&self, topup_id: &str) -> Result<TopupInfo, TopupError> {
+        let x = self
+            .exchange(
+                Method::GET,
+                &format!("/v1/service/topups/{topup_id}"),
+                None,
+                None,
+            )
+            .await?;
+        if x.status.is_success() {
+            topup_info(&x.body)
+        } else {
+            Err(topup_failure(&x))
         }
     }
 

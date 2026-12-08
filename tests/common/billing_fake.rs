@@ -11,7 +11,7 @@ use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use serde_json::{Value, json};
 
 pub const SERVICE_TOKEN: &str = "billing-service-token";
@@ -48,8 +48,37 @@ struct Failure {
     apply_first: bool,
 }
 
+/// A top up as the fake keeps it (the real one is in the billing repo).
+#[derive(Debug, Clone)]
+pub struct Topup {
+    pub id: String,
+    pub account_id: String,
+    pub owner: (String, String),
+    pub amount: i64,
+    pub fee: i64,
+    pub channel: String,
+    pub status: String,
+    pub request: Value,
+}
+
+/// What the fake payment gateway behind the fake billing does.
+#[derive(Default)]
+struct Gateway {
+    /// Top up calls that reached the payment gateway (the mock Xendit): one per new top up.
+    created: u32,
+    /// The next create fails with this status (503 busy, 502 refused).
+    fail_with: Option<u16>,
+}
+
 #[derive(Default)]
 struct State_ {
+    topups: HashMap<String, Topup>,
+    /// `(account, key)` to topup id.
+    topup_keys: HashMap<(String, String), String>,
+    /// Payments are not set up at billing (no Xendit configured).
+    payments_off: bool,
+    topup_rate_limited: bool,
+    gateway: Gateway,
     wallets: HashMap<(String, String), i64>,
     holds: HashMap<String, Hold>,
     replies: HashMap<String, (u16, Value)>,
@@ -76,6 +105,8 @@ impl FakeBilling {
             .route("/v1/holds", post(create_hold))
             .route("/v1/holds/{id}/commit", post(commit))
             .route("/v1/holds/{id}/release", post(release))
+            .route("/v1/service/topups", post(create_topup))
+            .route("/v1/service/topups/{id}", get(read_topup))
             .with_state(inner.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -119,6 +150,45 @@ impl FakeBilling {
 
     pub fn set_trial_limit(&self, micro: i64) {
         self.inner.lock().unwrap().trial_limit_micro = Some(micro);
+    }
+
+    /// Billing without a payment gateway configured: top up answers 503 `payments_not_configured`.
+    pub fn set_payments_off(&self, off: bool) {
+        self.inner.lock().unwrap().payments_off = off;
+    }
+
+    pub fn set_topup_rate_limited(&self, on: bool) {
+        self.inner.lock().unwrap().topup_rate_limited = on;
+    }
+
+    /// The payment gateway answers the next top up with this status (503 busy, 502 refused).
+    pub fn fail_gateway(&self, status: u16) {
+        self.inner.lock().unwrap().gateway.fail_with = Some(status);
+    }
+
+    /// Payments created at the (fake) payment gateway.
+    pub fn gateway_payments(&self) -> u32 {
+        self.inner.lock().unwrap().gateway.created
+    }
+
+    pub fn topups(&self) -> Vec<Topup> {
+        let mut v: Vec<Topup> = self
+            .inner
+            .lock()
+            .unwrap()
+            .topups
+            .values()
+            .cloned()
+            .collect();
+        v.sort_by(|a, b| a.id.cmp(&b.id));
+        v
+    }
+
+    /// The payer paid at the gateway.
+    pub fn pay_topup(&self, id: &str) {
+        if let Some(t) = self.inner.lock().unwrap().topups.get_mut(id) {
+            t.status = "paid".into();
+        }
     }
 
     /// Balance, minus open holds.
@@ -456,5 +526,153 @@ async fn release(
             respond((200, json!({"hold_id": id, "status": "released"})))
         }
         _ => respond(err(409, "hold_not_open", json!({}))),
+    }
+}
+
+fn topup_view(t: &Topup) -> Value {
+    let hosted = t.channel == "PAYMENT_SESSION";
+    let actions = match t.channel.as_str() {
+        "PAYMENT_SESSION" => {
+            json!([{ "descriptor": "WEB_URL", "value": format!("https://checkout.xendit.test/web/{}", t.id) }])
+        }
+        "QRIS" => json!([{ "descriptor": "QR_STRING", "value": "00020101021226MOCKQR" }]),
+        _ => json!([{ "descriptor": "VIRTUAL_ACCOUNT_NUMBER", "value": "88081234567890" }]),
+    };
+    let mut v = json!({
+        "topup_id": t.id,
+        "wallet_id": format!("wal-{}-{}", t.owner.0, t.owner.1),
+        "status": t.status,
+        "channel_code": t.channel,
+        "amount_idr": t.amount,
+        "fee_idr": t.fee,
+        "total_idr": t.amount + t.fee,
+        "expires_at": "2026-12-08T13:00:00Z",
+        "created_at": "2026-12-08T12:00:00Z",
+        "paid_at": null,
+        "actions": actions,
+        "account_id": t.account_id,
+        "owner_kind": t.owner.0,
+        "owner_ref": t.owner.1,
+    });
+    if let Some(o) = v.as_object_mut() {
+        if hosted {
+            o.insert(
+                "payment_url".into(),
+                json!(format!("https://checkout.xendit.test/web/{}", t.id)),
+            );
+        }
+        if t.status == "paid" {
+            o.insert("paid_at".into(), json!("2026-12-08T12:05:00Z"));
+        }
+    }
+    v
+}
+
+async fn create_topup(
+    State(st): State<Arc<Mutex<State_>>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let mut s = st.lock().unwrap();
+    let key = match prelude(&mut s, &headers, "/v1/service/topups", &body) {
+        Ok(k) => k,
+        Err(r) => return r,
+    };
+    if s.payments_off {
+        return respond(err(503, "payments_not_configured", json!({})));
+    }
+    if s.topup_rate_limited {
+        let mut res = respond(err(429, "rate_limited", json!({})));
+        res.headers_mut()
+            .insert("retry-after", "7".parse().unwrap());
+        return res;
+    }
+    let account = body["account_id"].as_str().unwrap_or("").to_owned();
+    let owner = match body["wallet"].as_str() {
+        Some("personal") => ("user".to_owned(), account.clone()),
+        Some("team") => {
+            let team = body["team_id"].as_str().unwrap_or("").to_owned();
+            match body["team_role"].as_str() {
+                None => return respond(err(404, "team_not_found", json!({}))),
+                Some("owner") => ("team".to_owned(), team),
+                Some(_) => return respond(err(403, "forbidden_role", json!({}))),
+            }
+        }
+        _ => return respond(err(400, "invalid_request", json!({}))),
+    };
+    let amount = body["amount_idr"].as_i64().unwrap_or(0);
+    if let Some(existing) = s.topup_keys.get(&(account.clone(), key.clone())).cloned() {
+        let t = s.topups.get(&existing).cloned().unwrap();
+        if t.request != body {
+            return respond(err(409, "idempotency_conflict", json!({})));
+        }
+        return respond((201, topup_view(&t)));
+    }
+    if amount < 50_000 {
+        let mut e = err(400, "amount_too_small", json!({}));
+        e.1["error"]["message"] = json!("the minimum top up is Rp 50000");
+        return respond(e);
+    }
+    if let Some(status) = s.gateway.fail_with.take() {
+        let code = if status == 502 {
+            "payment_gateway_rejected"
+        } else {
+            "payment_gateway_unavailable"
+        };
+        return respond(err(status, code, json!({})));
+    }
+    s.gateway.created += 1;
+    s.next_id += 1;
+    let id = format!("00000000-0000-0000-0000-{:012}", 9_000 + s.next_id);
+    let channel = body["channel_code"]
+        .as_str()
+        .unwrap_or("PAYMENT_SESSION")
+        .to_owned();
+    let fee = if channel.ends_with("_VIRTUAL_ACCOUNT") {
+        4_000
+    } else {
+        0
+    };
+    let t = Topup {
+        id: id.clone(),
+        account_id: account.clone(),
+        owner,
+        amount,
+        fee,
+        channel,
+        status: "pending".into(),
+        request: body,
+    };
+    s.topup_keys.insert((account, key), id.clone());
+    let view = topup_view(&t);
+    s.topups.insert(id, t);
+    respond((201, view))
+}
+
+async fn read_topup(
+    State(st): State<Arc<Mutex<State_>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Response {
+    let mut s = st.lock().unwrap();
+    // A read carries no idempotency key.
+    let bearer = headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if bearer != format!("Bearer {SERVICE_TOKEN}") {
+        return respond(err(401, "unauthorized", json!({})));
+    }
+    s.calls.push(Call {
+        path: format!("/v1/service/topups/{id}"),
+        key: String::new(),
+        body: Value::Null,
+    });
+    if s.payments_off {
+        return respond(err(503, "payments_not_configured", json!({})));
+    }
+    match s.topups.get(&id) {
+        Some(t) => respond((200, topup_view(t))),
+        None => respond(err(404, "topup_not_found", json!({}))),
     }
 }

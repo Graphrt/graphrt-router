@@ -45,6 +45,85 @@ paths:
         '429': { $ref: '#/components/responses/Error' }
         '502': { $ref: '#/components/responses/Error' }
         '503': { $ref: '#/components/responses/Error' }
+  /v1/topups:
+    post:
+      summary: Top up the credit of a wallet (the payer pays at one hosted page)
+      description: >
+        Account callers only (the collab token, `gca1...`); a service token names no account and gets
+        401 `invalid_token`. The account comes from collab, never from a header. A personal wallet is
+        topped up by its own account; a team wallet only by the team's owner (an operator or viewer
+        gets 403 `owner_required`, a non member 404 `team_not_found`). The router keeps nothing: it
+        passes the request to billing, which talks to the payment gateway. Without `channel_code` the
+        answer has one `payment_url`, a hosted page where the payer picks the method (QRIS or an
+        e-wallet; a fixed fee depends on the method, so the page has none and `fee_idr` is 0). With
+        `channel_code` the old behaviour stays: `fee_idr` may be a fixed fee (virtual account), and
+        `actions` carry what to show (QR string, account number, link); `payment_url` is the
+        `WEB_URL` action when there is one. Credit arrives only after the gateway confirms payment:
+        poll `GET /v1/topups/{id}`.
+      security:
+        - accountToken: []
+      parameters:
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, minLength: 1, maxLength: 200 }, description: 'The same key returns the same top up and never a second payment. The same key with another body is 409 idempotency_conflict.' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TopupRequest' }
+      responses:
+        '201':
+          description: A pending top up
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Topup' }
+        '400':
+          description: >
+            invalid_request (below the minimum of Rp 50.000, a missing or bad field, a missing
+            Idempotency-Key; `reason` has billing's own code such as amount_too_small),
+            invalid_body, ambiguous_team
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '403': { description: owner_required (only the owner of a team may top up its wallet), content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: team_not_found, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: idempotency_conflict, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429':
+          description: rate_limit_exceeded, with Retry-After
+          headers:
+            Retry-After: { schema: { type: integer } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+        '502': { description: payment_gateway_rejected (the gateway refused the payment) or billing_error, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '503':
+          description: >
+            payments_not_configured (billing has no payment gateway set up), payment_gateway_unavailable
+            (the gateway is busy, with Retry-After), billing_unavailable, identity_unavailable
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+  /v1/topups/{id}:
+    get:
+      summary: Where a top up stands
+      description: >
+        Only the account that started it, or the owner of the team for a team wallet. Anyone else gets
+        the same 404 as for an id that does not exist. While the top up is pending billing asks the
+        payment gateway first, so the answer is right even if the gateway's webhook is late.
+      security:
+        - accountToken: []
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        '200':
+          description: The top up
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Topup' }
+        '401': { $ref: '#/components/responses/Error' }
+        '404': { description: topup_not_found, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429': { $ref: '#/components/responses/Error' }
+        '502': { $ref: '#/components/responses/Error' }
+        '503': { $ref: '#/components/responses/Error' }
   /v1/chat/completions:
     post:
       summary: Chat completion, optionally streamed (server sent events)
@@ -172,6 +251,41 @@ components:
             can_use: { type: boolean, nullable: true }
             can_top_up: { type: boolean, nullable: true }
             wallet: { $ref: '#/components/schemas/Wallet' }
+    TopupRequest:
+      type: object
+      required: [wallet, amount_idr]
+      properties:
+        wallet: { type: string, enum: [personal, team] }
+        team_id: { type: string, description: 'Required for a team wallet (ws_...), not allowed for a personal one' }
+        amount_idr: { type: integer, format: int64, minimum: 50000, description: 'Whole rupiah. This is also the credit that arrives (1 rupiah = 1 credit).' }
+        channel_code:
+          type: string
+          description: >
+            Optional. Left out: one hosted page where the payer picks the method (`payment_url`).
+            Given (QRIS, BCA_VIRTUAL_ACCOUNT, BNI_VIRTUAL_ACCOUNT, BRI_VIRTUAL_ACCOUNT,
+            MANDIRI_VIRTUAL_ACCOUNT, PERMATA_VIRTUAL_ACCOUNT, OVO, DANA, SHOPEEPAY, LINKAJA): the
+            payment details come back in `actions`.
+    Topup:
+      type: object
+      required: [topup_id, status, amount_idr, fee_idr, total_idr, expires_at, payment_url]
+      properties:
+        topup_id: { type: string, format: uuid }
+        status: { type: string, enum: [pending, paid, expired, failed, mismatch], description: 'mismatch: the gateway reported another amount, nothing was credited, support looks at it' }
+        amount_idr: { type: integer, format: int64, description: Credits that arrive }
+        fee_idr: { type: integer, format: int64, description: 'A fixed fee added to the bill (virtual account only). A percentage fee is absorbed.' }
+        total_idr: { type: integer, format: int64, description: What the payer pays, amount_idr + fee_idr }
+        expires_at: { type: string, format: date-time }
+        payment_url: { type: string, nullable: true, description: 'The hosted page, or the WEB_URL of a named channel. null when a named channel has none (QR string, account number).' }
+        paid_at: { type: string, format: date-time, description: Only when paid }
+        channel_code: { type: string, description: Only when a channel was named }
+        actions:
+          type: array
+          description: Only when a channel was named
+          items:
+            type: object
+            properties:
+              descriptor: { type: string, description: 'QR_STRING, VIRTUAL_ACCOUNT_NUMBER, WEB_URL or DEEPLINK_URL' }
+              value: { type: string }
     Error:
       type: object
       required: [error]
