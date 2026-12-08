@@ -87,6 +87,15 @@ async fn a_scorer_failure_is_logged_by_cause_and_the_prompt_is_not() {
     assert!(logs.contains("tier=\"pro\""), "{logs}");
     assert!(logs.contains("scored_by=\"jev\""), "{logs}");
     assert!(logs.contains("scorer_input_tokens=120"), "{logs}");
+    // What Jev cost us is recorded as ours (120 tokens at $0.042 per million is 6 micro USD,
+    // rounded up), once, for the one request Jev answered.
+    assert_eq!(
+        logs.matches("event=\"helper_cost_absorbed\"").count(),
+        1,
+        "{logs}"
+    );
+    assert!(logs.contains("input_tokens=120"), "{logs}");
+    assert!(logs.contains("cost_usd_micro=6"), "{logs}");
     // The raw score of the scorer is logged as numbers: one per tier and the confidence.
     assert!(logs.contains("weight_pro=1.0"), "{logs}");
     assert!(logs.contains("weight_lite=0.0"), "{logs}");

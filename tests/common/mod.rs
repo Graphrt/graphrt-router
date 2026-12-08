@@ -71,6 +71,8 @@ pub struct TestMeter {
     pub available_after_micro: i64,
     pub reserve_error: Mutex<Option<MeterError>>,
     pub commit_balance: i64,
+    /// What a commit says it charged, when set.
+    pub charged_micro: Option<i64>,
 }
 
 impl TestMeter {
@@ -82,6 +84,7 @@ impl TestMeter {
             available_after_micro: 99_000_000,
             reserve_error: Mutex::new(None),
             commit_balance: 98_000_000,
+            charged_micro: None,
         })
     }
 
@@ -93,6 +96,20 @@ impl TestMeter {
             available_after_micro: available_after,
             reserve_error: Mutex::new(None),
             commit_balance: 1,
+            charged_micro: None,
+        })
+    }
+
+    /// Like [`TestMeter::with`], and every commit says it charged `charged` micro.
+    pub fn charging(held: i64, available_after: i64, charged: i64) -> Arc<Self> {
+        Arc::new(Self {
+            events: Mutex::new(Vec::new()),
+            commits: Mutex::new(Vec::new()),
+            held_micro: held,
+            available_after_micro: available_after,
+            reserve_error: Mutex::new(None),
+            commit_balance: 1,
+            charged_micro: Some(charged),
         })
     }
 
@@ -153,6 +170,8 @@ impl Meter for TestMeter {
         });
         Ok(Settlement {
             available_micro: Some(self.commit_balance),
+            charged_micro: self.charged_micro,
+            ..Settlement::default()
         })
     }
 

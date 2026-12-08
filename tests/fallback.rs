@@ -180,6 +180,76 @@ async fn the_answer_says_who_served_it_and_why_a_backup_did() {
     assert_eq!(x["fallback_reason"], "alpha-lite:unavailable/upstream");
 }
 
+// --- what a fallback costs the user: the cheaper of the tier's model and the one that answered ---
+
+#[tokio::test]
+async fn a_cheaper_backup_is_what_the_user_pays() {
+    let r = rig().await;
+    r.billing.set_model_rate("beta-lite", 50);
+    r.alpha.set_down(Some(MockFailure::Unavailable));
+    r.beta.push(reply(40, 7));
+    let res = auto(&r, "extract").await;
+    assert_eq!(res.status, 200, "{}", res.body);
+    // The hold is for the tier's model: an upper bound.
+    let calls = r.billing.calls();
+    assert_eq!(calls[0].body["estimate"]["model"], "alpha-lite");
+    // 40 in and 7 out is 75,000 at the tier's rate, half of it at the backup's.
+    assert_eq!(r.billing.balance("user", "alice"), BALANCE - 37_500);
+    // The answer says what it was priced as, and still what it was stamped with.
+    assert_eq!(res.headers["x-graphrt-priced-model"], "beta-lite");
+    assert_eq!(res.headers["x-graphrt-served-model"], "beta-lite");
+    assert_eq!(res.headers["x-graphrt-fallback"], "true");
+    let x = &res.json()["x_graphrt"];
+    assert_eq!(x["priced_model"], "beta-lite");
+    assert_eq!(x["tier_model"], "alpha-lite");
+    assert_eq!(x["fallback"], true);
+}
+
+#[tokio::test]
+async fn a_dearer_backup_is_priced_as_the_tier_and_the_difference_is_ours() {
+    let r = rig().await;
+    r.billing.set_model_rate("beta-lite", 200);
+    r.alpha.set_down(Some(MockFailure::Unavailable));
+    r.beta.push(reply(40, 7));
+    let res = auto(&r, "extract").await;
+    assert_eq!(res.status, 200, "{}", res.body);
+    assert_eq!(r.billing.balance("user", "alice"), BALANCE - 75_000);
+    assert_eq!(res.headers["x-graphrt-priced-model"], "alpha-lite");
+    let x = &res.json()["x_graphrt"];
+    assert_eq!(x["priced_model"], "alpha-lite");
+    assert_eq!(x["served_model"], "beta-lite");
+    assert_eq!(x["fallback"], true);
+}
+
+#[tokio::test]
+async fn a_stream_header_is_the_ceiling_and_the_last_chunk_says_what_was_priced() {
+    let r = rig().await;
+    r.billing.set_model_rate("beta-lite", 50);
+    r.alpha.set_down(Some(MockFailure::Unavailable));
+    r.beta.push(reply(12, 3));
+    let res = send(
+        &r.router,
+        post(
+            &auto_request(json!({"stream": true, "stream_options": {"include_usage": true}})),
+            &hint("extract"),
+        ),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.body);
+    // The header goes out before the answer is charged: it names the model the hold is for.
+    assert_eq!(res.headers["x-graphrt-priced-model"], "alpha-lite");
+    let usage_chunk = sse_data(&res.body)
+        .iter()
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .find(|v| v.get("x_graphrt").is_some())
+        .expect("a chunk with x_graphrt");
+    assert_eq!(usage_chunk["x_graphrt"]["priced_model"], "beta-lite");
+    assert_eq!(usage_chunk["x_graphrt"]["tier_model"], "alpha-lite");
+    r.billing.wait_for_calls(2).await;
+    // 12 in and 3 out is 27,000 at the tier's rate.
+    assert_eq!(r.billing.balance("user", "alice"), BALANCE - 13_500);
+}
+
 #[tokio::test]
 async fn no_fallback_means_no_fallback_headers() {
     let r = rig().await;

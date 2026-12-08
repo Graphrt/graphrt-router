@@ -5,7 +5,7 @@
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
@@ -27,13 +27,13 @@ use uuid::Uuid;
 use crate::auth::{AccountVerifier, AuthError, Caller, TeamRole};
 use crate::byok::{self, Mode as ByokMode};
 use crate::config::{Config, Limits};
-use crate::confirm::{self, Confirmer};
+use crate::confirm::{self, Confirmer, RunCover, RunKey};
 use crate::error::ApiError;
 use crate::estimate;
 use crate::log::{RequestLog, RouteInfo};
 use crate::meter::{
-    AuxUsage, CommitRequest, Meter, MeterError, OwnerKind, Principal, Reservation, ReserveRequest,
-    ServedBy, Settlement,
+    CommitRequest, Meter, MeterError, OwnerKind, Principal, Reservation, ReserveRequest, ServedBy,
+    Settlement,
 };
 use crate::normalize::normalize;
 use crate::openai::{
@@ -60,6 +60,9 @@ pub const HEADER_USER: &str = "x-graphrt-user";
 pub const HEADER_ACTOR: &str = "x-graphrt-actor";
 pub const HEADER_RUN: &str = "x-graphrt-run-id";
 pub const HEADER_CONFIRM: &str = "x-graphrt-confirm";
+/// In an answer: this run was confirmed once and its later expensive calls are not asked again.
+/// The value is the seconds the confirmation still has.
+pub const HEADER_RUN_CONFIRMED: &str = "x-graphrt-run-confirmed";
 pub const HEADER_PROVIDER_KEY: &str = "x-graphrt-provider-key";
 pub const HEADER_BALANCE: &str = "x-graphrt-balance";
 /// What kind of step this is (`extract`, `summarize`, `analyze`...). Only used to route.
@@ -123,11 +126,17 @@ impl AppState {
             health: Arc::new(Health::default()),
             fallback: FallbackSettings::default(),
             verifier: None,
-            confirmer: Arc::new(Confirmer::new(
-                config.confirm.secret.as_deref(),
-                Duration::from_secs(config.confirm.ttl_secs),
-                config.confirm.require_token,
-            )),
+            confirmer: Arc::new(
+                Confirmer::new(
+                    config.confirm.secret.as_deref(),
+                    Duration::from_secs(config.confirm.ttl_secs),
+                    config.confirm.require_token,
+                )
+                .with_runs(
+                    Duration::from_secs(config.confirm.run_ttl_secs),
+                    config.confirm.run_cap_pct,
+                ),
+            ),
             account_limit: Arc::new(RateLimiter::new(
                 config.rate.account_per_min,
                 config.rate.account_burst,
@@ -709,10 +718,10 @@ struct Settler {
     owner: Option<String>,
     actor: Option<String>,
     route_tier: Option<&'static str>,
-    /// Helpers paid for this request (the hosted scorer). On the first hold only.
-    auxiliary: Vec<AuxUsage>,
-    /// Who really answered, when it was not the model the request is priced as.
+    /// Who really answered, when it was not the model the request is stamped with.
     served_by: Option<ServedBy>,
+    /// The run allowance this call was counted against, settled with the call.
+    run_cover: Option<(Arc<Confirmer>, RunCover)>,
     /// Waits between the background tries of a commit billing could not take.
     retry_delays: Vec<Duration>,
 }
@@ -807,13 +816,17 @@ impl Settler {
             model: self.model.clone(),
             usage,
             route_tier: self.route_tier,
-            auxiliary: self.auxiliary.clone(),
             served_by: self.served_by.clone(),
             outcome,
             usage_estimated: estimated,
         };
         match self.meter.commit(&self.reservation, &commit).await {
-            Ok(s) => Some(s),
+            Ok(s) => {
+                if let Some((confirmer, cover)) = &self.run_cover {
+                    confirmer.settle_run(cover, s.charged_micro);
+                }
+                Some(s)
+            }
             Err(err) => {
                 // The caller must not wait on a billing that is down: the answer goes now and
                 // the commit goes on without it.
@@ -831,8 +844,9 @@ impl Settler {
         }
     }
 
-    /// A fallback provider answered. The price stays the one of the tier's own model, so the
-    /// user pays the same whoever served the request. Billing is told who did.
+    /// A fallback provider answered. Billing is told who did and prices the cheaper of the
+    /// tier's own model and the one that answered, with the real tokens. The hold was made for
+    /// the tier's model, so the charge never goes past it.
     fn note_served(&mut self, served: &Served) {
         self.served_by = served.is_fallback().then(|| ServedBy {
             provider: served.provider.to_owned(),
@@ -841,6 +855,9 @@ impl Settler {
     }
 
     async fn release(&self) {
+        if let Some((confirmer, cover)) = &self.run_cover {
+            confirmer.release_run(cover);
+        }
         if let Err(err) = self.meter.release(&self.reservation).await {
             tracing::error!(
                 request_id = %self.request_id,
@@ -869,6 +886,10 @@ struct Ctx {
 #[derive(Debug, Clone)]
 struct ServedFacts {
     tier: &'static str,
+    /// The model the request is stamped with (the first of the tier), the one the hold is for.
+    tier_model: String,
+    /// The model the charge is priced as. Until billing says otherwise it is the tier's model;
+    /// after a fallback billing prices the cheaper of the two.
     priced_model: String,
     served_model: String,
     served_provider: &'static str,
@@ -878,7 +899,7 @@ struct ServedFacts {
 
 impl ServedFacts {
     fn is_fallback(&self) -> bool {
-        !self.skipped.is_empty() && self.served_model != self.priced_model
+        !self.skipped.is_empty() && self.served_model != self.tier_model
     }
 
     /// `model:reason` or `model:reason/detail`, comma separated.
@@ -902,6 +923,7 @@ impl ServedFacts {
             "served_model": self.served_model,
             "served_provider": self.served_provider,
             "priced_model": self.priced_model,
+            "tier_model": self.tier_model,
             "fallback": self.is_fallback(),
             "fallback_reason": self.is_fallback().then(|| self.reason_text()),
             "escalated": self.escalated,
@@ -953,6 +975,7 @@ fn note_served(ctx: &mut Ctx, served: &Served, priced_model: &str) {
         info.fallback_hops = served.index;
         let facts = ServedFacts {
             tier: info.tier,
+            tier_model: priced_model.to_owned(),
             priced_model: priced_model.to_owned(),
             served_model: served.model.clone(),
             served_provider: served.provider,
@@ -1065,7 +1088,6 @@ fn route_info(plan: &RoutePlan) -> RouteInfo {
 
 /// What a routed request carries from the plan to the task that runs it.
 struct Route {
-    plan: RoutePlan,
     wants_json: bool,
     /// Where one failed answer is redone, with the providers that can serve it.
     escalation: Option<(Target, Vec<Candidate>)>,
@@ -1549,6 +1571,10 @@ async fn chat_completions(
             let Some(first) = chain.first().filter(|c| c.model == plan.target.model) else {
                 return Err(ctx.fail(ApiError::internal()));
             };
+            // The scorer is ours to pay, never the person's: it is recorded, not charged.
+            if let Some(cost) = &plan.scorer_cost {
+                crate::routing::note_absorbed_helper(&ctx.request_id, cost);
+            }
             if let Some(reason) = plan.fallback_reason {
                 tracing::warn!(
                     target: "graphrt_router::routing",
@@ -1564,7 +1590,6 @@ async fn chat_completions(
             (
                 chain,
                 Some(Route {
-                    plan,
                     wants_json,
                     escalation,
                 }),
@@ -1616,6 +1641,7 @@ async fn chat_completions(
                 fingerprint,
                 confirmer: Arc::clone(&state.confirmer),
                 accepted: std::sync::atomic::AtomicBool::new(false),
+                run_left: Mutex::new(None),
             },
             route,
             health: (!byok).then(|| Arc::clone(&state.health)),
@@ -1638,6 +1664,18 @@ struct ConfirmCtx {
     confirmer: Arc<Confirmer>,
     /// Set once a confirmation was accepted: it covers the escalation of the same request too.
     accepted: std::sync::atomic::AtomicBool,
+    /// Seconds left of the run's confirmation, when this call was covered by it.
+    run_left: Mutex<Option<u64>>,
+}
+
+impl ConfirmCtx {
+    fn note_run(&self, secs: u64) {
+        *self.run_left.lock().unwrap_or_else(PoisonError::into_inner) = Some(secs);
+    }
+
+    fn run_left(&self) -> Option<u64> {
+        *self.run_left.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// What the handler hands to the task that owns the request from the reserve on.
@@ -1906,13 +1944,17 @@ async fn escalate(
             owner: job.principal.as_ref().map(|p| p.owner_ref.clone()),
             actor: job.principal.as_ref().map(|p| p.actor.clone()),
             route_tier: Some(target.tier.as_str()),
-            auxiliary: Vec::new(),
             served_by: None,
+            run_cover: None,
             retry_delays: limits.commit_retry_delays.clone(),
         };
-        if needs_confirmation(&s.reservation, limits, job).is_some() {
-            s.release().await;
-            return None;
+        let mut s = s;
+        match needs_confirmation(&s.reservation, limits, job) {
+            Ok(cover) => s.run_cover = cover.map(|c| (Arc::clone(&job.confirm.confirmer), c)),
+            Err(_) => {
+                s.release().await;
+                return None;
+            }
         }
         Some(s)
     };
@@ -1973,22 +2015,6 @@ async fn execute(
         )
         .await
         .map_err(|e| ctx.fail(meter_error(&e)))?;
-        // The hosted scorer's tokens are billed with the first call that settles.
-        let auxiliary = job
-            .route
-            .as_ref()
-            .and_then(|r| r.plan.scorer_cost.as_ref())
-            .filter(|c| c.input_tokens > 0)
-            .map(|c| AuxUsage {
-                provider: c.provider.to_owned(),
-                model: c.model.clone(),
-                usage: Usage {
-                    input: c.input_tokens,
-                    ..Usage::default()
-                },
-            })
-            .into_iter()
-            .collect();
         let settler = Settler {
             meter: Arc::clone(&meter),
             reservation,
@@ -1998,13 +2024,19 @@ async fn execute(
             owner: job.principal.as_ref().map(|p| p.owner_ref.clone()),
             actor: job.principal.as_ref().map(|p| p.actor.clone()),
             route_tier: ctx.route.as_ref().map(|r| r.tier),
-            auxiliary,
             served_by: None,
+            run_cover: None,
             retry_delays: limits.commit_retry_delays.clone(),
         };
-        if let Some(err) = needs_confirmation(&settler.reservation, &limits, &job) {
-            settler.release().await;
-            return Err(ctx.fail(err));
+        let mut settler = settler;
+        match needs_confirmation(&settler.reservation, &limits, &job) {
+            Ok(cover) => {
+                settler.run_cover = cover.map(|c| (Arc::clone(&job.confirm.confirmer), c));
+            }
+            Err(err) => {
+                settler.release().await;
+                return Err(ctx.fail(err));
+            }
         }
         Some(settler)
     };
@@ -2012,6 +2044,7 @@ async fn execute(
     let balance_start = settler
         .as_ref()
         .and_then(|s| s.reservation.balance_before_micro());
+    let run_left = job.confirm.run_left();
 
     let rid = ctx.request_id.clone();
     let mut served_tier = ctx.route.as_ref().map(|r| r.tier);
@@ -2082,6 +2115,13 @@ async fn execute(
                     }
                 }
 
+                // Billing says which model the charge was priced as (after a fallback, the
+                // cheaper of the tier's model and the one that answered).
+                if let Some(p) = settlement.as_ref().and_then(|s| s.priced.as_ref())
+                    && let Some(f) = ctx.served.as_mut()
+                {
+                    f.priced_model.clone_from(&p.model);
+                }
                 served_facts.clone_from(&ctx.served);
                 ctx.log("ok", None, usage, estimated);
                 if let Some(report) = &job.report {
@@ -2146,6 +2186,9 @@ async fn execute(
     if escalated {
         set_header(&mut response, HEADER_ESCALATED, "true");
     }
+    if let Some(left) = run_left {
+        set_header(&mut response, HEADER_RUN_CONFIRMED, &left.to_string());
+    }
     if hosted_byok_request {
         set_header(&mut response, "x-graphrt-byok", "true");
     }
@@ -2160,32 +2203,68 @@ fn chars(text: &str) -> u64 {
 /// A request that could use a large part of the balance waits for a confirmation. The
 /// confirmation is a token from the 402 of the same request, made for this actor (see
 /// `confirm.rs`); a bare `true` still works unless tokens are required.
-fn needs_confirmation(r: &Reservation, limits: &Limits, job: &Job) -> Option<ApiError> {
+///
+/// A client that names its run (`x-graphrt-run-id`) confirms once: a call confirmed with a token
+/// opens an allowance for the run, and the later calls of that run (same wallet, same actor)
+/// that fit in it are not asked. `Ok(Some(cover))` is a call counted against the allowance; the
+/// settler gives it back when the call settles.
+fn needs_confirmation(
+    r: &Reservation,
+    limits: &Limits,
+    job: &Job,
+) -> Result<Option<RunCover>, ApiError> {
     if limits.confirm_threshold_pct >= 100 || r.hold_id.is_none() {
-        return None;
+        return Ok(None);
     }
-    let balance = r.balance_before_micro()?;
+    let Some(balance) = r.balance_before_micro() else {
+        return Ok(None);
+    };
     // held / balance > pct / 100, without floats.
     let over = i128::from(r.held_micro) * 100
         > i128::from(balance) * i128::from(limits.confirm_threshold_pct);
     if !over {
-        return None;
+        return Ok(None);
     }
     let c = &job.confirm;
     if c.accepted.load(std::sync::atomic::Ordering::SeqCst) {
-        return None;
+        return Ok(None);
     }
     let who = job.principal.clone().unwrap_or_else(|| Principal {
         kind: OwnerKind::User,
         owner_ref: "anonymous".into(),
         actor: "anonymous".into(),
     });
+    // Only a caller that is someone (a wallet and an actor) and named its run has an allowance.
+    let run = job
+        .principal
+        .as_ref()
+        .zip(job.run_id.as_deref())
+        .map(|(p, run_id)| RunKey::new(p, run_id));
+    let mut run_refusal = None;
+    if let Some(key) = run {
+        match c.confirmer.cover_run(key, r.held_micro) {
+            Ok(cover) => {
+                c.note_run(cover.expires_in_secs);
+                return Ok(Some(cover));
+            }
+            Err(why) => run_refusal = why,
+        }
+    }
     let mut rejected = None;
     if let Some(presented) = &c.header {
         match c.confirmer.check(presented, &who, &c.fingerprint) {
             Ok(()) => {
                 c.accepted.store(true, std::sync::atomic::Ordering::SeqCst);
-                return None;
+                // Only a real token opens the allowance: the bare word confirms anything for
+                // anyone and says nothing about who confirmed.
+                let cover = (presented != "true")
+                    .then_some(run)
+                    .flatten()
+                    .and_then(|key| c.confirmer.open_run(key, balance, r.held_micro));
+                if let Some(cover) = &cover {
+                    c.note_run(cover.expires_in_secs);
+                }
+                return Ok(cover);
             }
             Err(why) => rejected = Some(why),
         }
@@ -2216,7 +2295,15 @@ fn needs_confirmation(r: &Reservation, limits: &Limits, job: &Job) -> Option<Api
     if let Some(why) = rejected {
         err = err.with_extra("confirm_rejected", json!(why.code()));
     }
-    Some(err)
+    // Tell a client that named its run that this confirmation will cover the rest of the run, and
+    // why an earlier one no longer does.
+    if run.is_some() && c.confirmer.runs_on() {
+        err = err.with_extra("run_confirm", json!(true));
+    }
+    if let Some(why) = run_refusal {
+        err = err.with_extra("run_confirm_ended", json!(why.code()));
+    }
+    Err(err)
 }
 
 fn sse_data(value: &impl serde::Serialize) -> Bytes {
@@ -2493,10 +2580,13 @@ fn stream_response(
                         usage: Some(UsageBody::from(&charge)),
                         x_graphrt: None,
                     };
-                    let mut extra = ctx
-                        .served
-                        .as_ref()
-                        .map_or_else(|| json!({}), ServedFacts::json);
+                    let mut served = ctx.served.clone();
+                    if let Some(p) = settlement.as_ref().and_then(|s| s.priced.as_ref())
+                        && let Some(f) = served.as_mut()
+                    {
+                        f.priced_model.clone_from(&p.model);
+                    }
+                    let mut extra = served.as_ref().map_or_else(|| json!({}), ServedFacts::json);
                     if let Some(avail) = settlement.and_then(|s| s.available_micro)
                         && let Some(obj) = extra.as_object_mut()
                     {

@@ -53,7 +53,8 @@ optional `auxiliary` lines, `route_tier`, `outcome`, `price_book_version`.
 and not the provider's report.
 
 Answer `200`: `{hold_id, wallet_id, charged_micro, collected_micro, shortfall_micro,
-released_micro, available_micro}`. A hold past its TTL can still be committed until the billing
+released_micro, available_micro}`, and after a fallback `priced_provider` and `priced_model`
+(optional to read). The router uses `charged_micro` to count a run's spending. A hold past its TTL can still be committed until the billing
 service sweeps it; a swept hold answers `409 hold_not_open`, and the router logs it (the provider
 already answered; this is the accepted risk of a hold that expired before the stream ended).
 
@@ -62,22 +63,29 @@ already answered; this is the accepted risk of a hold that expired before the st
 A request routed by tier (`docs/routing.md`) uses the same three calls:
 
 - `estimate.model` is the model that was chosen, and `route_tier` on the commit says which tier.
-- The hosted scorer (Jev) is sent as an `auxiliary` line: `provider: typesafe`, `model` as Jev
-  reports it, `tokens.input` as Jev reports it. If billing answers `422 model_not_priced`, the
-  router commits again without the line under the key `commit:<request_id>:noaux`, and the
-  Jev cost is not charged.
+- The hosted scorer (Jev) is **never** part of the commit and never charged: what routing costs is
+  carried by Graphrt. The router records it in its own log (`event=helper_cost_absorbed`, see
+  `docs/jev-privacy.md`). Older routers sent it as an `auxiliary` line; a billing service must not
+  charge such a line and must not refuse a commit because of it.
 - When a cheap answer fails the simple check and is redone one tier up, the second attempt is a
   separate hold with the request id `<request_id>:esc` (keys `hold:<id>:esc`, `commit:<id>:esc`).
   The first hold is committed for what the cheap attempt used.
+- A hold may carry `run_id` (the client's `x-graphrt-run-id`). Billing only records it; the
+  router decides what a run is confirmed for (`docs/errors.md`, "Confirming once per run").
 
 ### Fallback between providers
 
-When the first provider of a tier is down and a backup answers, the commit is **priced as the
-tier's own model**: `primary.provider` and `primary.model` are the first model of the tier (the
-one the hold was made for), with the token counts the backup reported. The user pays the same
-whoever served the request, and the hold is an upper bound by construction. The commit adds
-`served_by: {provider, model}` with who really answered, so the real cost can be reported; a
-billing service that does not know the field can ignore it.
+When the first provider of a tier is down and a backup answers, the commit still names the
+tier's own model as `primary` (the one the hold was made for) with the token counts the backup
+reported, and adds `served_by: {provider, model}` with who really answered.
+
+**The user pays the cheaper of the two.** Billing prices `primary` and `served_by` with the real
+tokens and charges the lower amount (a tie keeps `primary`). A cheaper backup is therefore passed
+on to the user; a dearer one costs the user nothing extra, the difference is ours. The hold is made
+for the tier's model, so it is still an upper bound: the charge never goes past it. The commit
+answer carries `priced_provider` and `priced_model`, the model the charge was priced as; the
+router shows it to the client as `priced_model` (see `docs/routing.md`). A billing service that
+does not know `served_by` just prices `primary`, which is the old behaviour.
 
 ### `POST /v1/holds/{id}/release`
 

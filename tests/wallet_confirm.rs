@@ -19,7 +19,8 @@ use graphrt_router::auth::{AccountVerifier, AuthError, Identity, TeamRole};
 use graphrt_router::confirm::token_in_message;
 use graphrt_router::meter::{BillingMeter, BillingSettings, Meter, MeterError};
 use graphrt_router::provider::Registry;
-use graphrt_router::provider::mock::MockProvider;
+use graphrt_router::provider::mock::{MockProvider, Script};
+use graphrt_router::provider::{FinishReason, Usage};
 use serde_json::{Value, json};
 
 /// Collab in a box.
@@ -656,6 +657,287 @@ async fn an_account_confirms_as_itself_not_as_a_name_in_a_header() {
         send(&rig.router, chat("alice", &ha, &big())).await.status,
         StatusCode::OK
     );
+}
+
+// ------------------------------------------------------------------------ once per run
+
+fn run_headers(actor: &'static str, run: &'static str) -> Vec<(&'static str, &'static str)> {
+    let mut h = team(actor).to_vec();
+    h.push(("x-graphrt-run-id", run));
+    h
+}
+
+/// Another request of the same run: not the same bytes as `big()`, so no token of an earlier
+/// call could be used for it.
+fn step(n: u32) -> Value {
+    chat_request(
+        json!({"model": "mock-small", "messages": [{"role": "user", "content": format!("step {n}")}]}),
+    )
+}
+
+async fn confirm_with_token(rig: &Rig, h: &[(&'static str, &'static str)], body: &Value) -> Reply {
+    let r = send(&rig.router, chat(TOKEN, h, body)).await;
+    assert_eq!(r.status, StatusCode::PAYMENT_REQUIRED, "{}", r.body);
+    assert_eq!(r.json()["error"]["run_confirm"], true, "{}", r.body);
+    let token = r.json()["error"]["confirm_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut with = h.to_vec();
+    with.push(("x-graphrt-confirm", &token));
+    send(&rig.router, chat(TOKEN, &with, body)).await
+}
+
+/// A wallet of 100 where every call holds 30 (over the 25% that needs a confirmation) and is
+/// charged 10, and a run may use all of the balance it was confirmed with.
+fn run_rig(extra: &[(&str, &str)]) -> Rig {
+    let mut env = vec![("ROUTER_CONFIRM_RUN_CAP_PCT", "100")];
+    env.extend_from_slice(extra);
+    rig_with(
+        TestMeter::charging(30, 70, 10),
+        FakeBilling::unstarted(),
+        &env,
+    )
+}
+
+#[tokio::test]
+async fn one_confirmation_covers_the_calls_of_the_run_that_fit_in_it() {
+    // With tokens required and not: the run reuses the same token flow, so both behave alike.
+    for extra in [&[][..], &[("ROUTER_CONFIRM_REQUIRE_TOKEN", "1")][..]] {
+        let rig = run_rig(extra);
+        let h = run_headers("alice", "run-1");
+        let first = confirm_with_token(&rig, &h, &step(0)).await;
+        assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+        assert!(
+            first.headers.contains_key("x-graphrt-run-confirmed"),
+            "the answer says the run is confirmed"
+        );
+        // The cap is 100, a call holds 30 and is charged 10: the confirmed call and seven more
+        // fit (10 charged each, then 80 + 30 is over 100).
+        let mut covered = 0;
+        loop {
+            let r = send(&rig.router, chat(TOKEN, &h, &step(covered + 1))).await;
+            if r.status != StatusCode::OK {
+                assert_eq!(r.status, StatusCode::PAYMENT_REQUIRED);
+                assert_eq!(r.json()["error"]["code"], "confirm_required");
+                assert_eq!(r.json()["error"]["run_confirm_ended"], "exhausted");
+                assert!(r.json()["error"]["confirm_token"].is_string());
+                break;
+            }
+            assert!(r.headers.contains_key("x-graphrt-run-confirmed"));
+            covered += 1;
+            assert!(covered < 50, "the cap never stopped the run");
+        }
+        assert_eq!(covered, 7, "{extra:?}");
+        // A fresh confirmation opens the allowance again.
+        let again = confirm_with_token(&rig, &h, &step(99)).await;
+        assert_eq!(again.status, StatusCode::OK, "{}", again.body);
+        let next = send(&rig.router, chat(TOKEN, &h, &step(100))).await;
+        assert_eq!(next.status, StatusCode::OK, "{}", next.body);
+    }
+}
+
+#[tokio::test]
+async fn holds_count_against_the_total_when_billing_does_not_say_what_it_charged() {
+    // Charged is unknown, so each covered call keeps counting as its hold (30): the confirmed
+    // call and two more fit in 100.
+    let rig = rig_with(
+        TestMeter::with(30, 70),
+        FakeBilling::unstarted(),
+        &[("ROUTER_CONFIRM_RUN_CAP_PCT", "100")],
+    );
+    let h = run_headers("alice", "run-1");
+    assert_eq!(
+        confirm_with_token(&rig, &h, &step(0)).await.status,
+        StatusCode::OK
+    );
+    for n in 1..=2 {
+        let r = send(&rig.router, chat(TOKEN, &h, &step(n))).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    }
+    let r = send(&rig.router, chat(TOKEN, &h, &step(3))).await;
+    assert_eq!(r.status, StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(r.json()["error"]["run_confirm_ended"], "exhausted");
+}
+
+#[tokio::test]
+async fn the_default_total_is_half_of_the_balance_at_the_confirmation() {
+    // 50 of 100 by default: the confirmed call holds 30 and another 30 does not fit.
+    let rig = rig_with(TestMeter::with(30, 70), FakeBilling::unstarted(), &[]);
+    let h = run_headers("alice", "run-1");
+    assert_eq!(
+        confirm_with_token(&rig, &h, &step(0)).await.status,
+        StatusCode::OK
+    );
+    let r = send(&rig.router, chat(TOKEN, &h, &step(1))).await;
+    assert_eq!(r.status, StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(r.json()["error"]["run_confirm_ended"], "exhausted");
+}
+
+#[tokio::test]
+async fn a_run_id_is_no_pass_for_another_wallet_member_or_run_and_nothing_without_a_confirmation() {
+    let rig = run_rig(&[]);
+    // Nobody confirmed yet: a run id alone confirms nothing.
+    let h = run_headers("alice", "run-1");
+    let r = send(&rig.router, chat(TOKEN, &h, &step(0))).await;
+    assert_eq!(r.status, StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(rig.mock.calls(), 0);
+    assert_eq!(
+        confirm_with_token(&rig, &h, &step(0)).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(rig.mock.calls(), 1);
+
+    let refused = |label: &str, r: &Reply| {
+        assert_eq!(
+            r.status,
+            StatusCode::PAYMENT_REQUIRED,
+            "{label}: {}",
+            r.body
+        );
+        assert_eq!(r.json()["error"]["code"], "confirm_required", "{label}");
+    };
+    // Another member of the same wallet, with the same run id.
+    let bob = send(
+        &rig.router,
+        chat(TOKEN, &run_headers("bob", "run-1"), &step(1)),
+    )
+    .await;
+    refused("another member", &bob);
+    // The same member on another wallet, with the same run id.
+    let other_wallet = send(
+        &rig.router,
+        chat(
+            TOKEN,
+            &[
+                ("x-graphrt-team", "ws_other"),
+                ("x-graphrt-actor", "alice"),
+                ("x-graphrt-run-id", "run-1"),
+            ],
+            &step(1),
+        ),
+    )
+    .await;
+    refused("another wallet", &other_wallet);
+    // Another run of the same member.
+    let other_run = send(
+        &rig.router,
+        chat(TOKEN, &run_headers("alice", "run-2"), &step(1)),
+    )
+    .await;
+    refused("another run", &other_run);
+    // No run id at all.
+    let none = send(&rig.router, chat(TOKEN, &team("alice"), &step(1))).await;
+    refused("no run id", &none);
+    assert!(
+        none.json()["error"]["run_confirm"].is_null(),
+        "no run id, no promise about the run"
+    );
+    assert_eq!(rig.mock.calls(), 1, "none of them reached the provider");
+    // The run that was confirmed still goes on.
+    let ok = send(&rig.router, chat(TOKEN, &h, &step(2))).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+}
+
+#[tokio::test]
+async fn the_bare_true_never_opens_an_allowance() {
+    let rig = run_rig(&[]);
+    let mut h = run_headers("alice", "run-1");
+    h.push(("x-graphrt-confirm", "true"));
+    assert_eq!(
+        send(&rig.router, chat(TOKEN, &h, &step(0))).await.status,
+        StatusCode::OK
+    );
+    let next = send(
+        &rig.router,
+        chat(TOKEN, &run_headers("alice", "run-1"), &step(1)),
+    )
+    .await;
+    assert_eq!(next.status, StatusCode::PAYMENT_REQUIRED);
+}
+
+#[tokio::test]
+async fn an_allowance_is_not_renewed_and_ends_with_its_time() {
+    let rig = run_rig(&[("ROUTER_CONFIRM_RUN_TTL_SECS", "1")]);
+    let h = run_headers("alice", "run-1");
+    assert_eq!(
+        confirm_with_token(&rig, &h, &step(0)).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(&rig.router, chat(TOKEN, &h, &step(1))).await.status,
+        StatusCode::OK
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+    let late = send(&rig.router, chat(TOKEN, &h, &step(2))).await;
+    assert_eq!(late.status, StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(late.json()["error"]["run_confirm_ended"], "expired");
+    // And the old token of that run does not come back either: a new one is needed.
+    assert!(late.json()["error"]["confirm_token"].is_string());
+}
+
+#[tokio::test]
+async fn confirming_each_call_still_works_when_runs_are_switched_off() {
+    let rig = run_rig(&[("ROUTER_CONFIRM_RUN_TTL_SECS", "0")]);
+    let h = run_headers("alice", "run-1");
+    let r = send(&rig.router, chat(TOKEN, &h, &step(0))).await;
+    assert!(r.json()["error"]["run_confirm"].is_null());
+    let token = r.json()["error"]["confirm_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut with = h.clone();
+    with.push(("x-graphrt-confirm", &token));
+    let ok = send(&rig.router, chat(TOKEN, &with, &step(0))).await;
+    assert_eq!(ok.status, StatusCode::OK);
+    assert!(!ok.headers.contains_key("x-graphrt-run-confirmed"));
+    let next = send(&rig.router, chat(TOKEN, &h, &step(1))).await;
+    assert_eq!(next.status, StatusCode::PAYMENT_REQUIRED);
+}
+
+#[tokio::test]
+async fn the_balance_never_goes_negative_inside_a_confirmed_run() {
+    // Billing (the fake) refuses a hold the wallet cannot cover, whatever the run was confirmed for.
+    let rig = billed_rig(&[("ROUTER_CONFIRM_RUN_CAP_PCT", "100")]).await;
+    rig.billing.set_balance("team", "ws_acme", 10 * MB);
+    let body = |n: u32| {
+        chat_request(json!({"model": "mock-small", "max_tokens": 3_000,
+            "messages": [{"role": "user", "content": format!("step {n}")}]}))
+    };
+    for _ in 0..4 {
+        rig.mock.push(Script::Reply {
+            pieces: vec!["big".into()],
+            usage: Usage {
+                input: 10,
+                output: 3_000,
+                ..Usage::default()
+            },
+            finish: FinishReason::Stop,
+        });
+    }
+    let h = run_headers("alice", "run-1");
+    assert_eq!(
+        confirm_with_token(&rig, &h, &body(0)).await.status,
+        StatusCode::OK
+    );
+    let mut refused = None;
+    for n in 1..6 {
+        let r = send(&rig.router, chat(TOKEN, &h, &body(n))).await;
+        assert!(rig.billing.balance("team", "ws_acme") >= 0);
+        if r.status != StatusCode::OK {
+            refused = Some(r);
+            break;
+        }
+    }
+    let r = refused.expect("the wallet ran out and a call was refused");
+    assert_eq!(r.status, StatusCode::PAYMENT_REQUIRED);
+    assert_eq!(
+        r.json()["error"]["code"],
+        "insufficient_credit",
+        "{}",
+        r.body
+    );
+    assert!(rig.billing.balance("team", "ws_acme") >= 0);
 }
 
 #[allow(dead_code)]

@@ -8,7 +8,7 @@ use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
 
 use super::{
-    CommitRequest, ConsoleError, KeyOwner, Meter, MeterError, OwnerKind, Reservation,
+    CommitRequest, ConsoleError, KeyOwner, Meter, MeterError, OwnerKind, PricedAs, Reservation,
     ReserveRequest, Settlement, TopupError, TopupInfo, TopupRequest, TopupWallet, TrialClaim,
     TrialInfo, WalletInfo,
 };
@@ -446,9 +446,7 @@ impl Meter for BillingMeter {
         commit: &CommitRequest,
     ) -> Result<Settlement, MeterError> {
         let Some(hold_id) = &reservation.hold_id else {
-            return Ok(Settlement {
-                available_micro: None,
-            });
+            return Ok(Settlement::default());
         };
         let u = commit.usage;
         let outcome = if commit.usage_estimated {
@@ -456,11 +454,6 @@ impl Meter for BillingMeter {
         } else {
             commit.outcome.to_owned()
         };
-        let aux: Vec<Value> = commit
-            .auxiliary
-            .iter()
-            .map(|a| line(&a.provider, &a.model, a.usage))
-            .collect();
         let mut body = json!({
             "primary": line(&commit.provider, &commit.model, u),
             "outcome": outcome,
@@ -468,9 +461,6 @@ impl Meter for BillingMeter {
         if let Some(obj) = body.as_object_mut() {
             if let Some(tier) = commit.route_tier {
                 obj.insert("route_tier".into(), json!(tier));
-            }
-            if !aux.is_empty() {
-                obj.insert("auxiliary".into(), Value::Array(aux));
             }
             if let Some(by) = &commit.served_by {
                 obj.insert(
@@ -481,30 +471,18 @@ impl Meter for BillingMeter {
         }
         let path = format!("/v1/holds/{hold_id}/commit");
         let key = format!("commit:{}", reservation.request_id);
-        let mut answer = self.call(&path, &key, Some(&body)).await;
-        // A helper line that billing has no price for must not cost us the real charge. Say
-        // it again without the helper, under its own key, and eat the helper's cost.
-        if let Err(Refusal::Refused {
-            status,
-            body: refusal,
-        }) = &answer
-            && *status == StatusCode::UNPROCESSABLE_ENTITY
-            && error_code(refusal) == "model_not_priced"
-            && body.get("auxiliary").is_some()
-        {
-            tracing::warn!(
-                request_id = %reservation.request_id,
-                "billing has no price for a helper line, committing without it"
-            );
-            if let Some(obj) = body.as_object_mut() {
-                obj.remove("auxiliary");
-            }
-            let key = format!("commit:{}:noaux", reservation.request_id);
-            answer = self.call(&path, &key, Some(&body)).await;
-        }
+        let answer = self.call(&path, &key, Some(&body)).await;
         match answer {
             Ok(v) => Ok(Settlement {
                 available_micro: v["available_micro"].as_i64(),
+                charged_micro: v["charged_micro"].as_i64(),
+                priced: match (v["priced_provider"].as_str(), v["priced_model"].as_str()) {
+                    (Some(provider), Some(model)) => Some(PricedAs {
+                        provider: provider.to_owned(),
+                        model: model.to_owned(),
+                    }),
+                    _ => None,
+                },
             }),
             Err(Refusal::Refused { status, body }) => Err(closed_or_rejected(status, &body)),
             Err(Refusal::Unavailable) => Err(MeterError::Unavailable),

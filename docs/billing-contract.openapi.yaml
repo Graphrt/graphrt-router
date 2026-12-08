@@ -507,11 +507,12 @@ components:
         primary: { $ref: '#/components/schemas/UsageLine' }
         auxiliary:
           type: array
+          deprecated: true
           description: >
-            Helpers that worked for this request, priced like any other line. The router sends
-            the hosted scorer here (provider typesafe, the Jev model version, input tokens).
-            When billing answers 422 model_not_priced for such a line, the router commits again
-            without it under the key commit:<id>:noaux, so the real charge is not lost.
+            Not sent by the router any more: what a routing helper (the hosted scorer) costs is
+            carried by Graphrt, never charged to the user. A billing that still receives such a
+            line from an older router must not charge it (it may record what it cost, for the
+            operator) and must not refuse the commit because of it.
           items: { $ref: '#/components/schemas/UsageLine' }
         route_tier:
           type: string
@@ -519,9 +520,10 @@ components:
         served_by:
           type: object
           description: >
-            Only when a backup provider answered. The price stays the one of `primary` (the
-            model of the tier), so the user pays the same whoever served the request; this is
-            the provider and model that really did, for cost reports. Optional to read.
+            Only when a backup provider answered. Billing prices `primary` (the model of the
+            tier) and this model, both with the real tokens, and charges the cheaper of the two
+            (a tie keeps `primary`). The hold was made for `primary`, so the charge never goes
+            past it. This is the provider and model that really answered.
           required: [provider, model]
           properties:
             provider: { type: string }
@@ -544,3 +546,5 @@ components:
           type: integer
           format: int64
           description: What the wallet can spend after this commit
+        priced_provider: { type: string, description: 'The provider of the model the charge was priced as. Optional to read; the router reports it to the caller.' }
+        priced_model: { type: string, description: 'The model the charge was priced as: `primary`, or the `served_by` model when that was cheaper.' }

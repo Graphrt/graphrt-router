@@ -16,13 +16,35 @@
 //! replay of a token within its short life can succeed on a different task. The worst a replay
 //! can do is let the same member send the same request again.
 //!
+//! ## Once per run
+//!
+//! An agent that makes many expensive calls in one run should not ask the person at every call.
+//! A client that names its run (`x-graphrt-run-id`) gets this: when a request is confirmed with a
+//! real token (never with the bare `true`), the router opens an **allowance** for that run, kept
+//! under `(wallet kind, owner, actor, run id)`. Later calls of the same run, by the same actor, on
+//! the same wallet, are not asked again while the allowance lasts. The allowance:
+//!
+//! - belongs to the wallet and the actor that confirmed. The same run id sent by another wallet or
+//!   another member finds nothing, so a run id cannot be borrowed or guessed into a free pass;
+//! - lives `ROUTER_CONFIRM_RUN_TTL_SECS` (1800) from the confirmation, and is not renewed;
+//! - has a total: `ROUTER_CONFIRM_RUN_CAP_PCT` (50) percent of the balance at the moment of the
+//!   confirmation. Holds are counted against it while a call is open and the real charge once it
+//!   settles; a call that does not fit in what is left is asked again like a first one. It never
+//!   widens what the wallet allows: every call still has its own hold, and billing refuses a hold
+//!   the balance cannot cover, so the balance cannot go negative;
+//! - is remembered in this process only. Another router task has no allowance and asks again,
+//!   which is the safe direction.
+//!
+//! It is the same token flow as before (the 402, the token, `x-graphrt-confirm`), so it works with
+//! `ROUTER_CONFIRM_REQUIRE_TOKEN` on or off and needs nothing new from a client except the run id.
+//!
 //! The older `x-graphrt-confirm: true` is still accepted unless `ROUTER_CONFIRM_REQUIRE_TOKEN=1`.
 //! It confirms any request by anyone who sends it, so a deployment that wants the binding
 //! turns it off once its clients send the token.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
@@ -90,6 +112,66 @@ pub struct Confirmer {
     ttl: Duration,
     require_token: bool,
     used: Mutex<HashMap<[u8; 32], u64>>,
+    run_ttl: Duration,
+    run_cap_pct: u32,
+    runs: Mutex<HashMap<RunKey, Allowance>>,
+}
+
+/// The most allowances kept at once. When it is full of live ones, no new one is opened and
+/// every call asks again, which is the safe direction.
+const MAX_RUNS: usize = 20_000;
+
+/// Which run of which wallet and actor an allowance is for. A hash, so the run id the client
+/// chose is never kept and a key cannot be built without the wallet and the actor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RunKey([u8; 32]);
+
+impl RunKey {
+    pub fn new(who: &Principal, run_id: &str) -> Self {
+        let mut h = Sha256::new();
+        for part in [who.kind.as_str(), &who.owner_ref, &who.actor, run_id] {
+            h.update((part.len() as u64).to_le_bytes());
+            h.update(part.as_bytes());
+        }
+        Self(h.finalize().into())
+    }
+}
+
+struct Allowance {
+    expires: Instant,
+    /// What the run may use without being asked again, in micro credits.
+    cap: i64,
+    /// Open holds plus what settled calls were charged.
+    spent: i64,
+}
+
+/// Why a run's allowance did not cover a call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunRefusal {
+    /// It ran out: this call does not fit in what is left.
+    Exhausted,
+    /// Its time is over.
+    Expired,
+}
+
+impl RunRefusal {
+    pub fn code(self) -> &'static str {
+        match self {
+            RunRefusal::Exhausted => "exhausted",
+            RunRefusal::Expired => "expired",
+        }
+    }
+}
+
+/// A call covered by an allowance, to be settled when the call is.
+#[derive(Debug, Clone)]
+pub struct RunCover {
+    key: RunKey,
+    held: i64,
+    /// Which allowance it was counted against: one opened again since is not touched.
+    expires: Instant,
+    /// Seconds the allowance still has.
+    pub expires_in_secs: u64,
 }
 
 fn now_secs() -> u64 {
@@ -118,6 +200,119 @@ impl Confirmer {
             ttl,
             require_token,
             used: Mutex::new(HashMap::new()),
+            run_ttl: Duration::ZERO,
+            run_cap_pct: 0,
+            runs: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Turn on confirming once per run: allowances live `ttl` and hold `cap_pct` percent
+    /// (1 to 100) of the balance at the confirmation. A zero `ttl` or `cap_pct` leaves it off.
+    #[must_use]
+    pub fn with_runs(mut self, ttl: Duration, cap_pct: u32) -> Self {
+        self.run_ttl = ttl;
+        self.run_cap_pct = cap_pct.min(100);
+        self
+    }
+
+    /// Whether one confirmation can cover a run on this router.
+    pub fn runs_on(&self) -> bool {
+        self.runs_enabled()
+    }
+
+    fn runs_enabled(&self) -> bool {
+        !self.run_ttl.is_zero() && self.run_cap_pct > 0
+    }
+
+    /// Does the allowance of this run cover a call that holds `held`? A covered call is counted
+    /// against the total at once. `Err(None)` means the run has no allowance.
+    pub fn cover_run(&self, key: RunKey, held: i64) -> Result<RunCover, Option<RunRefusal>> {
+        if !self.runs_enabled() {
+            return Err(None);
+        }
+        let mut runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        let Some(a) = runs.get_mut(&key) else {
+            return Err(None);
+        };
+        if a.expires <= now {
+            runs.remove(&key);
+            return Err(Some(RunRefusal::Expired));
+        }
+        let fits = a
+            .spent
+            .checked_add(held)
+            .is_some_and(|total| held >= 0 && total <= a.cap);
+        if !fits {
+            return Err(Some(RunRefusal::Exhausted));
+        }
+        a.spent += held;
+        Ok(RunCover {
+            key,
+            held,
+            expires: a.expires,
+            expires_in_secs: a.expires.saturating_duration_since(now).as_secs(),
+        })
+    }
+
+    /// A call was just confirmed with a valid token: open (or replace) the allowance of its run.
+    /// The confirmed call counts against it. `None` when runs are off or the table is full.
+    pub fn open_run(&self, key: RunKey, balance_micro: i64, held: i64) -> Option<RunCover> {
+        if !self.runs_enabled() || balance_micro <= 0 || held < 0 {
+            return None;
+        }
+        let cap =
+            i64::try_from(i128::from(balance_micro) * i128::from(self.run_cap_pct) / 100).ok()?;
+        let mut runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+        let now = Instant::now();
+        if runs.len() >= MAX_RUNS && !runs.contains_key(&key) {
+            runs.retain(|_, a| a.expires > now);
+            if runs.len() >= MAX_RUNS {
+                return None;
+            }
+        }
+        let expires = now + self.run_ttl;
+        runs.insert(
+            key,
+            Allowance {
+                expires,
+                cap,
+                spent: held,
+            },
+        );
+        Some(RunCover {
+            key,
+            held,
+            expires,
+            expires_in_secs: self.run_ttl.as_secs(),
+        })
+    }
+
+    /// The covered call settled: count what it was charged instead of what it held.
+    pub fn settle_run(&self, cover: &RunCover, charged_micro: Option<i64>) {
+        let Some(charged) = charged_micro else {
+            return;
+        };
+        let mut runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(a) = runs
+            .get_mut(&cover.key)
+            .filter(|a| a.expires == cover.expires)
+        {
+            a.spent = a
+                .spent
+                .saturating_sub(cover.held)
+                .saturating_add(charged.max(0));
+        }
+    }
+
+    /// The covered call was released (nothing was spent): give its hold back.
+    pub fn release_run(&self, cover: &RunCover) {
+        let mut runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(a) = runs
+            .get_mut(&cover.key)
+            .filter(|a| a.expires == cover.expires)
+        {
+            a.spent = a.spent.saturating_sub(cover.held).max(0);
         }
     }
 
@@ -361,6 +556,104 @@ mod tests {
             confirmer(true).check("true", &who("a"), "fp"),
             Err(Rejected::Invalid)
         );
+    }
+
+    fn runs(ttl_ms: u64, pct: u32) -> Confirmer {
+        confirmer(false).with_runs(Duration::from_millis(ttl_ms), pct)
+    }
+
+    #[test]
+    fn an_allowance_is_bound_to_wallet_actor_and_run() {
+        let c = runs(60_000, 100);
+        let key = RunKey::new(&who("alice"), "run-1");
+        assert!(c.cover_run(key, 10).is_err(), "nothing confirmed yet");
+        assert!(c.open_run(key, 100, 30).is_some());
+        assert!(c.cover_run(key, 30).is_ok());
+        let other_actor = RunKey::new(&who("bob"), "run-1");
+        let other_run = RunKey::new(&who("alice"), "run-2");
+        let other_wallet = RunKey::new(
+            &Principal {
+                owner_ref: "ws_other".into(),
+                ..who("alice")
+            },
+            "run-1",
+        );
+        let other_kind = RunKey::new(
+            &Principal {
+                kind: OwnerKind::User,
+                ..who("alice")
+            },
+            "run-1",
+        );
+        for k in [other_actor, other_run, other_wallet, other_kind] {
+            assert_eq!(c.cover_run(k, 1).err(), Some(None));
+        }
+        // Moving a boundary between the parts does not make the same key.
+        let a = Principal {
+            owner_ref: "ws_a".into(),
+            ..who("bc")
+        };
+        let b = Principal {
+            owner_ref: "ws_ab".into(),
+            ..who("c")
+        };
+        assert_ne!(RunKey::new(&a, "r"), RunKey::new(&b, "r"));
+    }
+
+    #[test]
+    fn the_total_counts_holds_then_what_was_charged_and_gives_back_a_release() {
+        let c = runs(60_000, 50);
+        let key = RunKey::new(&who("alice"), "run-1");
+        // 50 of 100; the confirmed call holds 30.
+        let first = c.open_run(key, 100, 30).expect("opens");
+        assert_eq!(
+            c.cover_run(key, 30).err(),
+            Some(Some(RunRefusal::Exhausted))
+        );
+        // It was charged 5, not 30: room again.
+        c.settle_run(&first, Some(5));
+        let second = c.cover_run(key, 30).expect("fits after settling");
+        // A call that was released gives its hold back.
+        c.release_run(&second);
+        let third = c.cover_run(key, 30).expect("fits after a release");
+        // Billing said nothing about the charge: the hold keeps counting.
+        c.settle_run(&third, None);
+        assert_eq!(
+            c.cover_run(key, 30).err(),
+            Some(Some(RunRefusal::Exhausted))
+        );
+        // A negative hold is nonsense, never a way to make room.
+        assert!(c.cover_run(key, -10).is_err());
+    }
+
+    #[test]
+    fn an_allowance_ends_with_its_time_and_a_new_one_replaces_the_old() {
+        let c = runs(50, 100);
+        let key = RunKey::new(&who("alice"), "run-1");
+        let old = c.open_run(key, 100, 30).expect("opens");
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(c.cover_run(key, 1).err(), Some(Some(RunRefusal::Expired)));
+        assert_eq!(c.cover_run(key, 1).err(), Some(None), "forgotten once told");
+        // A late settle of the old call does not touch an allowance opened since.
+        let c = runs(60_000, 100);
+        let old2 = c.open_run(key, 100, 30).expect("opens");
+        let new = c.open_run(key, 100, 10).expect("replaces");
+        c.settle_run(&old2, Some(0));
+        assert!(c.cover_run(key, 90).is_ok(), "10 spent, 90 left");
+        assert!(c.cover_run(key, 1).is_err(), "and then none");
+        let _ = (old, new);
+    }
+
+    #[test]
+    fn runs_are_off_by_default_and_with_a_zero_setting() {
+        let key = RunKey::new(&who("alice"), "run-1");
+        for c in [confirmer(false), runs(0, 50), runs(1000, 0)] {
+            assert!(!c.runs_on());
+            assert!(c.open_run(key, 100, 30).is_none());
+            assert!(c.cover_run(key, 1).is_err());
+        }
+        // No balance, no allowance.
+        assert!(runs(1000, 50).open_run(key, 0, 0).is_none());
     }
 
     fn request() -> NormalizedRequest {

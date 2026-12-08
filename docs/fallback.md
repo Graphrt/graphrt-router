@@ -72,11 +72,13 @@ output limit under 16,384 tokens is sent with `thinkingLevel: low` unless the ca
 
 ## What the user pays
 
-The price is **locked per tier**. The hold is made for the first model of the tier, and the
-commit names that same model, with the token counts of whoever answered. So a fallback never
-raises the price, and the hold is an upper bound as it always was. The commit adds
-`served_by` (the provider and model that really answered) so the real cost can be reported.
-`docs/billing-contract.md` has the detail.
+**The user pays the cheaper of two models: the tier's own and the one that answered.** The hold
+is made for the first model of the tier. The commit names that model as `primary`, with the token
+counts of whoever answered, and adds `served_by` (the provider and model that really answered).
+Billing prices both with the real tokens and charges the lower amount (a tie keeps the tier's
+model). So a fallback never raises the price, a cheaper backup lowers it, and the hold is an upper
+bound as it always was. Which model the charge was priced as is in `x_graphrt.priced_model` (and
+`x-graphrt-priced-model`), see [routing.md](routing.md). `docs/billing-contract.md` has the detail.
 
 **Guard.** The config refuses, when it is loaded, a backup that would lose money. Billing sells a
 tier at `provider cost / (1 - margin - fee - ppn)`; `pricing_guard` in the routing config holds
@@ -87,7 +89,7 @@ left (about 1.71 times). The error names the tier, the backup, the price and the
 does not know how many tokens another provider counts for the same text, nor the cost of Jev.
 
 What follows from that: when a backup is more expensive than the model it replaces, the
-difference is ours. Keep backups at about the same price (the default config does), and watch
+user still pays the tier's price and the difference is ours. Keep backups at about the same price (the default config does), and watch
 `fallback_hops` in the logs and `served_by` in billing.
 
 ## Circuit breaker
