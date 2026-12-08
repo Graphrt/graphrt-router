@@ -13,7 +13,10 @@ counts a token twice.
 Model ids are sent to the provider as they are, so they have to be ids the provider lists. The built in config uses
 `gemini-3.1-pro-preview` (Google lists that one, `gemini-3.1-pro` does not exist yet): while it is a preview its price and
 availability can change, so check the provider's list before a release. OpenAI marks `gpt-4o-mini` deprecated on its pricing page. It still
-answers, and it is the built in last backup of the `lite` tier. A replacement is picked later (the price per token has to
+answers, and it is the built in last backup of the `lite` tier. `gemini-2.5-flash-lite` was removed from the built in lite tier: Google answers 404 "no longer available to new users". The
+newer cheap models (`gemini-3.5-flash-lite` at 0.30 / 2.50 USD, `gpt-5.6-luna` at 0.20 / 1.20) cost more per input token than Haiku sells for
+under the guard below, so they cannot be backups of a Claude first tier; a deployment without an Anthropic key puts one of them first (see the
+hosted routing config in the private deploy repo). A replacement is picked later (the price per token has to
 stay under the `pricing_guard` limit of the tier it backs up, see below).
 
 A provider without a key is still there; its turn in a fallback list is just skipped.
