@@ -7,7 +7,40 @@ use crate::provider::NormalizedRequest;
 /// Characters / 4, times 1.2, plus a few tokens per message for the chat framing. For routing and
 /// for the fallback charge when the provider reported no usage. A hold uses [`hold_input_tokens`].
 pub fn input_tokens(req: &NormalizedRequest) -> u64 {
-    chars_to_tokens(input_chars(req)).saturating_add(framing_tokens(req))
+    chars_to_tokens(input_chars(req))
+        .saturating_add(framing_tokens(req))
+        .saturating_add(image_tokens(req, false))
+}
+
+/// Tokens of the pictures of a request. A picture is billed by its size in the provider's own
+/// way (Anthropic about width * height / 750, OpenAI per 512 pixel tile, Gemini per 768 pixel
+/// tile), and the router does not decode pictures, so a size is not known. `worst` gives what a
+/// picture can cost at most (for a hold), otherwise what a picture of screenshot size costs.
+/// The charge itself always comes from the usage the provider reports, which counts the pictures.
+pub fn image_tokens(req: &NormalizedRequest, worst: bool) -> u64 {
+    let count = u64::try_from(req.images().count()).unwrap_or(u64::MAX);
+    if count == 0 {
+        return 0;
+    }
+    let m = req.model.as_str();
+    // The gpt-4o-mini family counts a tile at 33 times the tokens of gpt-4o: a 1280x800
+    // screenshot is about 37 thousand tokens there, 1.1 thousand on other OpenAI models. Azure
+    // deployments have any name, so they are held like the dearest case.
+    let dear_openai = m.starts_with("azure/") || m.starts_with("gpt-4o-mini");
+    let (typical, ceiling) = if m.starts_with("claude-") {
+        // 1568 pixels on the long side is about 1.6 thousand tokens; the largest pictures of the
+        // newest models, 4.8 thousand.
+        (1_600, 4_800)
+    } else if m.starts_with("gemini-") {
+        (1_100, 4_000)
+    } else if dear_openai {
+        (37_000, 50_000)
+    } else if m.starts_with("gpt-") || m.starts_with("chatgpt-") || m.starts_with('o') {
+        (1_100, 8_000)
+    } else {
+        (1_600, 4_800)
+    };
+    count.saturating_mul(if worst { ceiling } else { typical })
 }
 
 /// Characters of everything sent to the model.
@@ -69,7 +102,9 @@ pub fn hold_input_tokens(req: &NormalizedRequest) -> u64 {
     let body = chars
         .saturating_mul(HOLD_TOKENS_PER_CHAR_TENTHS)
         .div_ceil(10);
-    let base = body.saturating_add(framing_tokens(req));
+    let base = body
+        .saturating_add(framing_tokens(req))
+        .saturating_add(image_tokens(req, true));
     base.saturating_add(base.saturating_mul(HOLD_BUFFER_PERCENT).div_ceil(100))
 }
 
@@ -132,6 +167,47 @@ mod tests {
         });
         r.messages.push(res);
         assert!(input_tokens(&r) > with_tool + 200);
+    }
+
+    fn with_images(model: &str, n: usize) -> NormalizedRequest {
+        use crate::provider::{Image, ImageSource};
+        let mut r = req(&["look"]);
+        r.model = model.into();
+        for _ in 0..n {
+            r.messages[0].images.push(Image {
+                at: 0,
+                source: ImageSource::Url("https://example.com/a.png".into()),
+                detail: None,
+            });
+        }
+        r
+    }
+
+    #[test]
+    fn pictures_are_part_of_the_estimate_and_the_hold_is_the_upper_bound() {
+        let none = with_images("claude-haiku-5-5", 0);
+        for model in [
+            "claude-haiku-5-5",
+            "gemini-3.1-pro-preview",
+            "gpt-4o-mini",
+            "gpt-4.1",
+            "azure/x",
+        ] {
+            let one = with_images(model, 1);
+            let two = with_images(model, 2);
+            assert!(input_tokens(&one) > input_tokens(&none) + 1_000, "{model}");
+            assert!(input_tokens(&two) > input_tokens(&one), "{model}");
+            assert!(hold_input_tokens(&one) > input_tokens(&one), "{model}");
+            assert!(
+                hold_input_tokens(&two) >= hold_input_tokens(&one) + 4_000,
+                "{model}"
+            );
+        }
+        // A 1280x800 screenshot on gpt-4o-mini is 2833 + 6 * 5667 = 36,835 tokens.
+        assert!(hold_input_tokens(&with_images("gpt-4o-mini", 1)) >= 36_835);
+        // Claude: 1280 * 800 / 750 = 1,366 tokens.
+        assert!(hold_input_tokens(&with_images("claude-haiku-5-5", 1)) >= 1_366);
+        assert_eq!(image_tokens(&none, true), 0);
     }
 
     #[test]

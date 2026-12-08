@@ -48,6 +48,28 @@ impl Usage {
     }
 }
 
+/// Whether a model takes pictures, and which kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageSupport {
+    /// A text only model.
+    None,
+    /// Inline pictures (base64) only.
+    Inline,
+    /// Inline pictures and https addresses that the provider fetches itself.
+    InlineAndUrl,
+}
+
+impl ImageSupport {
+    /// Can this model serve a request that has these pictures?
+    pub fn serves(self, has_inline: bool, has_url: bool) -> bool {
+        match self {
+            ImageSupport::None => !has_inline && !has_url,
+            ImageSupport::Inline => !has_url,
+            ImageSupport::InlineAndUrl => true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
     User,
@@ -108,14 +130,79 @@ pub struct ToolResult {
     pub content: String,
 }
 
+/// Where the bytes of an image are. The router never downloads a picture: a `Url` goes to the
+/// provider as it is, and the provider fetches it.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ImageSource {
+    /// An inline picture: its MIME type (checked against the allow list) and the base64 text.
+    Data { mime: String, base64: String },
+    /// A public `https` address that passed the router's checks.
+    Url(String),
+}
+
+/// An image of a user message. `at` is the byte offset into the message `text` where the picture
+/// sits, so a text, a picture and the next text keep their order for every provider.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Image {
+    pub at: usize,
+    pub source: ImageSource,
+    /// OpenAI `detail` (`low`, `high`, `auto`). Only OpenAI and Azure act on it.
+    pub detail: Option<String>,
+}
+
+impl fmt::Debug for Image {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Never the picture itself, nor its address: a signed URL is a credential.
+        let kind = match &self.source {
+            ImageSource::Data { mime, .. } => mime.as_str(),
+            ImageSource::Url(_) => "url",
+        };
+        f.debug_struct("Image")
+            .field("kind", &kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One piece of a message in the order the client sent it.
+pub enum Segment<'a> {
+    Text(&'a str),
+    Image(&'a Image),
+}
+
 /// One message. A user message may carry tool results (they come first, then the text), an
 /// assistant message may carry the tool calls it made.
 #[derive(Clone)]
 pub struct NormMessage {
     pub role: Role,
     pub text: String,
+    /// Pictures of a user message, in order of `at`.
+    pub images: Vec<Image>,
     pub tool_calls: Vec<ToolCall>,
     pub tool_results: Vec<ToolResult>,
+}
+
+impl NormMessage {
+    /// The text and the pictures in the order of the request. A text piece is never empty.
+    pub fn segments(&self) -> Vec<Segment<'_>> {
+        let mut out = Vec::with_capacity(self.images.len() * 2 + 1);
+        let mut from = 0;
+        for img in &self.images {
+            let at = img.at.min(self.text.len());
+            if at > from
+                && let Some(piece) = self.text.get(from..at)
+            {
+                out.push(Segment::Text(piece));
+                from = at;
+            }
+            out.push(Segment::Image(img));
+        }
+        if let Some(rest) = self.text.get(from..)
+            && !rest.is_empty()
+        {
+            out.push(Segment::Text(rest));
+        }
+        out
+    }
 }
 
 impl NormMessage {
@@ -123,6 +210,7 @@ impl NormMessage {
         Self {
             role,
             text: text.into(),
+            images: Vec::new(),
             tool_calls: Vec::new(),
             tool_results: Vec::new(),
         }
@@ -195,6 +283,28 @@ impl ResponseFormat {
                 "Answer with one valid JSON value that follows this JSON schema, and nothing else: no prose, no code fence.\nSchema: {schema}"
             ),
         }
+    }
+}
+
+impl NormalizedRequest {
+    /// All pictures of the request.
+    pub fn images(&self) -> impl Iterator<Item = &Image> {
+        self.messages.iter().flat_map(|m| m.images.iter())
+    }
+
+    /// `(has inline pictures, has https pictures)`.
+    pub fn image_kinds(&self) -> (bool, bool) {
+        self.images()
+            .fold((false, false), |(d, u), i| match i.source {
+                ImageSource::Data { .. } => (true, u),
+                ImageSource::Url(_) => (d, true),
+            })
+    }
+
+    /// Whether `provider` can serve this request's pictures as `model`.
+    pub fn served_by(&self, provider: &dyn Provider, model: &str) -> bool {
+        let (inline, url) = self.image_kinds();
+        provider.images(model).serves(inline, url)
     }
 }
 
@@ -318,6 +428,10 @@ pub trait Provider: Send + Sync {
     fn id(&self) -> &'static str;
     /// Whether this provider serves the model name.
     fn supports(&self, model: &str) -> bool;
+    /// What this provider can do with pictures when it serves `model`.
+    fn images(&self, _model: &str) -> ImageSupport {
+        ImageSupport::None
+    }
     async fn chat(
         &self,
         req: &NormalizedRequest,

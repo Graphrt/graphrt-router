@@ -13,9 +13,9 @@ use serde_json::{Value, json};
 use super::sse::SseDecoder;
 use super::stream::{ToolIndexer, error_for_status, retry_after, spawn_stream, transport_error};
 use super::{
-    Credentials, EventStream, FinishReason, NormMessage, NormalizedRequest, NormalizedResponse,
-    Provider, ProviderError, ResponseFormat, Role, StreamEvent, ToolCall, ToolCallDelta,
-    ToolChoice, Usage,
+    Credentials, EventStream, FinishReason, ImageSource, ImageSupport, NormMessage,
+    NormalizedRequest, NormalizedResponse, Provider, ProviderError, ResponseFormat, Role, Segment,
+    StreamEvent, ToolCall, ToolCallDelta, ToolChoice, Usage,
 };
 
 pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
@@ -153,7 +153,7 @@ fn content_json(m: &NormMessage) -> Value {
         Role::User => "user",
         Role::Assistant => "model",
     };
-    if m.tool_calls.is_empty() && m.tool_results.is_empty() {
+    if m.tool_calls.is_empty() && m.tool_results.is_empty() && m.images.is_empty() {
         return json!({ "role": role, "parts": [{ "text": m.text }] });
     }
     let mut parts: Vec<Value> = Vec::new();
@@ -162,8 +162,20 @@ fn content_json(m: &NormMessage) -> Value {
             "functionResponse": { "name": r.name, "response": response_object(&r.content) }
         }));
     }
-    if !m.text.is_empty() {
-        parts.push(json!({ "text": m.text }));
+    for seg in m.segments() {
+        match seg {
+            Segment::Text(t) => parts.push(json!({ "text": t })),
+            Segment::Image(i) => match &i.source {
+                ImageSource::Data { mime, base64 } => {
+                    parts.push(json!({ "inlineData": { "mimeType": mime, "data": base64 } }));
+                }
+                // The router only sends pictures inline to Gemini (see `images`), so this is not
+                // reached; if it ever is, the address goes as a file reference.
+                ImageSource::Url(u) => {
+                    parts.push(json!({ "fileData": { "mimeType": "image/jpeg", "fileUri": u } }));
+                }
+            },
+        }
     }
     for c in &m.tool_calls {
         let args: Value = serde_json::from_str(&c.arguments).unwrap_or_else(|_| json!({}));
@@ -386,6 +398,19 @@ impl Provider for GeminiProvider {
 
     fn supports(&self, model: &str) -> bool {
         model.starts_with("gemini-")
+    }
+
+    fn images(&self, model: &str) -> ImageSupport {
+        // Inline pictures only: the Gemini API documents public https addresses, but they fail
+        // in practice for some models (403, 429), and the router does not download pictures.
+        let text_only = model.contains("embedding")
+            || model == "gemini-pro"
+            || model.starts_with("gemini-1.0-pro") && !model.contains("vision");
+        if text_only {
+            ImageSupport::None
+        } else {
+            ImageSupport::Inline
+        }
     }
 
     async fn chat(

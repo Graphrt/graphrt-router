@@ -20,6 +20,10 @@ pub enum ConfigError {
 pub struct Limits {
     /// Largest request body, in bytes.
     pub max_body_bytes: usize,
+    /// Most pictures one request may carry.
+    pub max_images: usize,
+    /// Largest picture, in bytes after base64 decoding. 5 MB is the limit of Anthropic.
+    pub max_image_bytes: usize,
     /// `max_tokens` used when the client sends none.
     pub default_max_tokens: u64,
     /// Largest `max_tokens` a request may ask for.
@@ -62,7 +66,10 @@ impl std::fmt::Debug for ConfirmConfig {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_body_bytes: 2 * 1024 * 1024,
+            // Room for a few base64 screenshots (a picture is 4/3 of its size in the body).
+            max_body_bytes: 16 * 1024 * 1024,
+            max_images: 16,
+            max_image_bytes: 5 * 1024 * 1024,
             default_max_tokens: 4096,
             max_output_tokens: 32_000,
             max_stream_secs: 600,
@@ -366,6 +373,8 @@ impl Config {
         let d = Limits::default();
         let limits = Limits {
             max_body_bytes: number(&get, "ROUTER_MAX_BODY_BYTES", d.max_body_bytes)?,
+            max_images: number(&get, "ROUTER_MAX_IMAGES", d.max_images)?,
+            max_image_bytes: number(&get, "ROUTER_MAX_IMAGE_BYTES", d.max_image_bytes)?,
             default_max_tokens: number(&get, "ROUTER_DEFAULT_MAX_TOKENS", d.default_max_tokens)?,
             max_output_tokens: number(&get, "ROUTER_MAX_OUTPUT_TOKENS", d.max_output_tokens)?,
             max_stream_secs: number(&get, "ROUTER_MAX_STREAM_SECS", d.max_stream_secs)?,

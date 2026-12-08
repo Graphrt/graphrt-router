@@ -89,6 +89,9 @@ is checked every `ROUTER_ROUTING_RELOAD_SECS` (30; 0 = never) and picked up with
 - `models` is the table of **provider** prices, integer micro USD per million tokens. It is used
   to refuse a model with no price, to keep the tiers in price order and for the cost ceiling. It
   never charges anybody: billing prices every commit from its own price book.
+- `models.<name>.vision` (optional `true`/`false`) says whether the model reads pictures. Left out, the
+  provider adapter decides from the model name. A request with pictures routes only to models that read
+  them ([images.md](images.md)).
 - `tiers.*.models` are in order of preference; the first one is the tier's model and prices the
   tier. Later ones are backups for when its provider is down ([fallback.md](fallback.md)). Keep
   them at about the same price: the user pays the tier's price whoever answers.

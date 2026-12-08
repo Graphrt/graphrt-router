@@ -100,7 +100,8 @@ off (never use it on a public address).
 | `ANTHROPIC_WORKSPACE_ID` | none | Sent as `anthropic-workspace-id` on calls made with the router's own key. A key that is not tied to one workspace needs it (Anthropic answers 400 without). Not sent with a key the caller brings |
 | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | |
 | `ROUTER_ENABLE_MOCK` | off | Serve `mock-*` models |
-| `ROUTER_MAX_BODY_BYTES` | 2 MiB | Largest request body |
+| `ROUTER_MAX_BODY_BYTES` | 16 MiB | Largest request body (room for base64 pictures) |
+| `ROUTER_MAX_IMAGES`, `ROUTER_MAX_IMAGE_BYTES` | 16, 5 MiB | Most pictures per request, largest picture after decoding. See [docs/images.md](docs/images.md) |
 | `ROUTER_DEFAULT_MAX_TOKENS` | 4096 | Used when the request has no `max_tokens` |
 | `ROUTER_MAX_OUTPUT_TOKENS` | 32000 | Larger `max_tokens` is a 400 |
 | `ROUTER_MAX_STREAM_SECS` | 600 | A stream running longer is cut |

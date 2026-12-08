@@ -11,8 +11,9 @@ use serde_json::{Value, json};
 use super::sse::SseDecoder;
 use super::stream::{ToolIndexer, spawn_stream};
 use super::{
-    Credentials, EventStream, FinishReason, NormMessage, NormalizedRequest, NormalizedResponse,
-    Provider, ProviderError, Role, StreamEvent, ToolCall, ToolCallDelta, ToolChoice, Usage,
+    Credentials, EventStream, FinishReason, Image, ImageSource, ImageSupport, NormMessage,
+    NormalizedRequest, NormalizedResponse, Provider, ProviderError, Role, Segment, StreamEvent,
+    ToolCall, ToolCallDelta, ToolChoice, Usage,
 };
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -149,6 +150,20 @@ fn tool_id(id: &str) -> String {
         .collect()
 }
 
+/// A picture as an Anthropic content block (inline base64, or an address Anthropic fetches).
+fn image_block(i: &Image) -> Value {
+    let source = match &i.source {
+        ImageSource::Data { mime, base64 } => {
+            json!({ "type": "base64", "media_type": mime, "data": base64 })
+        }
+        ImageSource::Url(u) => json!({ "type": "url", "url": u }),
+    };
+    json!({ "type": "image", "source": source })
+}
+
+/// Bytes a picture counts for when the prompt cache minimum is estimated: about 1600 tokens.
+const IMAGE_BYTES_ESTIMATE: usize = 4_800;
+
 fn ephemeral() -> Value {
     json!({ "type": "ephemeral" })
 }
@@ -156,7 +171,7 @@ fn ephemeral() -> Value {
 /// `cache` puts a breakpoint after the last block of the message. A message with no block
 /// (empty text) cannot carry one: Anthropic refuses `cache_control` on an empty text block.
 fn message_json(m: &NormMessage, cache: bool) -> Value {
-    let plain = m.tool_calls.is_empty() && m.tool_results.is_empty();
+    let plain = m.tool_calls.is_empty() && m.tool_results.is_empty() && m.images.is_empty();
     if plain && !cache {
         return json!({ "role": m.role.as_str(), "content": m.text });
     }
@@ -169,8 +184,11 @@ fn message_json(m: &NormMessage, cache: bool) -> Value {
             "content": r.content,
         }));
     }
-    if !m.text.is_empty() {
-        blocks.push(json!({ "type": "text", "text": m.text }));
+    for seg in m.segments() {
+        match seg {
+            Segment::Text(t) => blocks.push(json!({ "type": "text", "text": t })),
+            Segment::Image(i) => blocks.push(image_block(i)),
+        }
     }
     for c in &m.tool_calls {
         // The arguments were checked to be a JSON object when the request came in.
@@ -285,6 +303,7 @@ fn breakpoints(req: &NormalizedRequest, policy: CachePolicy) -> Breakpoints {
 /// Bytes a message adds to the prompt, roughly.
 fn message_bytes(m: &NormMessage) -> usize {
     m.text.len()
+        + m.images.len() * IMAGE_BYTES_ESTIMATE
         + m.tool_calls
             .iter()
             .map(|c| c.name.len() + c.arguments.len())
@@ -552,6 +571,16 @@ impl Provider for AnthropicProvider {
 
     fn supports(&self, model: &str) -> bool {
         model.starts_with("claude-")
+    }
+
+    fn images(&self, model: &str) -> ImageSupport {
+        // Every Claude 3 and later model reads pictures; Claude 1, 2 and Instant do not.
+        let old = ["claude-1", "claude-2", "claude-instant"];
+        if old.iter().any(|p| model.starts_with(p)) {
+            ImageSupport::None
+        } else {
+            ImageSupport::InlineAndUrl
+        }
     }
 
     async fn chat(

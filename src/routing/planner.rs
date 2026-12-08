@@ -96,6 +96,19 @@ impl Planner {
         max_output_tokens: u64,
         key: Option<&str>,
     ) -> Result<RoutePlan, NoModel> {
+        self.plan_for(ctx, max_output_tokens, key, None).await
+    }
+
+    /// [`Planner::plan`] for a request with pictures: `serves` says whether a model can take
+    /// them, and only such models are chosen. A tier with none is skipped for the nearest one
+    /// that has one (up first), so a request with a screenshot never goes to a text only model.
+    pub async fn plan_for(
+        &self,
+        ctx: &RouteContext,
+        max_output_tokens: u64,
+        key: Option<&str>,
+        serves: Option<&(dyn Fn(&str) -> bool + Sync)>,
+    ) -> Result<RoutePlan, NoModel> {
         let cfg = self.store.current();
         let remembered = key.and_then(|k| self.remembered(k));
         let (mut score, scored_by, fallback_reason) = match &self.hosted {
@@ -135,10 +148,11 @@ impl Planner {
         }
 
         let mut tier = remembered.unwrap_or_else(|| score.weights.best());
+        tier = nearest_serving(&cfg, tier, serves).ok_or(NoModel(tier))?;
         let mut raised = false;
         if scored_by == "jev"
             && score.confidence < cfg.jev.confidence_floor
-            && let Some(up) = tier.up()
+            && let Some(up) = tier.up().and_then(|u| nearest_up(&cfg, u, serves))
         {
             tier = up;
             raised = true;
@@ -147,7 +161,9 @@ impl Planner {
         let mut capped = false;
         if let Some(ceiling) = cfg.max_request_cost_usd_micro {
             while let Some(down) = tier.down() {
-                if worst_case(&cfg, tier, ctx.input_tokens, max_output_tokens)? <= ceiling {
+                if worst_case(&cfg, tier, ctx.input_tokens, max_output_tokens, serves)? <= ceiling
+                    || cfg.serving(down, serves).is_empty()
+                {
                     break;
                 }
                 tier = down;
@@ -158,12 +174,13 @@ impl Planner {
         let escalate_to = if cfg.escalation.enabled && !capped {
             match tier.up() {
                 Some(up)
-                    if cfg.max_request_cost_usd_micro.is_none_or(|ceiling| {
-                        worst_case(&cfg, up, ctx.input_tokens, max_output_tokens)
-                            .is_ok_and(|c| c <= ceiling)
-                    }) =>
+                    if !cfg.serving(up, serves).is_empty()
+                        && cfg.max_request_cost_usd_micro.is_none_or(|ceiling| {
+                            worst_case(&cfg, up, ctx.input_tokens, max_output_tokens, serves)
+                                .is_ok_and(|c| c <= ceiling)
+                        }) =>
                 {
-                    Some(target(&cfg, up)?)
+                    Some(target(&cfg, up, serves)?)
                 }
                 _ => None,
             }
@@ -175,7 +192,7 @@ impl Planner {
             self.remember(k, tier);
         }
         Ok(RoutePlan {
-            target: target(&cfg, tier)?,
+            target: target(&cfg, tier, serves)?,
             escalate_to,
             scored_by,
             fallback_reason,
@@ -215,17 +232,64 @@ impl Planner {
     }
 }
 
-fn target(cfg: &RoutingConfig, tier: Tier) -> Result<Target, NoModel> {
-    let (name, _) = cfg.primary(tier).ok_or(NoModel(tier))?;
-    Ok(Target {
-        tier,
-        model: name.to_owned(),
-        fallbacks: cfg.tiers.get(tier).models.iter().skip(1).cloned().collect(),
+/// The tier itself when it has a model that serves the request, else the nearest tier that
+/// has one, up before down.
+fn nearest_serving(
+    cfg: &RoutingConfig,
+    tier: Tier,
+    serves: Option<&(dyn Fn(&str) -> bool + Sync)>,
+) -> Option<Tier> {
+    if !cfg.serving(tier, serves).is_empty() {
+        return Some(tier);
+    }
+    nearest_up(cfg, tier, serves).or_else(|| {
+        let mut t = tier;
+        while let Some(down) = t.down() {
+            if !cfg.serving(down, serves).is_empty() {
+                return Some(down);
+            }
+            t = down;
+        }
+        None
     })
 }
 
-fn worst_case(cfg: &RoutingConfig, tier: Tier, input: u64, output: u64) -> Result<u64, NoModel> {
-    let (_, m) = cfg.primary(tier).ok_or(NoModel(tier))?;
+fn nearest_up(
+    cfg: &RoutingConfig,
+    mut tier: Tier,
+    serves: Option<&(dyn Fn(&str) -> bool + Sync)>,
+) -> Option<Tier> {
+    loop {
+        if !cfg.serving(tier, serves).is_empty() {
+            return Some(tier);
+        }
+        tier = tier.up()?;
+    }
+}
+
+fn target(
+    cfg: &RoutingConfig,
+    tier: Tier,
+    serves: Option<&(dyn Fn(&str) -> bool + Sync)>,
+) -> Result<Target, NoModel> {
+    let models = cfg.serving(tier, serves);
+    let (first, rest) = models.split_first().ok_or(NoModel(tier))?;
+    Ok(Target {
+        tier,
+        model: first.0.to_owned(),
+        fallbacks: rest.iter().map(|(n, _)| (*n).to_owned()).collect(),
+    })
+}
+
+fn worst_case(
+    cfg: &RoutingConfig,
+    tier: Tier,
+    input: u64,
+    output: u64,
+    serves: Option<&(dyn Fn(&str) -> bool + Sync)>,
+) -> Result<u64, NoModel> {
+    let models = cfg.serving(tier, serves);
+    let (_, m) = models.first().ok_or(NoModel(tier))?;
     Ok(m.cost_usd_micro(input, output))
 }
 
