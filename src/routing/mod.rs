@@ -22,7 +22,7 @@ pub mod rules;
 
 pub use config::{RoutingConfig, RoutingStore};
 pub use jev::{JevScorer, JevSettings};
-pub use planner::{Planner, RoutePlan};
+pub use planner::{PlanOptions, Planner, RoutePlan};
 pub use rules::RuleScorer;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]

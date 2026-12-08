@@ -45,6 +45,8 @@ pub struct RouteInfo {
     pub fallback_hops: usize,
     /// Why the providers before the one that answered were passed over, comma separated.
     pub passed_over: Option<String>,
+    /// What tier stickiness did: `new`, `held`, `promoted` or `pinned`.
+    pub sticky: Option<&'static str>,
 }
 
 pub struct RequestLog<'a> {
@@ -99,6 +101,7 @@ impl RequestLog<'_> {
             score_confidence = self.route.map(|r| r.confidence),
             fallback_hops = self.route.map(|r| r.fallback_hops),
             passed_over = self.route.and_then(|r| r.passed_over.as_deref()),
+            sticky = self.route.and_then(|r| r.sticky),
             "request done"
         );
     }

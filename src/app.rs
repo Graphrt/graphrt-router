@@ -51,6 +51,7 @@ use crate::routing::check::simple_check;
 use crate::routing::config::valid_hint;
 use crate::routing::jev::MAX_EXCERPT_CHARS;
 use crate::routing::planner::{RoutePlan, Target};
+use crate::routing::{PlanOptions, Tier};
 use crate::routing::{Planner, RouteContext};
 use crate::shutdown::Drain;
 
@@ -63,8 +64,23 @@ pub const HEADER_PROVIDER_KEY: &str = "x-graphrt-provider-key";
 pub const HEADER_BALANCE: &str = "x-graphrt-balance";
 /// What kind of step this is (`extract`, `summarize`, `analyze`...). Only used to route.
 pub const HEADER_TASK: &str = "x-graphrt-task";
+/// A client that knows what kind of work it sends can name the tier (`lite`, `standard`, `pro`).
+/// The scorer is not asked then.
+pub const HEADER_PIN_TIER: &str = "x-graphrt-pin-tier";
+/// Names the conversation for tier stickiness. Without it the router derives one.
+pub const HEADER_SESSION: &str = "x-graphrt-session";
 /// The tier that served a routed request.
 pub const HEADER_TIER: &str = "x-graphrt-tier";
+/// The model that really answered (it can differ from the tier's first model after a fallback).
+pub const HEADER_SERVED_MODEL: &str = "x-graphrt-served-model";
+pub const HEADER_SERVED_PROVIDER: &str = "x-graphrt-served-provider";
+/// The model the request is priced as: the first model of the tier it was stamped with.
+pub const HEADER_PRICED_MODEL: &str = "x-graphrt-priced-model";
+/// `true` when a backup answered instead of the first model of the tier.
+pub const HEADER_FALLBACK: &str = "x-graphrt-fallback";
+/// Why the models before the one that answered were passed over, e.g.
+/// `claude-sonnet-5-5:unavailable/timeout`, comma separated.
+pub const HEADER_FALLBACK_REASON: &str = "x-graphrt-fallback-reason";
 /// Present and `true` when a failed first answer was redone one tier up.
 pub const HEADER_ESCALATED: &str = "x-graphrt-escalated";
 const MAX_ID_LEN: usize = 128;
@@ -845,6 +861,62 @@ struct Ctx {
     include_usage: bool,
     started: Instant,
     route: Option<RouteInfo>,
+    /// Who answered a routed request and what was passed over, for headers and the body.
+    served: Option<ServedFacts>,
+}
+
+/// What a client may be told about how a routed request was served.
+#[derive(Debug, Clone)]
+struct ServedFacts {
+    tier: &'static str,
+    priced_model: String,
+    served_model: String,
+    served_provider: &'static str,
+    skipped: Vec<fallback::Skipped>,
+    escalated: bool,
+}
+
+impl ServedFacts {
+    fn is_fallback(&self) -> bool {
+        !self.skipped.is_empty() && self.served_model != self.priced_model
+    }
+
+    /// `model:reason` or `model:reason/detail`, comma separated.
+    fn reason_text(&self) -> String {
+        self.skipped
+            .iter()
+            .map(|k| {
+                if k.detail.is_empty() {
+                    format!("{}:{}", k.model, k.reason)
+                } else {
+                    format!("{}:{}/{}", k.model, k.reason, k.detail)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    fn json(&self) -> serde_json::Value {
+        json!({
+            "tier": self.tier,
+            "served_model": self.served_model,
+            "served_provider": self.served_provider,
+            "priced_model": self.priced_model,
+            "fallback": self.is_fallback(),
+            "fallback_reason": self.is_fallback().then(|| self.reason_text()),
+            "escalated": self.escalated,
+        })
+    }
+
+    fn set_headers(&self, res: &mut Response) {
+        set_header(res, HEADER_SERVED_MODEL, &self.served_model);
+        set_header(res, HEADER_SERVED_PROVIDER, self.served_provider);
+        set_header(res, HEADER_PRICED_MODEL, &self.priced_model);
+        if self.is_fallback() {
+            set_header(res, HEADER_FALLBACK, "true");
+            set_header(res, HEADER_FALLBACK_REASON, &self.reason_text());
+        }
+    }
 }
 
 impl Ctx {
@@ -874,12 +946,21 @@ impl Ctx {
 }
 
 /// Log and header facts about who answered.
-fn note_served(ctx: &mut Ctx, served: &Served) {
+fn note_served(ctx: &mut Ctx, served: &Served, priced_model: &str) {
     ctx.provider_id = served.provider;
     ctx.model.clone_from(&served.model);
     if let Some(info) = ctx.route.as_mut() {
         info.fallback_hops = served.index;
-        info.passed_over = (!served.passed_over.is_empty()).then(|| served.passed_over.join(","));
+        let facts = ServedFacts {
+            tier: info.tier,
+            priced_model: priced_model.to_owned(),
+            served_model: served.model.clone(),
+            served_provider: served.provider,
+            skipped: served.skipped.clone(),
+            escalated: false,
+        };
+        info.passed_over = (!served.skipped.is_empty()).then(|| facts.reason_text());
+        ctx.served = Some(facts);
     }
 }
 
@@ -900,6 +981,45 @@ fn task_hint(headers: &HeaderMap) -> Option<String> {
     header_str(headers, HEADER_TASK)
         .map(str::to_ascii_lowercase)
         .filter(|h| valid_hint(h))
+}
+
+/// Identifies the conversation of a routed request, for tier stickiness: the caller's own
+/// `x-graphrt-session` if it sent one, else the system prompt and first user message, which
+/// stay the same while a conversation grows, plus the task hint. Scoped to the wallet owner and hashed, so no
+/// prompt text is kept and nobody can land in another caller's conversation.
+fn session_key(
+    headers: &HeaderMap,
+    norm: &NormalizedRequest,
+    principal: Option<&Principal>,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(
+        principal
+            .map_or("anonymous", |p| p.owner_ref.as_str())
+            .as_bytes(),
+    );
+    h.update([0]);
+    match header_str(headers, HEADER_SESSION).filter(|v| valid_id(v)) {
+        Some(id) => {
+            h.update(b"header");
+            h.update(id.as_bytes());
+        }
+        None => {
+            let first = norm
+                .messages
+                .iter()
+                .find(|m| m.role == Role::User && !m.text.is_empty())?;
+            h.update(b"derived");
+            // A different kind of work (the task hint) is a different conversation.
+            h.update(task_hint(headers).unwrap_or_default().as_bytes());
+            h.update([0]);
+            h.update(norm.system.as_deref().unwrap_or_default().as_bytes());
+            h.update([0]);
+            h.update(first.text.as_bytes());
+        }
+    }
+    Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// What the scorer may see of a request. The prompt text in it is cut to its first
@@ -939,6 +1059,7 @@ fn route_info(plan: &RoutePlan) -> RouteInfo {
         confidence: plan.confidence,
         fallback_hops: 0,
         passed_over: None,
+        sticky: plan.sticky,
     }
 }
 
@@ -1306,6 +1427,7 @@ async fn chat_completions(
         include_usage,
         started,
         route: None,
+        served: None,
     };
 
     if planner.is_some() && own_key {
@@ -1352,12 +1474,20 @@ async fn chat_completions(
                     .resolve(m)
                     .is_some_and(|p| norm.served_by(&*p, m))
             };
+            let session = session_key(&headers, &norm, principal.as_ref());
+            let pin = header_str(&headers, HEADER_PIN_TIER)
+                .map(str::to_ascii_lowercase)
+                .and_then(|t| Tier::ALL.into_iter().find(|x| x.as_str() == t));
             let mut plan = planner
-                .plan_for(
+                .plan_with(
                     &rc,
                     norm.max_tokens,
-                    client_key,
                     has_images.then_some(&serves as &(dyn Fn(&str) -> bool + Sync)),
+                    PlanOptions {
+                        key: client_key,
+                        session: session.as_deref(),
+                        pin,
+                    },
                 )
                 .await
                 .map_err(|_| {
@@ -1886,14 +2016,16 @@ async fn execute(
     let rid = ctx.request_id.clone();
     let mut served_tier = ctx.route.as_ref().map(|r| r.tier);
     let mut escalated = false;
+    let mut served_facts: Option<ServedFacts> = None;
     let health = job.health.as_deref();
     let mut response = if stream {
         match fallback::chat_stream(&chain, &norm, &creds, health, &job.fallback).await {
             Ok((events, served)) => {
-                note_served(&mut ctx, &served);
+                note_served(&mut ctx, &served, &primary.model);
                 if let Some(s) = &mut settler {
                     s.note_served(&served);
                 }
+                served_facts.clone_from(&ctx.served);
                 stream_response(
                     events,
                     norm,
@@ -1922,7 +2054,7 @@ async fn execute(
                     }
                     None => None,
                 };
-                note_served(&mut ctx, &served);
+                note_served(&mut ctx, &served, &primary.model);
                 let (mut resp, mut usage, mut estimated, mut settlement) =
                     (first, usage, estimated, settlement);
 
@@ -1941,12 +2073,16 @@ async fn execute(
                     settlement = redone.settlement;
                     escalated = true;
                     served_tier = Some(target.tier.as_str());
-                    note_served(&mut ctx, &redone.served);
+                    note_served(&mut ctx, &redone.served, &target.model);
+                    if let Some(f) = ctx.served.as_mut() {
+                        f.escalated = true;
+                    }
                     if let Some(info) = ctx.route.as_mut() {
                         info.escalation = Some(failure.code());
                     }
                 }
 
+                served_facts.clone_from(&ctx.served);
                 ctx.log("ok", None, usage, estimated);
                 if let Some(report) = &job.report {
                     report.send(&ctx, served_tier, usage, "ok", estimated);
@@ -1982,6 +2118,7 @@ async fn execute(
                         finish_reason: resp.finish.as_openai(),
                     }],
                     usage: UsageBody::from(&usage),
+                    x_graphrt: ctx.served.as_ref().map(ServedFacts::json),
                 };
                 let mut res = Json(body).into_response();
                 if let Some(available) = settlement.and_then(|s| s.available_micro) {
@@ -2002,6 +2139,9 @@ async fn execute(
     }
     if let Some(tier) = served_tier {
         set_header(&mut response, HEADER_TIER, tier);
+    }
+    if let Some(facts) = &served_facts {
+        facts.set_headers(&mut response);
     }
     if escalated {
         set_header(&mut response, HEADER_ESCALATED, "true");
@@ -2353,9 +2493,18 @@ fn stream_response(
                         usage: Some(UsageBody::from(&charge)),
                         x_graphrt: None,
                     };
-                    if let Some(avail) = settlement.and_then(|s| s.available_micro) {
-                        u.x_graphrt =
-                            Some(json!({ "balance_micro": avail, "request_id": ctx.request_id }));
+                    let mut extra = ctx
+                        .served
+                        .as_ref()
+                        .map_or_else(|| json!({}), ServedFacts::json);
+                    if let Some(avail) = settlement.and_then(|s| s.available_micro)
+                        && let Some(obj) = extra.as_object_mut()
+                    {
+                        obj.insert("balance_micro".into(), json!(avail));
+                        obj.insert("request_id".into(), json!(ctx.request_id));
+                    }
+                    if extra.as_object().is_some_and(|o| !o.is_empty()) {
+                        u.x_graphrt = Some(extra);
                     }
                     let _ = tx.send(Ok(sse_data(&u))).await;
                 }

@@ -67,8 +67,22 @@ pub struct Served {
     pub index: usize,
     /// Why each provider before this one was passed over.
     pub passed_over: Vec<&'static str>,
+    /// The same, with the model and provider that were passed over and the finer cause
+    /// (`timeout`, `upstream`, `stream`, `connection`...), for the response and the log.
+    pub skipped: Vec<Skipped>,
     /// The breaker of the provider that answered, when breakers are in use.
     pub breaker: Option<Arc<CircuitBreaker>>,
+}
+
+/// One candidate that did not answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    pub model: String,
+    pub provider: &'static str,
+    /// Coarse cause: `unavailable`, `rate_limited`, `circuit_open`...
+    pub reason: &'static str,
+    /// Finer cause when the provider error carries one, else empty.
+    pub detail: &'static str,
 }
 
 impl Served {
@@ -128,8 +142,18 @@ fn rank(err: &ProviderError) -> u8 {
     }
 }
 
+fn detail(err: &ProviderError) -> &'static str {
+    match err {
+        ProviderError::Unavailable(d) => d,
+        _ => "",
+    }
+}
+
 fn retryable(err: &ProviderError) -> bool {
     match err {
+        // A timeout is not retried on the same provider: the retry would wait just as long
+        // again (30 s for a first token) before the next provider gets its turn.
+        ProviderError::Unavailable("timeout") => false,
         ProviderError::Unavailable(_) => true,
         // A long Retry-After is the provider asking for time we do not have.
         ProviderError::RateLimited { retry_after_secs } => retry_after_secs.is_none_or(|s| s <= 1),
@@ -172,6 +196,7 @@ where
 {
     let mut worst: Option<ProviderError> = None;
     let mut passed_over: Vec<&'static str> = Vec::new();
+    let mut skipped: Vec<Skipped> = Vec::new();
     let mut provider_failed = false;
 
     for (index, cand) in candidates.iter().enumerate() {
@@ -181,6 +206,12 @@ where
             let permit = match breaker.as_ref().map(CircuitBreaker::try_acquire) {
                 Some(Err(denied)) => {
                     passed_over.push("circuit_open");
+                    skipped.push(Skipped {
+                        model: cand.model.clone(),
+                        provider: cand.provider.id(),
+                        reason: "circuit_open",
+                        detail: "",
+                    });
                     let err = ProviderError::CircuitOpen {
                         retry_after_secs: denied.retry_after.as_secs().max(1),
                     };
@@ -204,6 +235,7 @@ where
                             model: cand.model.clone(),
                             index,
                             passed_over,
+                            skipped,
                             breaker,
                         },
                     ));
@@ -227,6 +259,7 @@ where
                     }
                     let retry = !retried && retryable(&err);
                     let why = reason(&err);
+                    let why_detail = detail(&err);
                     // Kept now, so that if the retry is turned away by the breaker the client
                     // still hears what really went wrong.
                     if worst.as_ref().is_none_or(|w| rank(&err) > rank(w)) {
@@ -238,6 +271,12 @@ where
                         continue;
                     }
                     passed_over.push(why);
+                    skipped.push(Skipped {
+                        model: cand.model.clone(),
+                        provider: cand.provider.id(),
+                        reason: why,
+                        detail: why_detail,
+                    });
                     break;
                 }
             }
@@ -421,6 +460,25 @@ mod tests {
         assert_eq!(served.passed_over, vec!["unavailable"]);
         assert_eq!(r.a.calls(), 2, "tried, retried once");
         assert_eq!(r.b.calls(), 1);
+        assert_eq!(
+            served.skipped,
+            vec![Skipped {
+                model: "a-main".into(),
+                provider: "a",
+                reason: "unavailable",
+                detail: "upstream",
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_timeout_is_not_retried_on_the_same_provider() {
+        let r = rig();
+        r.a.set_down(Some(MockFailure::Timeout));
+        let (_, served) = ask(&r).await.expect("answered");
+        assert_eq!(served.provider, "b");
+        assert_eq!(r.a.calls(), 1, "a retry would wait as long again");
+        assert_eq!(served.skipped[0].detail, "timeout");
     }
 
     #[tokio::test]

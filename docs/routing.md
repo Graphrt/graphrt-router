@@ -22,6 +22,44 @@ The answer carries `x-graphrt-tier`. The log line carries `tier`, `scored_by`, `
 (why Jev did not answer), `tier_raised`, `cost_capped`, `escalation`, `routing_version` and
 `scorer_input_tokens`. No prompt text.
 
+## Keeping the tier steady in one conversation
+
+Jev answers per request, and two requests of the same kind of work can get different weights
+(round 16: `pro, standard, pro, standard, standard` for one builder session). So the router keeps
+the tier of a conversation:
+
+- The conversation is named by `x-graphrt-session` if the client sends one, else derived: the
+  wallet owner, the task hint, the system prompt and the first user message, hashed (no prompt text
+  is kept). A conversation that grows keeps its first user message, so it keeps its key.
+- The first request is scored as usual and its tier is remembered for `stickiness.ttl_secs`
+  (1800 by default, renewed by every request).
+- The next requests are still scored, but the tier only moves **up**, and only when Jev gives the
+  higher tier at least `stickiness.promote_weight` (0.8) with confidence at or above
+  `jev.confidence_floor`. A lean, or a lower answer, changes nothing. If Jev fails, the remembered
+  tier stays.
+- The log line carries `sticky`: `new`, `held`, `promoted` or `pinned`.
+- Off with `"stickiness": {"enabled": false}`. Not used without Jev: the rules already give the
+  same tier for the same hint.
+
+A client that knows its kind of work sends `x-graphrt-pin-tier: lite|standard|pro`. The scorer is
+not asked, the cost ceiling and the pictures check still apply, and the pin is not remembered.
+This is the surest way to a stable tier (and price): a builder that writes documents can pin
+`standard` for all its calls.
+
+## What the answer says about how it was served
+
+Every routed answer has headers, and the JSON body (or the usage chunk of a stream) has
+`x_graphrt` with the same facts:
+
+| Header | `x_graphrt` field | Meaning |
+|---|---|---|
+| `x-graphrt-tier` | `tier` | the tier the request was stamped with |
+| `x-graphrt-served-model` / `-provider` | `served_model`, `served_provider` | who really answered |
+| `x-graphrt-priced-model` | `priced_model` | the model the request is priced as (first model of the tier) |
+| `x-graphrt-fallback: true` | `fallback` | a backup answered |
+| `x-graphrt-fallback-reason` | `fallback_reason` | `model:reason[/detail]`, comma separated, e.g. `claude-sonnet-5-5:unavailable/timeout` |
+| `x-graphrt-escalated: true` | `escalated` | redone one tier up |
+
 ## Leaning Jev's weights for a task hint
 
 `jev.hint_bias` maps a task hint (`x-graphrt-task`) to a number per tier, between -1 and 1, **added**

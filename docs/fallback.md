@@ -40,6 +40,11 @@ again is added). A `4xx` that is the caller's doing (bad input) is the answer, i
 elsewhere, unless a provider has already failed (then it may be that backup's own objection and
 the next one is tried). If nobody answers the client gets the error of the first failure.
 
+A timeout is **not** retried on the same provider (the retry would wait as long again, 30 s
+for a first token, before the next provider got its turn); 5xx and short 429 still are. The
+response says what happened: see "What the answer says" in `routing.md`, and the log `passed_over`
+now reads `model:reason/detail`.
+
 A normal call gets `ROUTER_ATTEMPT_TIMEOUT_SECS` (120). Past it the call counts as a timeout, so
 a provider that accepts the connection and then says nothing does not hold the request for
 minutes. A very long answer (tens of thousands of tokens) can need more: raise it.
@@ -49,6 +54,11 @@ than `ROUTER_FIRST_TOKEN_TIMEOUT_SECS` (30) before that goes to the next provide
 having reached the client. After the first token the stream stays with its provider: if it
 breaks, the client gets the terminal error event and what was delivered is charged. Another
 model is never joined into the middle of a sentence.
+
+**Gemini 3 thinking.** `maxOutputTokens` counts the model's thoughts. A Gemini 3 request with an
+output limit under 16,384 tokens is sent with `thinkingLevel: low` unless the caller set
+`reasoning_effort` (`none`, `minimal`, `low` -> low; `medium`; `high`). Without it a request with
+`max_tokens` 8192 spent 7,866 tokens thinking, answered 322 and took a minute and a half.
 
 ## What the user pays
 

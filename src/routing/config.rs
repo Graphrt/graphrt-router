@@ -51,6 +51,9 @@ pub struct RoutingConfig {
     pub jev: JevPolicy,
     #[serde(default)]
     pub escalation: EscalationConfig,
+    /// Keeps the tier of one conversation steady, see [`StickinessConfig`].
+    #[serde(default)]
+    pub stickiness: StickinessConfig,
     /// The numbers billing sells at, only to check that a backup model cannot cost more than
     /// the tier sells for.
     #[serde(default)]
@@ -241,6 +244,31 @@ impl Default for EscalationConfig {
     }
 }
 
+/// Requests of one conversation (same caller, same system prompt and first user message, or the
+/// same `x-graphrt-session`) keep the tier of their first decision for `ttl_secs` after the last
+/// one. The scorer is still asked, but the tier only goes **up**, and only when the scorer is
+/// clearly (`promote_weight`) and confidently (`jev.confidence_floor`) for the higher tier. A
+/// request that looks a little harder or easier than the one before no longer changes tier, so
+/// the same kind of work is priced and served the same way.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct StickinessConfig {
+    pub enabled: bool,
+    pub ttl_secs: u64,
+    /// The weight the scorer must give a higher tier before the conversation moves up to it.
+    pub promote_weight: f64,
+}
+
+impl Default for StickinessConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            ttl_secs: 1_800,
+            promote_weight: 0.8,
+        }
+    }
+}
+
 impl RoutingConfig {
     pub fn parse(text: &str) -> Result<Self, RoutingConfigError> {
         let mut cfg: RoutingConfig = serde_json::from_str(text)
@@ -397,6 +425,12 @@ impl RoutingConfig {
         }
         if !(0.0..=1.0).contains(&self.jev.confidence_floor) {
             issues.push("jev.confidence_floor must be between 0 and 1".into());
+        }
+        if !(0.0..=1.0).contains(&self.stickiness.promote_weight) {
+            issues.push("stickiness.promote_weight must be between 0 and 1".into());
+        }
+        if self.stickiness.ttl_secs == 0 || self.stickiness.ttl_secs > 86_400 {
+            issues.push("stickiness.ttl_secs must be between 1 and 86400".into());
         }
         if self.max_request_cost_usd_micro == Some(0) {
             issues.push("max_request_cost_usd_micro must be above zero".into());
