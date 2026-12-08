@@ -341,7 +341,7 @@ async fn a_commit_that_never_works_leaves_the_hold_to_expire_and_the_answer_stil
 }
 
 #[tokio::test]
-async fn retrying_a_request_with_the_same_idempotency_key_charges_once() {
+async fn a_fixed_client_idempotency_key_never_gets_a_free_answer() {
     let r = rig().await;
     let headers = [
         ("x-graphrt-user", "alice"),
@@ -353,22 +353,68 @@ async fn retrying_a_request_with_the_same_idempotency_key_charges_once() {
     r.mock.push(reply(10, 5));
     let second = send(&r.router, post(&body, &headers)).await;
     assert_eq!((first.status.as_u16(), second.status.as_u16()), (200, 200));
-    assert_eq!(
-        r.billing.balance("user", "alice"),
-        BALANCE - CHARGE,
-        "billing replays the first charge"
-    );
-    assert_eq!(r.billing.holds().len(), 1);
+    // Each request has a hold and a charge of its own: nothing is replayed for free.
+    assert_eq!(r.billing.balance("user", "alice"), BALANCE - 2 * CHARGE);
+    assert_eq!(r.billing.holds().len(), 2);
     let keys: Vec<_> = r.billing.calls().into_iter().map(|c| c.key).collect();
-    assert_eq!(
-        keys,
-        [
-            "hold:client-retry-1",
-            "commit:client-retry-1",
-            "hold:client-retry-1",
-            "commit:client-retry-1"
-        ]
+    assert_eq!(keys.len(), 4);
+    assert!(
+        keys.iter().all(|k| !k.contains("client-retry-1")),
+        "the client key is not a billing key: {keys:?}"
     );
+    assert_ne!(keys[0], keys[2], "a new hold key per request");
+    assert_ne!(
+        first.headers["x-request-id"], second.headers["x-request-id"],
+        "the request id is made by the router"
+    );
+}
+
+#[tokio::test]
+async fn a_spent_hold_is_refused_before_the_provider_is_called() {
+    use graphrt_router::meter::{
+        CommitRequest, Meter, MeterError, OwnerKind, Principal, ReserveRequest,
+    };
+    // Billing answers 409 hold_not_open when a hold key comes back after the hold was used
+    // (the fake behaves like billing). The meter reports a closed hold, which the router
+    // turns into a refusal before any provider is called.
+    let billing = FakeBilling::start().await;
+    billing.set_balance("user", "alice", BALANCE);
+    let meter = BillingMeter::new(settings(&billing.url, SERVICE_TOKEN)).expect("client builds");
+    let req = ReserveRequest {
+        principal: Principal {
+            kind: OwnerKind::User,
+            owner_ref: "alice".into(),
+            actor: "alice".into(),
+        },
+        request_id: "fixed-id".into(),
+        run_id: None,
+        provider: "mock".into(),
+        model: "mock-small".into(),
+        input_tokens: 10,
+        max_output_tokens: 100,
+    };
+    let reservation = meter.reserve(&req).await.expect("first reserve");
+    // Still open: a lost answer can be asked for again.
+    assert!(meter.reserve(&req).await.is_ok());
+    meter
+        .commit(
+            &reservation,
+            &CommitRequest {
+                provider: "mock".into(),
+                model: "mock-small".into(),
+                usage: usage(10, 5),
+                route_tier: None,
+                auxiliary: Vec::new(),
+                served_by: None,
+                outcome: "ok",
+                usage_estimated: false,
+            },
+        )
+        .await
+        .expect("commit");
+    let replay = meter.reserve(&req).await;
+    assert!(matches!(replay, Err(MeterError::HoldClosed)), "{replay:?}");
+    assert_eq!(billing.holds().len(), 1);
 }
 
 // --- expiry ------------------------------------------------------------------------

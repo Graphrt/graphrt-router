@@ -501,8 +501,17 @@ async fn create_hold(
 
 fn hold_logic(s: &mut State_, key: &str, body: &Value) -> (u16, Value) {
     let scoped = format!("hold:{key}");
-    if let Some(r) = s.replies.get(&scoped) {
-        return r.clone();
+    if let Some(r) = s.replies.get(&scoped).cloned() {
+        // Like billing: a replay only returns a hold that is still open.
+        let still_open = r.1["hold_id"]
+            .as_str()
+            .and_then(|id| s.holds.get(id))
+            .is_some_and(|h| h.status == HoldStatus::Open);
+        return if still_open {
+            r
+        } else {
+            err(409, "hold_not_open", json!({}))
+        };
     }
     let kind = body["owner_kind"].as_str().unwrap_or("");
     let owner = body["owner_ref"].as_str().unwrap_or("");

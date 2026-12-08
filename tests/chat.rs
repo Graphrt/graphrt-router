@@ -287,6 +287,7 @@ async fn team_request_reserves_on_the_team_wallet_and_commits_provider_usage() {
     .await;
     assert_eq!(r.status, 200, "{}", r.body);
     let events = meter.events();
+    let mut sent_request_id = String::new();
     match &events[0] {
         Event::Reserve {
             owner_kind,
@@ -301,7 +302,12 @@ async fn team_request_reserves_on_the_team_wallet_and_commits_provider_usage() {
                 (*owner_kind, owner_ref.as_str(), actor.as_str()),
                 ("team", "ws_acme", "acct-9")
             );
-            assert_eq!(request_id, "client-key-1");
+            assert!(request_id.starts_with("req_"), "{request_id}");
+            assert_ne!(
+                request_id, "client-key-1",
+                "the client key is never the request id"
+            );
+            sent_request_id.clone_from(request_id);
             assert_eq!(model, "mock-small");
             assert_eq!(*max_output_tokens, 77);
             assert!(*input_tokens > 0);
@@ -325,7 +331,7 @@ async fn team_request_reserves_on_the_team_wallet_and_commits_provider_usage() {
     assert_eq!(events.len(), 2);
     // Balance after the charge, in micro credits.
     assert_eq!(r.headers["x-graphrt-balance"], "98000000");
-    assert_eq!(r.headers["x-request-id"], "client-key-1");
+    assert_eq!(r.headers["x-request-id"], sent_request_id.as_str());
 }
 
 #[tokio::test]

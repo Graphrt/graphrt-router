@@ -822,8 +822,9 @@ async fn a_retry_with_the_same_key_keeps_the_first_tier_even_if_jev_changes_its_
         1,
         "jev is not asked again for the same key"
     );
-    // Billing saw the same hold twice and charged it once.
-    assert_eq!(b.billing.holds().len(), 1);
+    // The tier is remembered, the billing key is not: the retry is a new request with its own
+    // hold, and it pays for its own answer.
+    assert_eq!(b.billing.holds().len(), 2);
 
     // Another key, or none, is decided afresh.
     let mut other = hint("extract").to_vec();

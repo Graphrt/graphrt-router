@@ -377,6 +377,8 @@ fn reserve_refusal(status: StatusCode, body: &Value) -> MeterError {
         },
         (StatusCode::UNPROCESSABLE_ENTITY, "model_not_priced") => MeterError::ModelNotPriced,
         (StatusCode::FORBIDDEN, "wallet_frozen") => MeterError::WalletFrozen,
+        // The hold of this request id was already used: nothing may run on it.
+        (StatusCode::CONFLICT, "hold_not_open") => MeterError::HoldClosed,
         (_, code) => MeterError::Rejected(format!("{} {code}", status.as_u16())),
     }
 }
