@@ -26,6 +26,7 @@ use super::{
     Credentials, EventStream, NormalizedRequest, NormalizedResponse, Provider, ProviderError,
     StreamEvent,
 };
+use crate::estimate;
 
 /// One place a request can go: a model and the provider that serves it.
 #[derive(Clone)]
@@ -56,6 +57,22 @@ impl Default for FallbackSettings {
             attempt_timeout: Duration::from_secs(120),
         }
     }
+}
+
+/// Input tokens that a first token comes in `first_token_timeout` for. Past this a prompt is
+/// read (prefilled) for longer before the first word, so the wait grows with it.
+const FIRST_TOKEN_FREE_INPUT: u64 = 16_000;
+/// Another second of wait for this many input tokens past the free part.
+const FIRST_TOKEN_TOKENS_PER_SECOND: u64 = 2_000;
+/// The wait never grows past this many times the base.
+const FIRST_TOKEN_MAX_FACTOR: u32 = 2;
+
+/// How long a stream may stay silent before its first token: the base, plus a second per 2,000
+/// input tokens above 16,000, at most twice the base. A 50,000 token prompt gets 47 s of the
+/// 30 s base instead of failing over at 30 s while the provider is still reading it.
+pub fn first_token_budget(base: Duration, input_tokens: u64) -> Duration {
+    let extra = input_tokens.saturating_sub(FIRST_TOKEN_FREE_INPUT) / FIRST_TOKEN_TOKENS_PER_SECOND;
+    (base + Duration::from_secs(extra)).min(base * FIRST_TOKEN_MAX_FACTOR)
 }
 
 /// Who answered, and what happened to the ones before.
@@ -142,6 +159,13 @@ fn rank(err: &ProviderError) -> u8 {
     }
 }
 
+fn status_of(err: &ProviderError) -> Option<u16> {
+    match err {
+        ProviderError::Rejected { status, .. } => Some(*status),
+        _ => None,
+    }
+}
+
 fn detail(err: &ProviderError) -> &'static str {
     match err {
         ProviderError::Unavailable(d) => d,
@@ -153,7 +177,7 @@ fn retryable(err: &ProviderError) -> bool {
     match err {
         // A timeout is not retried on the same provider: the retry would wait just as long
         // again (30 s for a first token) before the next provider gets its turn.
-        ProviderError::Unavailable("timeout") => false,
+        ProviderError::Unavailable(d) if d.ends_with("timeout") => false,
         ProviderError::Unavailable(_) => true,
         // A long Retry-After is the provider asking for time we do not have.
         ProviderError::RateLimited { retry_after_secs } => retry_after_secs.is_none_or(|s| s <= 1),
@@ -188,6 +212,7 @@ async fn run<T, F, Fut>(
     candidates: &[Candidate],
     health: Option<&Health>,
     settings: &FallbackSettings,
+    input_tokens: u64,
     attempt: F,
 ) -> Result<(T, Served), ProviderError>
 where
@@ -223,6 +248,7 @@ where
                 Some(Ok(p)) => Some(p),
                 None => None,
             };
+            let started = std::time::Instant::now();
             match attempt(index).await {
                 Ok(value) => {
                     if let Some(p) = permit {
@@ -260,6 +286,23 @@ where
                     let retry = !retried && retryable(&err);
                     let why = reason(&err);
                     let why_detail = detail(&err);
+                    // What a person on call needs to tell a slow provider from a dead one:
+                    // who, which cause, how long the call lasted, how big the input was. No
+                    // prompt text, and the provider's own message is not logged here.
+                    tracing::warn!(
+                        target: "graphrt_router::fallback",
+                        provider = cand.provider.id(),
+                        model = %cand.model,
+                        reason = why,
+                        detail = why_detail,
+                        elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                        retried,
+                        input_tokens,
+                        first_token_timeout_secs = first_token_budget(settings.first_token_timeout, input_tokens).as_secs(),
+                        attempt_timeout_secs = settings.attempt_timeout.as_secs(),
+                        status = status_of(&err),
+                        "provider did not answer"
+                    );
                     // Kept now, so that if the retry is turned away by the breaker the client
                     // still hears what really went wrong.
                     if worst.as_ref().is_none_or(|w| rank(&err) > rank(w)) {
@@ -293,18 +336,24 @@ pub async fn chat(
     health: Option<&Health>,
     settings: &FallbackSettings,
 ) -> Result<(NormalizedResponse, Served), ProviderError> {
-    run(candidates, health, settings, |i| async move {
-        let c = &candidates[i];
-        tokio::time::timeout(
-            settings.attempt_timeout,
-            c.provider.chat(
-                &request_for(norm, &c.model),
-                c.creds.as_ref().unwrap_or(creds),
-            ),
-        )
-        .await
-        .unwrap_or(Err(ProviderError::Unavailable("timeout")))
-    })
+    run(
+        candidates,
+        health,
+        settings,
+        estimate::input_tokens(norm),
+        |i| async move {
+            let c = &candidates[i];
+            tokio::time::timeout(
+                settings.attempt_timeout,
+                c.provider.chat(
+                    &request_for(norm, &c.model),
+                    c.creds.as_ref().unwrap_or(creds),
+                ),
+            )
+            .await
+            .unwrap_or(Err(ProviderError::Unavailable("attempt_timeout")))
+        },
+    )
     .await
 }
 
@@ -317,17 +366,25 @@ pub async fn chat_stream(
     health: Option<&Health>,
     settings: &FallbackSettings,
 ) -> Result<(EventStream, Served), ProviderError> {
-    run(candidates, health, settings, |i| async move {
-        let c = &candidates[i];
-        let stream = c
-            .provider
-            .chat_stream(
-                &request_for(norm, &c.model),
-                c.creds.as_ref().unwrap_or(creds),
-            )
-            .await?;
-        prime(stream, settings.first_token_timeout).await
-    })
+    run(
+        candidates,
+        health,
+        settings,
+        estimate::input_tokens(norm),
+        |i| async move {
+            let c = &candidates[i];
+            let stream = c
+                .provider
+                .chat_stream(
+                    &request_for(norm, &c.model),
+                    c.creds.as_ref().unwrap_or(creds),
+                )
+                .await?;
+            let budget =
+                first_token_budget(settings.first_token_timeout, estimate::input_tokens(norm));
+            prime(stream, budget).await
+        },
+    )
     .await
 }
 
@@ -339,7 +396,7 @@ async fn prime(mut stream: EventStream, timeout: Duration) -> Result<EventStream
     loop {
         let next = tokio::time::timeout_at(deadline, stream.next())
             .await
-            .map_err(|_| ProviderError::Unavailable("timeout"))?;
+            .map_err(|_| ProviderError::Unavailable("first_token_timeout"))?;
         match next {
             None => return Err(ProviderError::Unavailable("stream")),
             Some(Err(e)) => return Err(e),
@@ -468,6 +525,21 @@ mod tests {
                 reason: "unavailable",
                 detail: "upstream",
             }]
+        );
+    }
+
+    #[test]
+    fn a_big_prompt_gets_more_time_for_its_first_token_but_not_without_limit() {
+        let base = Duration::from_secs(30);
+        assert_eq!(first_token_budget(base, 0), base);
+        assert_eq!(first_token_budget(base, 16_000), base);
+        assert_eq!(first_token_budget(base, 28_000), Duration::from_secs(36));
+        assert_eq!(first_token_budget(base, 51_000), Duration::from_secs(47));
+        assert_eq!(first_token_budget(base, 1_000_000), Duration::from_secs(60));
+        // A short test timeout stays short.
+        assert_eq!(
+            first_token_budget(Duration::from_millis(300), 100),
+            Duration::from_millis(300)
         );
     }
 
@@ -738,6 +810,8 @@ mod tests {
         let (_, served) = ask(&r).await.expect("answered");
         assert_eq!(served.provider, "b");
         assert_eq!(served.passed_over, vec!["unavailable"]);
+        assert_eq!(served.skipped[0].detail, "attempt_timeout");
+        assert_eq!(r.a.calls(), 1, "a timeout is not retried");
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
@@ -758,6 +832,7 @@ mod tests {
                 .await
                 .expect("b streams");
         assert_eq!(served.provider, "b");
+        assert_eq!(served.skipped[0].detail, "first_token_timeout");
         assert!(started.elapsed() < Duration::from_secs(2));
         drop(stream);
     }

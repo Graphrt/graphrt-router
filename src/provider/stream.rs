@@ -39,6 +39,12 @@ pub(super) fn error_for_status(
     retry_after_secs: Option<u64>,
     message: String,
 ) -> ProviderError {
+    tracing::warn!(
+        target: "graphrt_router::provider",
+        status = status.as_u16(),
+        retry_after_secs,
+        "provider answered with an error"
+    );
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ProviderError::Auth,
         StatusCode::TOO_MANY_REQUESTS => ProviderError::RateLimited { retry_after_secs },

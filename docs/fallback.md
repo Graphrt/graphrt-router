@@ -45,6 +45,16 @@ for a first token, before the next provider got its turn); 5xx and short 429 sti
 response says what happened: see "What the answer says" in `routing.md`, and the log `passed_over`
 now reads `model:reason/detail`.
 
+Every provider that does not answer leaves one `WARN` line (`provider did not answer`, target
+`graphrt_router::fallback`) with `provider`, `model`, `reason`, `detail` (`upstream`, `connection`,
+`stream`, `billing`, `first_token_timeout`, `attempt_timeout`, `timeout`), `elapsed_ms`, `retried`,
+`input_tokens` and the timeouts in force. The provider's side adds a line with the HTTP `status`,
+`error_type` and `provider_request_id` (Anthropic's `request-id`, to ask them about a call). No
+prompt text and no provider message is logged.
+
+The wait for a first token is `ROUTER_FIRST_TOKEN_TIMEOUT_SECS` plus one second per 2,000 input
+tokens above 16,000, at most twice the base (a 50,000 token prompt waits 47 s of 30 s).
+
 A normal call gets `ROUTER_ATTEMPT_TIMEOUT_SECS` (120). Past it the call counts as a timeout, so
 a provider that accepts the connection and then says nothing does not hold the request for
 minutes. A very long answer (tens of thousands of tokens) can need more: raise it.
