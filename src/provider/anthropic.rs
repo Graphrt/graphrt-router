@@ -12,7 +12,7 @@ use super::sse::SseDecoder;
 use super::stream::{ToolIndexer, spawn_stream};
 use super::{
     Credentials, EventStream, FinishReason, NormMessage, NormalizedRequest, NormalizedResponse,
-    Provider, ProviderError, StreamEvent, ToolCall, ToolCallDelta, ToolChoice, Usage,
+    Provider, ProviderError, Role, StreamEvent, ToolCall, ToolCallDelta, ToolChoice, Usage,
 };
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -247,23 +247,25 @@ fn breakpoints(req: &NormalizedRequest, policy: CachePolicy) -> Breakpoints {
                 .collect(),
         }
     } else if policy.auto {
-        // The client set none: mark the tool definitions and the system prompt, the part of the
-        // prompt that repeats on every call. The prefix order is tools, system, messages, so a
-        // mark on the last tool caches the tools and one on the system caches both.
-        let tools = estimate_tokens(req.tools.iter().map(tool_bytes).sum());
-        let system = estimate_tokens(blocks.iter().map(|b| b.len()).sum());
+        // The client set none. Mark what repeats on every call. The prefix order is tools, system,
+        // messages, so a mark on the last tool caches the tools, one on the system caches both,
+        // and one on a message caches everything up to it.
+        let tool_bytes: usize = req.tools.iter().map(tool_bytes).sum();
+        let system_bytes: usize = blocks.iter().map(|b| b.len()).sum();
+        let tools = estimate_tokens(tool_bytes);
+        let prefix = tool_bytes.saturating_add(system_bytes);
         Breakpoints {
             tools: if tools >= policy.min_tokens && !req.tools.is_empty() {
                 vec![req.tools.len() - 1]
             } else {
                 Vec::new()
             },
-            system: if tools.saturating_add(system) >= policy.min_tokens && !blocks.is_empty() {
+            system: if estimate_tokens(prefix) >= policy.min_tokens && !blocks.is_empty() {
                 vec![blocks.len() - 1]
             } else {
                 Vec::new()
             },
-            messages: Vec::new(),
+            messages: conversation_breakpoints(req, prefix, policy),
         }
     } else {
         Breakpoints::default()
@@ -278,6 +280,50 @@ fn breakpoints(req: &NormalizedRequest, policy: CachePolicy) -> Breakpoints {
         excess -= drop;
     }
     found
+}
+
+/// Bytes a message adds to the prompt, roughly.
+fn message_bytes(m: &NormMessage) -> usize {
+    m.text.len()
+        + m.tool_calls
+            .iter()
+            .map(|c| c.name.len() + c.arguments.len())
+            .sum::<usize>()
+        + m.tool_results
+            .iter()
+            .map(|r| r.content.len())
+            .sum::<usize>()
+}
+
+/// Breakpoints in the conversation of a request that has none from the client. A conversation
+/// that goes on (at least user, assistant, user) is sent again with more at the end on the next
+/// call, so the last message is marked: that call writes the cache of everything before and
+/// including it, and the next one reads it. The user message of the turn before (two places
+/// back, the roles alternate) is marked too. That is where the last call put its mark, so the
+/// next call reads the cache exactly there and does not depend on Anthropic looking back for
+/// it over the blocks added since. A prefix shorter than `policy.min_tokens` is not marked.
+///
+/// The marks never change a byte of the prompt: `cache_control` is not part of what is cached,
+/// and every other byte of a message is a function of that message alone (no timestamps, ids
+/// or reordering), so the messages of one call are the start of the next call.
+fn conversation_breakpoints(
+    req: &NormalizedRequest,
+    prefix_bytes: usize,
+    policy: CachePolicy,
+) -> Vec<usize> {
+    let n = req.messages.len();
+    if n < 3 || req.messages[n - 1].role != Role::User {
+        return Vec::new();
+    }
+    let mut total = prefix_bytes;
+    let mut marks = Vec::new();
+    for (i, m) in req.messages.iter().enumerate() {
+        total = total.saturating_add(message_bytes(m));
+        if (i == n - 1 || i == n - 3) && estimate_tokens(total) >= policy.min_tokens {
+            marks.push(i);
+        }
+    }
+    marks
 }
 
 /// The system prompt: a plain string, or blocks when a breakpoint falls inside it. Each block

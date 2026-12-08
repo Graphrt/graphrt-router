@@ -21,7 +21,12 @@ the router keeps the last four in prefix order (tools, system, messages). Other 
 (after the last tool) and on the system prompt (after its last message), when that prefix is
 at least `ROUTER_ANTHROPIC_CACHE_MIN_TOKENS` (default 4096, the highest cache minimum of the
 Claude models; shorter prefixes are not cached by Anthropic anyway) in estimated tokens (bytes / 3,
-which leans high). The conversation itself is not marked. `ROUTER_ANTHROPIC_AUTO_CACHE=0`
+which leans high). A conversation that goes on (at least user, assistant, user, which includes a tool loop) also gets a
+rolling mark on its last message and on the user message of the turn before. The call writes the
+cache up to its last message and the next call reads it, exactly where the last call put its second
+mark. Together with tools and system that is at most 4 breakpoints. Nothing but `cache_control`
+differs between two calls of a conversation (no timestamps or ids are added, JSON keys come out in
+one fixed order), so each call starts with the bytes of the one before. `ROUTER_ANTHROPIC_AUTO_CACHE=0`
 turns this off. The first call of a prefix pays the cache write (1.25 x input) on it, every call
 within 5 minutes after that pays the cache read (0.1 x input).
 
