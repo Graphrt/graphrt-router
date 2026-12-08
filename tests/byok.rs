@@ -715,3 +715,22 @@ async fn a_workspace_id_is_refused_for_other_providers_and_when_it_is_not_plain(
     }
     assert!(r.billing.byok_keys_of("acct_alice").is_empty());
 }
+
+#[tokio::test]
+async fn a_billing_without_the_byok_calls_leaves_every_account_in_credit_mode() {
+    // The fake answers 404 to an unknown path, as an older billing does.
+    let r = rig().await;
+    r.billing.hide_byok();
+    let res = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        "bob",
+        &[],
+        Some(hi("claude-haiku-5-5")),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.text);
+    assert_eq!(sent_keys(&r), [ROUTER_KEY]);
+    assert!(hold_calls(&r) >= 1);
+}

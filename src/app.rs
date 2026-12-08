@@ -1414,7 +1414,12 @@ async fn hosted_byok(
         .await
     {
         Ok(res) if res.mode == ByokMode::Byok => Ok(Some(res)),
-        Ok(_) | Err(crate::meter::ConsoleError::NotConfigured) => Ok(None),
+        // A billing that has no BYOK (not configured, or an older version without the call, 404)
+        // means every account is in credit mode, so a deploy of the router before billing is safe.
+        Ok(_)
+        | Err(crate::meter::ConsoleError::NotConfigured | crate::meter::ConsoleError::NotFound) => {
+            Ok(None)
+        }
         Err(err) => Err(crate::console::console_error(&err)),
     }
 }

@@ -101,6 +101,7 @@ struct State_ {
     can_pay_route: bool,
     /// What `POST /v1/service/byok/usage` was sent, once per idempotency key.
     byok_usage: Vec<(String, Value)>,
+    byok_hidden: bool,
 }
 
 /// provider, label, api key, endpoint, workspace id
@@ -314,6 +315,11 @@ impl FakeBilling {
             status,
             apply_first,
         });
+    }
+
+    /// Behave like a billing from before BYOK: the resolve call is unknown (404).
+    pub fn hide_byok(&self) {
+        self.inner.lock().unwrap().byok_hidden = true;
     }
 
     /// What the route fee would be and whether the wallet can pay it.
@@ -1090,6 +1096,9 @@ async fn byok_resolve(
         return respond(err(401, "unauthorized", json!({})));
     }
     let mut s = st.lock().unwrap();
+    if s.byok_hidden {
+        return (StatusCode::NOT_FOUND, ()).into_response();
+    }
     s.calls.push(Call {
         path: "/v1/service/byok/resolve".into(),
         key: String::new(),
