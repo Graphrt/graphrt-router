@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 
 use axum::Json;
 use axum::Router;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use serde_json::{Value, json};
 
 pub const SERVICE_TOKEN: &str = "billing-service-token";
@@ -89,6 +89,21 @@ struct State_ {
     /// owner ref -> (status, expires_at)
     trials: HashMap<String, (String, Option<String>)>,
     low_balance: HashMap<String, bool>,
+    keys: Vec<FakeKey>,
+    usage_rows: Vec<Value>,
+    verify_calls: u32,
+    /// What the trial claim saw: bearer token, idempotency key, client address, body.
+    claims: Vec<(String, String, Option<String>, Value)>,
+    claim_answer: Option<(u16, Value)>,
+}
+
+#[derive(Debug, Clone)]
+struct FakeKey {
+    id: String,
+    account: String,
+    label: String,
+    secret: String,
+    revoked: bool,
 }
 
 #[derive(Clone)]
@@ -107,6 +122,11 @@ impl FakeBilling {
             .route("/v1/holds/{id}/release", post(release))
             .route("/v1/service/topups", post(create_topup))
             .route("/v1/service/topups/{id}", get(read_topup))
+            .route("/v1/service/keys", post(create_key).get(list_keys))
+            .route("/v1/service/keys/verify", post(verify_key))
+            .route("/v1/service/keys/{id}", delete(revoke_key))
+            .route("/v1/service/usage", get(usage))
+            .route("/v1/trial/claim", post(claim_trial))
             .with_state(inner.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -218,6 +238,25 @@ impl FakeBilling {
             .collect();
         v.sort_by(|a, b| a.0.cmp(&b.0));
         v.into_iter().map(|(_, h)| h).collect()
+    }
+
+    /// Usage rows `GET /v1/service/usage` returns, newest first (each has an `id`).
+    pub fn set_usage(&self, rows: Vec<Value>) {
+        self.inner.lock().unwrap().usage_rows = rows;
+    }
+
+    /// How many times the router asked billing whether a key is good.
+    pub fn verify_calls(&self) -> u32 {
+        self.inner.lock().unwrap().verify_calls
+    }
+
+    pub fn claims(&self) -> Vec<(String, String, Option<String>, Value)> {
+        self.inner.lock().unwrap().claims.clone()
+    }
+
+    /// The next trial claim gets this answer instead of the default 200.
+    pub fn set_claim_answer(&self, status: u16, body: Value) {
+        self.inner.lock().unwrap().claim_answer = Some((status, body));
     }
 
     pub fn calls(&self) -> Vec<Call> {
@@ -674,5 +713,168 @@ async fn read_topup(
     match s.topups.get(&id) {
         Some(t) => respond((200, topup_view(t))),
         None => respond(err(404, "topup_not_found", json!({}))),
+    }
+}
+
+// ---------------------------------------------------------------- console calls
+
+fn service_ok(headers: &HeaderMap) -> bool {
+    headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|b| b == format!("Bearer {SERVICE_TOKEN}"))
+}
+
+fn key_view(k: &FakeKey) -> Value {
+    json!({
+        "id": k.id,
+        "account_id": k.account,
+        "label": k.label,
+        "prefix": k.secret.chars().take(12).collect::<String>(),
+        "created_at": "2026-12-08T00:00:00Z",
+        "revoked_at": if k.revoked { json!("2026-12-08T01:00:00Z") } else { Value::Null },
+    })
+}
+
+async fn create_key(
+    State(st): State<Arc<Mutex<State_>>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !service_ok(&headers) {
+        return respond(err(401, "unauthorized", json!({})));
+    }
+    let mut s = st.lock().unwrap();
+    s.next_id += 1;
+    let key = FakeKey {
+        id: format!("00000000-0000-4000-8000-{:012}", s.next_id),
+        account: body["account_id"].as_str().unwrap_or("").to_owned(),
+        label: body["label"].as_str().unwrap_or("").to_owned(),
+        secret: format!("grt_{:064x}", s.next_id),
+        revoked: false,
+    };
+    let mut view = key_view(&key);
+    view["key"] = json!(key.secret);
+    s.keys.push(key);
+    respond((201, view))
+}
+
+async fn list_keys(
+    State(st): State<Arc<Mutex<State_>>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if !service_ok(&headers) {
+        return respond(err(401, "unauthorized", json!({})));
+    }
+    let s = st.lock().unwrap();
+    let account = q.get("account_id").cloned().unwrap_or_default();
+    let keys: Vec<Value> = s
+        .keys
+        .iter()
+        .rev()
+        .filter(|k| k.account == account)
+        .map(key_view)
+        .collect();
+    respond((200, json!({ "keys": keys })))
+}
+
+async fn verify_key(
+    State(st): State<Arc<Mutex<State_>>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !service_ok(&headers) {
+        return respond(err(401, "unauthorized", json!({})));
+    }
+    let mut s = st.lock().unwrap();
+    s.verify_calls += 1;
+    let presented = body["key"].as_str().unwrap_or("");
+    match s.keys.iter().find(|k| !k.revoked && k.secret == presented) {
+        Some(k) => respond((200, json!({ "account_id": k.account, "key_id": k.id }))),
+        None => respond(err(404, "invalid_key", json!({}))),
+    }
+}
+
+async fn revoke_key(
+    State(st): State<Arc<Mutex<State_>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if !service_ok(&headers) {
+        return respond(err(401, "unauthorized", json!({})));
+    }
+    let mut s = st.lock().unwrap();
+    let account = q.get("account_id").cloned().unwrap_or_default();
+    match s
+        .keys
+        .iter_mut()
+        .find(|k| k.id == id && k.account == account)
+    {
+        Some(k) => {
+            k.revoked = true;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        None => respond(err(404, "key_not_found", json!({}))),
+    }
+}
+
+async fn usage(
+    State(st): State<Arc<Mutex<State_>>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if !service_ok(&headers) {
+        return respond(err(401, "unauthorized", json!({})));
+    }
+    let s = st.lock().unwrap();
+    let before = q
+        .get("before")
+        .and_then(|b| b.parse::<i64>().ok())
+        .unwrap_or(i64::MAX);
+    let limit = q
+        .get("limit")
+        .and_then(|l| l.parse::<usize>().ok())
+        .unwrap_or(50);
+    let rows: Vec<Value> = s
+        .usage_rows
+        .iter()
+        .filter(|r| r["id"].as_i64().unwrap_or(0) < before)
+        .take(limit)
+        .cloned()
+        .collect();
+    let next = if rows.len() >= limit {
+        rows.last().map(|r| r["id"].clone())
+    } else {
+        None
+    };
+    respond((200, json!({ "usage": rows, "next_before": next })))
+}
+
+async fn claim_trial(
+    State(st): State<Arc<Mutex<State_>>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let text = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+    let bearer = text("authorization")
+        .and_then(|b| b.strip_prefix("Bearer ").map(str::to_owned))
+        .unwrap_or_default();
+    let mut s = st.lock().unwrap();
+    s.claims.push((
+        bearer,
+        text("idempotency-key").unwrap_or_default(),
+        text("x-client-ip"),
+        body,
+    ));
+    match s.claim_answer.clone() {
+        Some(a) => respond(a),
+        None => respond((200, json!({ "trial": { "status": "active" } }))),
     }
 }

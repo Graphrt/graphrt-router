@@ -46,11 +46,11 @@ fn account(caller: &Caller) -> Result<&Identity, ApiError> {
     match caller {
         Caller::Account(who) => Ok(who),
         // A service token names no account, so there is nobody to credit or to audit.
-        Caller::Service => Err(ApiError::new(
+        Caller::Service | Caller::Key(_) => Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "authentication_error",
             "invalid_token",
-            "top up needs a signed in account token, not a service token",
+            "top up needs a signed in account token, not a service token or an API key",
         )),
     }
 }

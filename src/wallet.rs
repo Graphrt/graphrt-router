@@ -92,7 +92,7 @@ pub(crate) async fn wallet(
     headers: &HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let (account_id, personal_ref, team, role) = match caller {
-        Caller::Account(who) => {
+        Caller::Account(who) | Caller::Key(who) => {
             let team = account_team(who, headers)?;
             let role = match team {
                 None => None,

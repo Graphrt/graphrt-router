@@ -33,6 +33,8 @@ page where the payer picks the method. `Idempotency-Key` is required. With no bi
 gateway, the answer is 503 `payments_not_configured`. See [`docs/billing-contract.md`](docs/billing-contract.md) and
 [`docs/errors.md`](docs/errors.md).
 
+API keys (`grt_...`), usage and the trial claim for the console are in [`docs/console-api.md`](docs/console-api.md). `ROUTER_CORS_ORIGINS` lets a browser app call the API.
+
 Rate limits are token buckets in memory per process: per client address first (so junk tokens never reach
 collab), then per account, or per team for a service caller. 429 `rate_limit_exceeded` with `Retry-After`. The coarse
 per IP limit also belongs at the edge (Cloudflare). Not yet: a lower limit for trial accounts and a cap on

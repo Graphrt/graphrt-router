@@ -75,6 +75,9 @@ pub enum AuthError {
 pub enum Caller {
     Service,
     Account(Identity),
+    /// An API key (`grt_...`) of this account. It calls models and reads its wallet, and nothing
+    /// else: it cannot manage keys, top up or claim the trial.
+    Key(Identity),
 }
 
 #[async_trait]

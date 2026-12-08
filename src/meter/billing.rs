@@ -8,8 +8,9 @@ use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
 
 use super::{
-    CommitRequest, Meter, MeterError, OwnerKind, Reservation, ReserveRequest, Settlement,
-    TopupError, TopupInfo, TopupRequest, TopupWallet, TrialInfo, WalletInfo,
+    CommitRequest, ConsoleError, KeyOwner, Meter, MeterError, OwnerKind, Reservation,
+    ReserveRequest, Settlement, TopupError, TopupInfo, TopupRequest, TopupWallet, TrialClaim,
+    TrialInfo, WalletInfo,
 };
 use crate::provider::Usage;
 
@@ -171,6 +172,103 @@ impl BillingMeter {
     }
 }
 
+/// How a failed answer of the console calls reads to the caller.
+fn console_failure(x: &Exchange) -> ConsoleError {
+    let code = error_code(&x.body);
+    let message = x.body["error"]["message"].as_str().unwrap_or_default();
+    match x.status.as_u16() {
+        404 => ConsoleError::NotFound,
+        429 => ConsoleError::RateLimited {
+            retry_after_secs: x.retry_after_secs.unwrap_or(1).max(1),
+        },
+        status @ (400 | 401 | 402 | 403 | 409 | 422) => ConsoleError::Refused {
+            status,
+            code: code.to_owned(),
+            message: message.to_owned(),
+        },
+        500..=599 => ConsoleError::Unavailable,
+        status => ConsoleError::Rejected(format!("{status} {code}")),
+    }
+}
+
+impl BillingMeter {
+    /// A call of the console endpoints. `bearer` is the service token, except for the trial
+    /// claim, where billing wants the account's own token. A call that is not safe to repeat
+    /// (`retry` false) is tried once: a lost answer must not make a second key.
+    async fn console_exchange(
+        &self,
+        method: Method,
+        path: &str,
+        bearer: &str,
+        headers: &[(&str, &str)],
+        body: Option<&Value>,
+        retry: bool,
+    ) -> Result<Exchange, ConsoleError> {
+        let attempts = if retry {
+            self.settings.attempts.max(1)
+        } else {
+            1
+        };
+        let mut delay = self.settings.retry_delay;
+        for attempt in 1..=attempts {
+            let mut req = self
+                .http
+                .request(method.clone(), format!("{}{path}", self.settings.base_url))
+                .bearer_auth(bearer);
+            for (name, value) in headers {
+                req = req.header(*name, *value);
+            }
+            if let Some(body) = body {
+                req = req.json(body);
+            }
+            match req.send().await {
+                Ok(res) => {
+                    let status = res.status();
+                    let retry_after_secs = res
+                        .headers()
+                        .get(reqwest::header::RETRY_AFTER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.trim().parse().ok());
+                    let body = if status == StatusCode::NO_CONTENT {
+                        Value::Null
+                    } else {
+                        res.json().await.unwrap_or(Value::Null)
+                    };
+                    return Ok(Exchange {
+                        status,
+                        body,
+                        retry_after_secs,
+                    });
+                }
+                Err(_) if attempt < attempts => {
+                    tokio::time::sleep(delay).await;
+                    delay = delay.saturating_mul(2);
+                }
+                Err(_) => {}
+            }
+        }
+        Err(ConsoleError::Unavailable)
+    }
+
+    async fn service_json(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&Value>,
+        retry: bool,
+    ) -> Result<Value, ConsoleError> {
+        let token = self.settings.service_token.clone();
+        let x = self
+            .console_exchange(method, path, &token, &[], body, retry)
+            .await?;
+        if x.status.is_success() {
+            Ok(x.body)
+        } else {
+            Err(console_failure(&x))
+        }
+    }
+}
+
 fn topup_failure(x: &Exchange) -> TopupError {
     let code = error_code(&x.body);
     let message = x.body["error"]["message"].as_str().unwrap_or_default();
@@ -222,6 +320,22 @@ fn topup_info(v: &Value) -> Result<TopupInfo, TopupError> {
 enum Refusal {
     Refused { status: StatusCode, body: Value },
     Unavailable,
+}
+
+/// The header billing reads the client address from (`BILLING_CLIENT_IP_HEADER` there).
+const CLIENT_IP_HEADER: &str = "x-client-ip";
+
+/// Percent-encode a value for a query string or a path segment.
+fn encode(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn error_code(body: &Value) -> &str {
@@ -472,6 +586,102 @@ impl Meter for BillingMeter {
             topup_info(&x.body)
         } else {
             Err(topup_failure(&x))
+        }
+    }
+
+    async fn verify_key(&self, key: &str) -> Result<Option<KeyOwner>, ConsoleError> {
+        match self
+            .service_json(
+                Method::POST,
+                "/v1/service/keys/verify",
+                Some(&json!({ "key": key })),
+                true,
+            )
+            .await
+        {
+            Ok(v) => {
+                let text = |f: &str| v[f].as_str().map(str::to_owned);
+                match (text("account_id"), text("key_id")) {
+                    (Some(account_id), Some(key_id)) => Ok(Some(KeyOwner { account_id, key_id })),
+                    _ => Err(ConsoleError::Rejected("unreadable key owner".into())),
+                }
+            }
+            Err(ConsoleError::NotFound) => Ok(None),
+            Err(other) => Err(other),
+        }
+    }
+
+    async fn create_key(&self, account_id: &str, label: &str) -> Result<Value, ConsoleError> {
+        self.service_json(
+            Method::POST,
+            "/v1/service/keys",
+            Some(&json!({ "account_id": account_id, "label": label })),
+            false,
+        )
+        .await
+    }
+
+    async fn list_keys(&self, account_id: &str) -> Result<Value, ConsoleError> {
+        self.service_json(
+            Method::GET,
+            &format!("/v1/service/keys?account_id={}", encode(account_id)),
+            None,
+            true,
+        )
+        .await
+    }
+
+    async fn revoke_key(&self, account_id: &str, key_id: &str) -> Result<(), ConsoleError> {
+        self.service_json(
+            Method::DELETE,
+            &format!(
+                "/v1/service/keys/{}?account_id={}",
+                encode(key_id),
+                encode(account_id)
+            ),
+            None,
+            true,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn usage(
+        &self,
+        account_id: &str,
+        before: Option<i64>,
+        limit: Option<u32>,
+    ) -> Result<Value, ConsoleError> {
+        let mut path = format!("/v1/service/usage?account_id={}", encode(account_id));
+        if let Some(before) = before {
+            path.push_str(&format!("&before={before}"));
+        }
+        if let Some(limit) = limit {
+            path.push_str(&format!("&limit={limit}"));
+        }
+        self.service_json(Method::GET, &path, None, true).await
+    }
+
+    async fn claim_trial(&self, claim: &TrialClaim) -> Result<Value, ConsoleError> {
+        let mut headers = vec![("idempotency-key", claim.idempotency_key.as_str())];
+        if let Some(ip) = &claim.client_ip {
+            headers.push((CLIENT_IP_HEADER, ip.as_str()));
+        }
+        let x = self
+            .console_exchange(
+                Method::POST,
+                "/v1/trial/claim",
+                &claim.account_token,
+                &headers,
+                Some(&json!({ "device_id": claim.device_id })),
+                // The idempotency key makes a repeat safe.
+                true,
+            )
+            .await?;
+        if x.status.is_success() {
+            Ok(x.body)
+        } else {
+            Err(console_failure(&x))
         }
     }
 

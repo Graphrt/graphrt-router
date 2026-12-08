@@ -115,3 +115,26 @@ account with the sign in service. The router never holds a payment key and never
   `404 topup_not_found`, `503 payments_not_configured`.
 
 A router with no billing, or with a billing that has no top up, answers `503 payments_not_configured` itself.
+
+## API keys and usage (optional)
+
+The hosted router lets a signed in person make API keys and read what they used. Billing owns both,
+the router keeps no state. All calls carry the service token, because the router, not billing,
+confirmed the account with the sign in service.
+
+- `POST /v1/service/keys` `{account_id, label}`: `201 {id, account_id, label, prefix, created_at,
+  revoked_at, key}`. `key` is the secret (`grt_` and 64 hex characters) and is shown **once**; billing
+  keeps its SHA-256. At most 10 active keys per account (`400`).
+- `GET /v1/service/keys?account_id=`: `{keys: [...]}` without secrets, newest first, revoked ones included.
+- `DELETE /v1/service/keys/{id}?account_id=`: `204`, or `404 key_not_found` when the account has no such key.
+  Repeating it is fine.
+- `POST /v1/service/keys/verify` `{key}`: `200 {account_id, key_id}`, or `404 invalid_key` for an unknown or
+  revoked key. The router remembers an answer for 15 seconds (5 for a refusal), so a revoked key stops
+  working within 15 seconds, at once on the router that handled the revoke.
+- `GET /v1/service/usage?account_id=&before=&limit=`: `{usage: [...], next_before}` for the personal wallet,
+  newest first, `limit` 1 to 200. A row has the request id, provider, model, `route_tier`, the five token
+  counts, `charged_micro`, `collected_micro`, `outcome` and `created_at`. It never carries what the request
+  cost the operator.
+
+A router with no billing, or a billing without these calls, answers the console endpoints with
+`503 console_not_configured` and treats every `grt_` token as invalid.
