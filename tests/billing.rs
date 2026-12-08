@@ -470,6 +470,7 @@ async fn a_spent_hold_is_refused_before_the_provider_is_called() {
         model: "mock-small".into(),
         input_tokens: 10,
         max_output_tokens: 100,
+        attempt: 0,
     };
     let reservation = meter.reserve(&req).await.expect("first reserve");
     // Still open: a lost answer can be asked for again.

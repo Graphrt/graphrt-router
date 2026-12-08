@@ -421,7 +421,10 @@ impl Meter for BillingMeter {
                 obj.insert("run_id".into(), json!(run));
             }
         }
-        let key = format!("hold:{}", req.request_id);
+        let key = match req.attempt {
+            0 => format!("hold:{}", req.request_id),
+            n => format!("hold:{}:fit{n}", req.request_id),
+        };
         match self.call("/v1/holds", &key, Some(&body)).await {
             Ok(v) => {
                 let hold_id = v["hold_id"]

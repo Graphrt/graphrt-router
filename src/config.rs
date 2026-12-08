@@ -35,6 +35,14 @@ pub struct Limits {
     /// A request whose hold is above this percent of the balance needs `x-graphrt-confirm`.
     /// 100 or more switches the check off.
     pub confirm_threshold_pct: u32,
+    /// Make `x-graphrt-fit-output: balance` the default for every request: a hold the wallet
+    /// cannot cover is asked again with a lower `max_tokens` (see `fit.rs`). The answer can then
+    /// be cut short, so it is off unless the deployment chooses it; a client can always ask for it
+    /// per request (`balance`) or refuse it (`none`).
+    pub fit_output_default: bool,
+    /// The smallest `max_tokens` worth fitting a request to. Under this the request is refused as
+    /// before.
+    pub min_fit_output_tokens: u64,
     /// Waits between the tries of a commit that billing could not take (down, 5xx, deploy).
     /// The commit goes on in the background with the same idempotency key; when the list is
     /// used up the hold is released. Empty = no background retry.
@@ -82,6 +90,8 @@ impl Default for Limits {
             max_stream_secs: 600,
             keepalive_secs: 15,
             confirm_threshold_pct: 25,
+            fit_output_default: false,
+            min_fit_output_tokens: 1_024,
             commit_retry_delays: [2, 5, 15, 30, 60, 120].map(Duration::from_secs).to_vec(),
         }
     }
@@ -390,6 +400,12 @@ impl Config {
                 &get,
                 "ROUTER_CONFIRM_THRESHOLD_PCT",
                 d.confirm_threshold_pct,
+            )?,
+            fit_output_default: flag(get("ROUTER_FIT_OUTPUT_DEFAULT")),
+            min_fit_output_tokens: number(
+                &get,
+                "ROUTER_FIT_OUTPUT_MIN_TOKENS",
+                d.min_fit_output_tokens,
             )?,
             commit_retry_delays: delays_ms(
                 &get,

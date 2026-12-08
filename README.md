@@ -109,6 +109,7 @@ off (never use it on a public address).
 | `ROUTER_KEEPALIVE_SECS` | 15 | SSE keepalive comment interval |
 | `ROUTER_CONFIRM_THRESHOLD_PCT` | 25 | See "Expensive requests" |
 | `ROUTER_CONFIRM_RUN_TTL_SECS`, `ROUTER_CONFIRM_RUN_CAP_PCT` | 1800, 50 | One confirmation covers the rest of a run (`x-graphrt-run-id`) for this long, up to this percent of the balance at the confirmation. 0 turns it off. See [docs/errors.md](docs/errors.md) |
+| `ROUTER_FIT_OUTPUT_DEFAULT`, `ROUTER_FIT_OUTPUT_MIN_TOKENS` | off, 1024 | Make `x-graphrt-fit-output: balance` the default: a hold the wallet cannot cover is held again with a lower `max_tokens` instead of refused. The answer can be cut short, so it is off unless chosen. Under the minimum the request is refused as before. See "Expensive requests" |
 | `BILLING_URL` | none | Base URL of a billing service. Setting it turns on `BillingMeter`; without it the router uses `NoopMeter` |
 | `BILLING_SERVICE_TOKEN` | none | Bearer token for the billing service. Required with `BILLING_URL` |
 | `ROUTER_COMMIT_RETRY_DELAYS_MS` | 2000,5000,15000,30000,60000,120000 | Waits between the background tries of a commit billing could not take. Empty = no background retry |
@@ -143,6 +144,7 @@ signs the token, not the API shape:
 | `x-graphrt-user: <account id>` | Charge the personal wallet of this user (the user is the actor) |
 | `x-graphrt-run-id` | Optional, groups the steps of one agent run. With it, one confirmation of an expensive step covers the rest of the run (below) |
 | `x-graphrt-provider-key` | Bring your own provider key. The request is **not charged** and needs no owner. The key is used for this call only and never logged |
+| `x-graphrt-fit-output: balance\|none` | `balance`: when the wallet cannot cover the hold of the full `max_tokens`, hold and run with a lower `max_tokens` that fits instead of a 402 (below). `none` refuses as before whatever the deployment default |
 | `x-graphrt-confirm: <confirm_token>` | Go ahead with an expensive request: the token from the 402 `confirm_required` (below). The old `true` still works unless tokens are required |
 | `x-graphrt-task` | Optional hint for routing (`extract`, `summarize`, `analyze`...). Only read when the model is `graphrt-auto` |
 | `idempotency-key` | Optional. It only makes a retry get the same routing tier (`graphrt-auto`). It is never the request id or a billing key: every request gets a fresh id of its own, returned as `x-request-id`, and every request is charged for its own answer |
@@ -194,6 +196,17 @@ A client that names its run (`x-graphrt-run-id`) confirms **once per run**: the 
 call carries `x-graphrt-run-confirmed`, and the later calls of that run (same wallet and actor) are not
 asked while the run's allowance lasts (30 minutes, half of the balance at the confirmation, by default).
 It does not change the balance rules: every call still has its own hold.
+
+A hold is the worst case: the input plus the whole `max_tokens` at the price of the model. A client that
+asks for 32,000 output tokens at the price of the dearest model needs about Rp 29,000 in the wallet for a
+call that usually costs Rp 3,000 to 12,000. By default such a call is refused (`insufficient_credit`, or
+`trial_hold_limit_exceeded` on the free credit). A client that sends `x-graphrt-fit-output: balance` (or
+a deployment with `ROUTER_FIT_OUTPUT_DEFAULT=1`) gets the same request held and run with the largest
+`max_tokens` the wallet can hold instead. The answer then carries `x-graphrt-max-tokens` (what ran),
+`x-graphrt-max-tokens-asked` and `x-graphrt-max-tokens-limited-by` (`balance` or `trial_limit`), and the
+`max_tokens` object in `x_graphrt`; a 402 `confirm_required` carries `max_tokens_granted` before the person
+agrees. The answer can end early (`finish_reason: length`), which is why this is a choice and not the
+default. The balance cannot go negative: the smaller hold is a real hold.
 
 ## Balance
 

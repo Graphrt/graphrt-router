@@ -11,6 +11,7 @@ pub mod confirm;
 pub mod console;
 pub mod error;
 pub mod estimate;
+pub mod fit;
 pub mod image;
 pub mod log;
 pub mod meter;

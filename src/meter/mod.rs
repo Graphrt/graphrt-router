@@ -52,6 +52,10 @@ pub struct ReserveRequest {
     pub model: String,
     pub input_tokens: u64,
     pub max_output_tokens: u64,
+    /// 0 for the first hold of a request. A hold asked again with a lower `max_output_tokens`
+    /// (see `fit.rs`) counts up, so it has an idempotency key of its own: the same key with another
+    /// body would be a conflict.
+    pub attempt: u8,
 }
 
 /// A reservation. With `NoopMeter` there is no `hold_id` and nothing to settle.
