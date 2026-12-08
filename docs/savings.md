@@ -1,0 +1,98 @@
+# Cost estimates and savings
+
+Three read-only calls under `/v1`. They take the same token as the rest, hold no credit, call no
+provider and cost nothing. They work on a **recording** of a run (`graphrt run --record FILE`,
+format in [docs/recording.md](https://github.com/Graphrt/graphrt/blob/main/docs/recording.md) of
+Graphrt/graphrt): the router reads the file as that document says a program that is not Graphrt
+should, and keeps no format of its own. Body limit 16 MiB (recordings hold whole prompts).
+
+Prices come from the routing configuration ([routing.md](routing.md)): the provider's price per
+million tokens, sold at `provider cost / cost share` (the `pricing_guard`), and rupiah at
+`pricing_guard.usd_idr`. **Keep `usd_idr` and the shares equal to billing's**, or the estimate
+drifts from the real charge. The charge always comes from billing's own price book and the
+provider's usage report; these numbers never charge anybody.
+
+## `POST /v1/estimate`: the cost of a run before it runs
+
+Send `recording` (the text of the file) or `calls`, not both.
+
+```json
+{ "calls": [ { "node": "summarize", "model": "claude-sonnet-5-5",
+               "prompt_chars": 4000, "max_output_tokens": 500, "count": 2 } ] }
+```
+
+- A call has `input_tokens` or `prompt_chars` (counted as chars x 0.3, the same safe upper bound
+  as the hold), `max_output_tokens` (default 1024) and `count` (default 1, a node in a loop).
+- With a `recording`, each model call is priced from the tokens it really used. `model` prices
+  the same calls as if that model made them.
+
+The answer has `basis` (`recording` or `declared`), `usd_idr`, one line per call and `total`.
+Every cost is `{low, expected, high}` of `{usd_micro, idr}` (millionths of a dollar, whole rupiah
+rounded up):
+
+| Source of the tokens | low | expected | high |
+|---|---|---|---|
+| recorded usage | 80% in, 50% out | the recorded tokens | 120% in, 150% out (never above the call's `max_tokens`) |
+| prompt size / declared | 70% of the counted input (declared tokens: exact) | 85% in, 40% of the output limit | the input, the whole output limit |
+
+A model with no price is `422 model_not_priced`. A file that is not a recording is
+`400 invalid_recording`, with a line number and never the content.
+
+## `POST /v1/savings/plan`: what to try, and what trying costs, before anything runs
+
+```json
+{ "recording": "...", "max_test_cost_idr": 5000, "max_candidates": 3, "models": ["gpt-4o-mini"] }
+```
+
+Candidates are the configured models cheaper than the model that made a call. Each has `calls` (how
+many of the recorded calls it would answer), `test_cost` with the range, and the saving per run
+**if** its answers were as good. They are ordered by saving, and selected while the **high end**
+of the test cost stays within `max_test_cost_idr` (default Rp 5,000) and `max_candidates` (default
+3, at most 5). `selected` lists what to run; every other candidate says why it was skipped. The
+runtime shows this to the person and refuses to run when it is over what they allowed.
+
+## Running the test
+
+The router does not call models for this. The runtime does, with the recording it already has:
+
+```sh
+cp order-123.jsonl try-small.jsonl
+graphrt run support.yaml --model <candidate> --replay try-small.jsonl --record-missing
+```
+
+Tool and data calls are served from the recording; only the model nodes call the candidate, which
+is added to the file. (This is "Replay with a different model" in the recording document.)
+
+## `POST /v1/savings/recommend`: compare, then switch or keep
+
+```json
+{ "original": "...", "candidates": [ { "model": "gpt-4o-mini", "recording": "..." } ] }
+```
+
+Each candidate recording is the file the replay left (the original calls stay in it and are
+ignored; only calls made by `model` are read). Calls are paired by node and order. The check is
+mechanical and uses no model:
+
+1. the tool calls (names and arguments),
+2. when both answers are JSON: the same fields and shape, the same numbers, flags and short
+   values (labels, ids), and for long strings the text check,
+3. free text: the same numbers, the same names and terms (capitalised words, ids), enough shared
+   wording, and a similar length.
+
+The verdict is `equivalent`, `different`, or `uncertain` when only a judge could say (a rewrite
+that kept the numbers but lost some names, or a node the candidate did not answer completely).
+**`uncertain` is never turned into a switch.** A judge model is not part of this call yet.
+
+Per node the answer has `action` `switch` or `keep`, a `summary` ("move node extract from X to Y:
+saves Rp N per run, same quality on the recorded run"), the `saving_per_run`, the result per
+candidate and, for a switch, `apply`:
+
+- `node_model`: the model to name in the node, and
+- `routing_rule` when that model is the model of a tier: `{hint, tier, config_patch}`. The patch
+  (`{"version": N+1, "rules": {"hints": {"extract": "lite"}}}`) is merged into the routing file and
+  published like any change ([routing.md](routing.md)). It sends requests to `graphrt-auto` that
+  carry `x-graphrt-task: extract` to that tier. It does not replace Jev: Jev still weighs the
+  tiers, and a rule hint is what the rule scorer reads when Jev is missing or unsure.
+
+A switch is a statement about the recorded run only. Run the recommendation on more recordings
+before moving a node that matters.

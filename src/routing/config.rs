@@ -162,6 +162,9 @@ pub struct PricingGuard {
     pub margin_bp: u32,
     pub fee_bp: u32,
     pub ppn_bp: u32,
+    /// Rupiah per US dollar, only to show a cost estimate in rupiah (`/v1/estimate`). It has to
+    /// follow the rate billing sells at, or the estimate drifts from the real charge.
+    pub usd_idr: u64,
 }
 
 impl Default for PricingGuard {
@@ -170,6 +173,7 @@ impl Default for PricingGuard {
             margin_bp: 3000,
             fee_bp: 150,
             ppn_bp: 991,
+            usd_idr: 16_000,
         }
     }
 }
@@ -177,7 +181,7 @@ impl Default for PricingGuard {
 impl PricingGuard {
     /// Share of the sell price left to cover the provider, in basis points. None when the
     /// shares leave nothing.
-    fn cost_share_bp(&self) -> Option<u64> {
+    pub fn cost_share_bp(&self) -> Option<u64> {
         let taken = u64::from(self.margin_bp) + u64::from(self.fee_bp) + u64::from(self.ppn_bp);
         10_000_u64.checked_sub(taken).filter(|s| *s > 0)
     }
@@ -266,6 +270,9 @@ impl RoutingConfig {
                     issues.push(format!("tier {tier} lists {name} twice"));
                 }
             }
+        }
+        if self.pricing_guard.usd_idr == 0 {
+            issues.push("pricing_guard.usd_idr must be above zero".into());
         }
         match self.pricing_guard.cost_share_bp() {
             None => {

@@ -243,6 +243,14 @@ The hold, the commit, the trial limit and `confirm_required` are the same for a 
 on the model that was chosen. The commit carries `route_tier`, and the tokens Jev used as an
 `auxiliary` line.
 
+## Cost estimates and savings
+
+`POST /v1/estimate` gives the cost of a run before it runs, in rupiah and dollars with a range,
+from the tokens of a recording or from declared calls. `POST /v1/savings/plan` and
+`/v1/savings/recommend` find cheaper models worth testing on a recording and say, node by node,
+switch or keep, with the routing rule to apply. They are read only and call no model. See
+[`docs/savings.md`](docs/savings.md).
+
 ## How a charged request settles
 
 1. Reserve with the meter (worst case: estimated input plus `max_tokens`). Refused means no provider call.

@@ -93,6 +93,12 @@ is checked every `ROUTER_ROUTING_RELOAD_SECS` (30; 0 = never) and picked up with
   logged, and the configuration in use stays. To roll back, publish the old content under a new
   higher version.
 
+## Cost estimates
+
+`pricing_guard.usd_idr` (rupiah per dollar, default 16000) and the shares of `pricing_guard` give
+the sell price that [`/v1/estimate` and the savings calls](savings.md) show. Set them to what billing
+sells at.
+
 ## Not here yet
 
 Shadow mode for Jev (log what it would pick, let the rules decide), a cache of Jev decisions across different keys, a

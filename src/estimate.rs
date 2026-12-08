@@ -31,13 +31,18 @@ pub fn input_tokens(req: &NormalizedRequest) -> u64 {
         .chain(tool_chars)
         .map(|n| u64::try_from(n).unwrap_or(u64::MAX))
         .fold(0, u64::saturating_add);
-    // chars / 4 * 1.2 = chars * 3 / 10, rounded up.
-    let body = chars.saturating_mul(3).div_ceil(10);
+    let body = chars_to_tokens(chars);
     let framing = u64::try_from(req.messages.len())
         .unwrap_or(u64::MAX)
         .saturating_mul(4)
         .saturating_add(3);
     body.saturating_add(framing)
+}
+
+/// Tokens for a number of characters: chars / 4 * 1.2 = chars * 3 / 10, rounded up. A safe upper
+/// bound, also used to estimate a prompt that has not run yet.
+pub fn chars_to_tokens(chars: u64) -> u64 {
+    chars.saturating_mul(3).div_ceil(10)
 }
 
 /// Tokens in text the router itself counted (used only when the provider gave no usage).

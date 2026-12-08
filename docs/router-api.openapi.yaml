@@ -124,6 +124,98 @@ paths:
         '429': { $ref: '#/components/responses/Error' }
         '502': { $ref: '#/components/responses/Error' }
         '503': { $ref: '#/components/responses/Error' }
+  /v1/estimate:
+    post:
+      summary: Cost of a run before it runs, in rupiah and dollars with a range
+      description: 'Read only: no hold, no provider call. Send `calls` or `recording`. See docs/savings.md.'
+      security:
+        - routerToken: []
+        - accountToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                calls:
+                  type: array
+                  maxItems: 500
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [model]
+                    properties:
+                      node: { type: string }
+                      model: { type: string }
+                      input_tokens: { type: integer, minimum: 0 }
+                      prompt_chars: { type: integer, minimum: 0 }
+                      max_output_tokens: { type: integer, minimum: 0, description: Default 1024 }
+                      count: { type: integer, minimum: 1, maximum: 10000, description: Default 1 }
+                recording: { type: string, description: 'Text of a `graphrt run --record` file (JSON Lines)' }
+                model: { type: string, description: Price the recorded calls as if this model made them }
+      responses:
+        '200': { description: 'basis, usd_idr, calls[] and total, each cost {low, expected, high} of {usd_micro, idr}' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '422': { description: model_not_priced, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /v1/savings/plan:
+    post:
+      summary: Cheaper models worth testing on a recording, and what the test costs
+      security:
+        - routerToken: []
+        - accountToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [recording]
+              properties:
+                recording: { type: string }
+                max_test_cost_idr: { type: integer, minimum: 0, description: 'High end of the test cost. Default 5000.' }
+                max_candidates: { type: integer, minimum: 1, maximum: 5, description: Default 3 }
+                models: { type: array, items: { type: string } }
+      responses:
+        '200': { description: 'model_calls, run_cost, budget_idr, candidates[] (test_cost, saving_per_run_if_equivalent, selected, skipped), test_cost, selected' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
+  /v1/savings/recommend:
+    post:
+      summary: Switch or keep, per node, after the recording was replayed on candidate models
+      security:
+        - routerToken: []
+        - accountToken: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [original, candidates]
+              properties:
+                original: { type: string }
+                candidates:
+                  type: array
+                  minItems: 1
+                  maxItems: 5
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [model, recording]
+                    properties:
+                      model: { type: string }
+                      recording: { type: string }
+      responses:
+        '200': { description: 'nodes[] (action switch or keep, summary, saving_per_run, results[], apply with node_model and routing_rule) and saving_per_run' }
+        '400': { $ref: '#/components/responses/Error' }
+        '401': { $ref: '#/components/responses/Error' }
+        '422': { $ref: '#/components/responses/Error' }
   /v1/chat/completions:
     post:
       summary: Chat completion, optionally streamed (server sent events)
