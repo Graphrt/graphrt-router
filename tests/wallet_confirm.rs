@@ -702,7 +702,13 @@ async fn billing_is_told_the_owner_and_actor_collab_verified_never_the_headers()
     )
     .await;
     assert_eq!(own.status, StatusCode::OK, "{}", own.body);
-    let hold = &rig.billing.calls()[0].body;
+    let hold = rig
+        .billing
+        .calls()
+        .into_iter()
+        .find(|c| c.path == "/v1/holds")
+        .unwrap()
+        .body;
     assert_eq!(
         (
             hold["owner_kind"].as_str(),

@@ -3,6 +3,8 @@
 
 pub mod app;
 pub mod auth;
+pub mod byok;
+pub mod byok_console;
 pub mod config;
 pub mod confirm;
 pub mod console;

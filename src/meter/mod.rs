@@ -331,6 +331,65 @@ pub trait Meter: Send + Sync {
         Err(ConsoleError::NotConfigured)
     }
 
+    /// What billing says about the BYOK setup of an account: mode, model pool, stored keys in
+    /// plaintext (only in `byok` mode) and what the route would cost.
+    async fn byok_resolve(&self, _account_id: &str) -> Result<Value, ConsoleError> {
+        Err(ConsoleError::NotConfigured)
+    }
+
+    /// Report an answered BYOK request so billing records it and charges the route fee.
+    /// `key` makes a repeat charge once.
+    async fn byok_record(
+        &self,
+        _account_id: &str,
+        _usage: &Value,
+        _key: &str,
+    ) -> Result<Value, ConsoleError> {
+        Err(ConsoleError::NotConfigured)
+    }
+
+    /// Store the key of one provider. The answer has the last 4 characters, never the key.
+    async fn byok_put_key(
+        &self,
+        _account_id: &str,
+        _provider: &str,
+        _label: &str,
+        _api_key: &str,
+        _endpoint: Option<&str>,
+    ) -> Result<Value, ConsoleError> {
+        Err(ConsoleError::NotConfigured)
+    }
+
+    async fn byok_keys(&self, _account_id: &str) -> Result<Value, ConsoleError> {
+        Err(ConsoleError::NotConfigured)
+    }
+
+    async fn byok_delete_key(
+        &self,
+        _account_id: &str,
+        _provider: &str,
+    ) -> Result<(), ConsoleError> {
+        Err(ConsoleError::NotConfigured)
+    }
+
+    async fn byok_settings(&self, _account_id: &str) -> Result<Value, ConsoleError> {
+        Err(ConsoleError::NotConfigured)
+    }
+
+    async fn byok_put_settings(
+        &self,
+        _account_id: &str,
+        _mode: &str,
+        _pool: &Value,
+    ) -> Result<Value, ConsoleError> {
+        Err(ConsoleError::NotConfigured)
+    }
+
+    /// Totals per day and per model, today and this month, for the dashboard.
+    async fn usage_summary(&self, _account_id: &str, _days: u32) -> Result<Value, ConsoleError> {
+        Err(ConsoleError::NotConfigured)
+    }
+
     /// Claim the trial credit. Billing checks the account token itself (it needs the verified
     /// email), so the caller's own token is passed on, not the service token.
     async fn claim_trial(&self, _claim: &TrialClaim) -> Result<Value, ConsoleError> {

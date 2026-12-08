@@ -11,7 +11,7 @@ use axum::Router;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use serde_json::{Value, json};
 
 pub const SERVICE_TOKEN: &str = "billing-service-token";
@@ -95,6 +95,20 @@ struct State_ {
     /// What the trial claim saw: bearer token, idempotency key, client address, body.
     claims: Vec<(String, String, Option<String>, Value)>,
     claim_answer: Option<(u16, Value)>,
+    /// BYOK as billing keeps it, per account.
+    byok: HashMap<String, FakeByok>,
+    route_fee_micro: i64,
+    can_pay_route: bool,
+    /// What `POST /v1/service/byok/usage` was sent, once per idempotency key.
+    byok_usage: Vec<(String, Value)>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct FakeByok {
+    mode: String,
+    pool: Value,
+    /// provider, label, api key, endpoint
+    keys: Vec<(String, String, String, Option<String>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -112,10 +126,25 @@ pub struct FakeBilling {
     pub url: String,
 }
 
+/// The plaintext key billing would give the router, for a test to look for it in answers.
+pub type StoredKey = (String, String, Option<String>);
+
 impl FakeBilling {
     pub async fn start() -> Self {
-        let inner = Arc::new(Mutex::new(State_::default()));
+        let inner = Arc::new(Mutex::new(State_ {
+            can_pay_route: true,
+            ..State_::default()
+        }));
         let app = Router::new()
+            .route("/v1/service/byok/keys", put(byok_put_key).get(byok_keys))
+            .route("/v1/service/byok/keys/{provider}", delete(byok_delete_key))
+            .route(
+                "/v1/service/byok/settings",
+                get(byok_settings).put(byok_put_settings),
+            )
+            .route("/v1/service/byok/resolve", post(byok_resolve))
+            .route("/v1/service/byok/usage", post(byok_usage))
+            .route("/v1/service/usage/summary", get(usage_summary))
             .route("/v1/wallets", post(ensure_wallet))
             .route("/v1/holds", post(create_hold))
             .route("/v1/holds/{id}/commit", post(commit))
@@ -139,7 +168,10 @@ impl FakeBilling {
     /// A fake that was never started: a router wired to something else can still own one.
     pub fn unstarted() -> Self {
         Self {
-            inner: Arc::new(Mutex::new(State_::default())),
+            inner: Arc::new(Mutex::new(State_ {
+                can_pay_route: true,
+                ..State_::default()
+            })),
             url: String::new(),
         }
     }
@@ -279,6 +311,45 @@ impl FakeBilling {
             status,
             apply_first,
         });
+    }
+
+    /// What the route fee would be and whether the wallet can pay it.
+    pub fn set_route_fee(&self, micro: i64, can_pay: bool) {
+        let mut s = self.inner.lock().unwrap();
+        s.route_fee_micro = micro;
+        s.can_pay_route = can_pay;
+    }
+
+    /// The BYOK reports of answered requests: idempotency key and body.
+    pub fn byok_usage(&self) -> Vec<(String, Value)> {
+        self.inner.lock().unwrap().byok_usage.clone()
+    }
+
+    pub async fn wait_for_byok_usage(&self, n: usize) -> Vec<(String, Value)> {
+        for _ in 0..300 {
+            let u = self.byok_usage();
+            if u.len() >= n {
+                return u;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        self.byok_usage()
+    }
+
+    /// Provider, key and address stored for an account.
+    pub fn byok_keys_of(&self, account: &str) -> Vec<StoredKey> {
+        self.inner
+            .lock()
+            .unwrap()
+            .byok
+            .get(account)
+            .map(|b| {
+                b.keys
+                    .iter()
+                    .map(|k| (k.0.clone(), k.2.clone(), k.3.clone()))
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     pub async fn wait_for_calls(&self, n: usize) -> Vec<Call> {
@@ -877,4 +948,213 @@ async fn claim_trial(
         Some(a) => respond(a),
         None => respond((200, json!({ "trial": { "status": "active" } }))),
     }
+}
+
+// ------------------------------------------------------------------------------ BYOK
+
+fn last4(key: &str) -> String {
+    let chars: Vec<char> = key.chars().collect();
+    chars[chars.len().saturating_sub(4)..].iter().collect()
+}
+
+async fn byok_put_key(
+    State(st): State<Arc<Mutex<State_>>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !service_ok(&headers) {
+        return respond(err(401, "unauthorized", json!({})));
+    }
+    let mut s = st.lock().unwrap();
+    let account = body["account_id"].as_str().unwrap_or("").to_owned();
+    let provider = body["provider"].as_str().unwrap_or("").to_owned();
+    let api_key = body["api_key"].as_str().unwrap_or("").to_owned();
+    let label = body["label"].as_str().unwrap_or("").to_owned();
+    let endpoint = body["endpoint"].as_str().map(str::to_owned);
+    let entry = s.byok.entry(account).or_default();
+    entry.keys.retain(|k| k.0 != provider);
+    entry.keys.push((
+        provider.clone(),
+        label.clone(),
+        api_key.clone(),
+        endpoint.clone(),
+    ));
+    respond((
+        200,
+        json!({"provider": provider, "label": label, "last4": last4(&api_key),
+               "endpoint": endpoint, "updated_at": "2026-12-08T00:00:00Z"}),
+    ))
+}
+
+fn key_infos(b: &FakeByok) -> Vec<Value> {
+    b.keys
+        .iter()
+        .map(|k| {
+            json!({"provider": k.0, "label": k.1, "last4": last4(&k.2), "endpoint": k.3,
+                        "updated_at": "2026-12-08T00:00:00Z"})
+        })
+        .collect()
+}
+
+async fn byok_keys(
+    State(st): State<Arc<Mutex<State_>>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if !service_ok(&headers) {
+        return respond(err(401, "unauthorized", json!({})));
+    }
+    let s = st.lock().unwrap();
+    let keys = s
+        .byok
+        .get(q.get("account_id").map_or("", String::as_str))
+        .map(key_infos)
+        .unwrap_or_default();
+    respond((200, json!({ "keys": keys })))
+}
+
+async fn byok_delete_key(
+    State(st): State<Arc<Mutex<State_>>>,
+    headers: HeaderMap,
+    Path(provider): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if !service_ok(&headers) {
+        return respond(err(401, "unauthorized", json!({})));
+    }
+    let mut s = st.lock().unwrap();
+    let account = q.get("account_id").cloned().unwrap_or_default();
+    let Some(b) = s.byok.get_mut(&account) else {
+        return respond(err(404, "key_not_found", json!({})));
+    };
+    let before = b.keys.len();
+    b.keys.retain(|k| k.0 != provider);
+    if b.keys.len() == before {
+        return respond(err(404, "key_not_found", json!({})));
+    }
+    if b.keys.is_empty() {
+        b.mode = "credit".into();
+    }
+    (StatusCode::NO_CONTENT, ()).into_response()
+}
+
+async fn byok_settings(
+    State(st): State<Arc<Mutex<State_>>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if !service_ok(&headers) {
+        return respond(err(401, "unauthorized", json!({})));
+    }
+    let s = st.lock().unwrap();
+    let b = s
+        .byok
+        .get(q.get("account_id").map_or("", String::as_str))
+        .cloned()
+        .unwrap_or_default();
+    let mode = if b.mode.is_empty() { "credit" } else { &b.mode };
+    let pool = if b.pool.is_null() {
+        json!({})
+    } else {
+        b.pool.clone()
+    };
+    respond((200, json!({ "mode": mode, "pool": pool })))
+}
+
+async fn byok_put_settings(
+    State(st): State<Arc<Mutex<State_>>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !service_ok(&headers) {
+        return respond(err(401, "unauthorized", json!({})));
+    }
+    let mut s = st.lock().unwrap();
+    let account = body["account_id"].as_str().unwrap_or("").to_owned();
+    let b = s.byok.entry(account).or_default();
+    b.mode = body["mode"].as_str().unwrap_or("credit").to_owned();
+    b.pool = body["pool"].clone();
+    respond((200, json!({ "mode": b.mode, "pool": b.pool })))
+}
+
+async fn byok_resolve(
+    State(st): State<Arc<Mutex<State_>>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !service_ok(&headers) {
+        return respond(err(401, "unauthorized", json!({})));
+    }
+    let mut s = st.lock().unwrap();
+    s.calls.push(Call {
+        path: "/v1/service/byok/resolve".into(),
+        key: String::new(),
+        body: body.clone(),
+    });
+    let account = body["account_id"].as_str().unwrap_or("");
+    let b = s.byok.get(account).cloned().unwrap_or_default();
+    let byok_on = b.mode == "byok";
+    let keys: Vec<Value> = if byok_on {
+        b.keys
+            .iter()
+            .map(|k| json!({"provider": k.0, "api_key": k.2, "endpoint": k.3}))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    respond((
+        200,
+        json!({
+            "mode": if byok_on { "byok" } else { "credit" },
+            "pool": if b.pool.is_null() { json!({}) } else { b.pool },
+            "keys": keys,
+            "route_fee_micro": s.route_fee_micro,
+            "can_pay_route": s.can_pay_route,
+        }),
+    ))
+}
+
+async fn byok_usage(
+    State(st): State<Arc<Mutex<State_>>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    if !service_ok(&headers) {
+        return respond(err(401, "unauthorized", json!({})));
+    }
+    let Some(key) = headers.get("idempotency-key").and_then(|v| v.to_str().ok()) else {
+        return respond(err(400, "idempotency_key_required", json!({})));
+    };
+    let mut s = st.lock().unwrap();
+    if !s.byok_usage.iter().any(|(k, _)| k == key) {
+        s.byok_usage.push((key.to_owned(), body));
+    }
+    let fee = s.route_fee_micro;
+    respond((
+        200,
+        json!({"fee_micro": fee, "collected_micro": fee, "free_requests_left": null}),
+    ))
+}
+
+async fn usage_summary(
+    State(st): State<Arc<Mutex<State_>>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    if !service_ok(&headers) {
+        return respond(err(401, "unauthorized", json!({})));
+    }
+    let _ = st;
+    let days: usize = q.get("days").and_then(|d| d.parse().ok()).unwrap_or(30);
+    respond((
+        200,
+        json!({
+            "days": (0..days).map(|i| json!({"date": format!("2026-12-{:02}", i + 1), "requests": 0,
+                "byok_requests": 0, "tokens": 0, "token_charged_micro": 0, "route_fee_micro": 0})).collect::<Vec<_>>(),
+            "models": [],
+            "today": {"requests": 0, "byok_requests": 0, "tokens": 0, "token_charged_micro": 0, "route_fee_micro": 0},
+            "month": {"requests": 0, "byok_requests": 0, "tokens": 0, "token_charged_micro": 0, "route_fee_micro": 0},
+            "free_requests_left": null,
+        }),
+    ))
 }

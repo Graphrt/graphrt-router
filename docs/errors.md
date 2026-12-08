@@ -50,6 +50,11 @@ prose after the word may change. Errors inside a stream have the same shape (`da
 | `routing_needs_credit` | 400 | The routed model cannot be used with your own provider key |
 | `invalid_tools`, `invalid_tool_choice`, `invalid_tool_calls`, `invalid_tool_message` | 400 | Tool calling input is wrong (see `tools.md`) |
 | `model_not_found` | 404 | No such model on this router |
+| `model_not_in_pool` | 404 | The account is in BYOK mode and the model is not in its list, or its provider has no key |
+| `byok_no_model` | 400 | BYOK mode and none of the chosen models has a key |
+| `byok_key_missing` | 400 | Switching to BYOK with a model whose provider has no stored key |
+| `invalid_pool`, `invalid_mode`, `unknown_provider`, `invalid_provider_key`, `invalid_endpoint` | 400 | A BYOK setting that is not valid (`invalid_provider_key` is also 401 from a call: the provider refused the stored key) |
+| `byok_not_configured` | 503 | This router or its billing has no stored keys |
 | `provider_rejected` | 400 | The provider refused the request as invalid |
 
 ## Top up

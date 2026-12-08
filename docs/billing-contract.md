@@ -138,3 +138,26 @@ confirmed the account with the sign in service.
 
 A router with no billing, or a billing without these calls, answers the console endpoints with
 `503 console_not_configured` and treats every `grt_` token as invalid.
+
+## Bring your own key (optional)
+
+A billing service that stores provider keys answers these calls (service token). The router never keeps a key.
+
+- `PUT /v1/service/byok/keys` `{account_id, provider, label, api_key, endpoint?}`: `200 {provider, label, last4,
+  endpoint, updated_at}`. Stored encrypted. `GET /v1/service/byok/keys?account_id=` lists them the same way,
+  `DELETE /v1/service/byok/keys/{provider}?account_id=` removes one (`204`, `404 key_not_found`).
+- `GET` and `PUT /v1/service/byok/settings` `{account_id, mode, pool}`: `mode` is `credit` or `byok`, `pool` is
+  models per tier (`lite`, `standard`, `pro`). `byok` needs a stored key and one model.
+- `POST /v1/service/byok/resolve` `{account_id}`: `{mode, pool, keys: [{provider, api_key, endpoint}],
+  route_fee_micro, can_pay_route}`. `keys` carries plaintext and is filled only in `byok` mode. `route_fee_micro`
+  is what the next request would pay (0 inside a free allowance), `can_pay_route` false when the wallet cannot
+  cover it. The router remembers the answer for 15 seconds.
+- `POST /v1/service/byok/usage` with `Idempotency-Key` (`byok:<request_id>`): `{account_id, request_id, provider,
+  model, route_tier, tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, tokens_reasoning, outcome}`,
+  sent after an answered request. Billing records it and charges the route fee, `{fee_micro, collected_micro,
+  free_requests_left}`. It never refuses an answered request. The router sends token counts, never amounts.
+- `GET /v1/service/usage/summary?account_id=&days=`: `{days, models, today, month, free_requests_left}` for the
+  console dashboard. Rows of `GET /v1/service/usage` carry `byok`.
+
+A billing without the master key answers `503 not_configured`; the router then says `503 byok_not_configured`
+for the console calls and treats every account as `credit`.

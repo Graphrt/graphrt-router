@@ -33,6 +33,11 @@ page where the payer picks the method. `Idempotency-Key` is required. With no bi
 gateway, the answer is 503 `payments_not_configured`. See [`docs/billing-contract.md`](docs/billing-contract.md) and
 [`docs/errors.md`](docs/errors.md).
 
+**Bring your own key (hosted):** a person stores their own provider keys in the console, chooses the models, and
+their model calls then go to the provider with their key. No token credit is spent; only a route fee is charged
+(set by billing, 0 until decided). The keys live encrypted in billing, never in this repo or in a response.
+See [`docs/console-api.md`](docs/console-api.md#bring-your-own-key-byok).
+
 API keys (`grt_...`), usage and the trial claim for the console are in [`docs/console-api.md`](docs/console-api.md). `ROUTER_CORS_ORIGINS` lets a browser app call the API.
 
 Rate limits are token buckets in memory per process: per client address first (so junk tokens never reach
@@ -290,6 +295,7 @@ fails if any canary shows up.
 
 - `src/provider/`: `Provider` trait, Anthropic, OpenAI and Gemini adapters, circuit breaker, fallback, SSE decoder, mock provider.
 - `src/meter/`: `Meter` trait, `NoopMeter`, `BillingMeter`.
+- `src/byok.rs`, `src/byok_console.rs`: hosted BYOK (which models may serve a tier, key and Azure address checks, the console calls).
 - `src/routing/`: tiers, the rule scorer, `JevScorer`, the planner, the config store, the answer check.
 - `config/routing.default.json`: the routing configuration that ships with the router.
 - `src/app.rs`: routes, token check, the request flow.

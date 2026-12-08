@@ -157,7 +157,7 @@ pub(crate) fn console_error(err: &ConsoleError) -> ApiError {
 
 /// Only a person signed in with a collab token manages keys. A service token names no
 /// account, and an API key must not be able to create or revoke keys.
-fn person(caller: &Caller) -> Result<&Identity, ApiError> {
+pub(crate) fn person(caller: &Caller) -> Result<&Identity, ApiError> {
     match caller {
         Caller::Account(who) => Ok(who),
         Caller::Service | Caller::Key(_) => Err(ApiError::new(

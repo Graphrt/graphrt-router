@@ -216,12 +216,16 @@ pub type EventStream = Pin<Box<dyn Stream<Item = Result<StreamEvent, ProviderErr
 #[derive(Clone, Default)]
 pub struct Credentials {
     pub api_key: Option<String>,
+    /// The address of the caller's own Azure OpenAI resource. Read only by the Azure adapter,
+    /// and only an address that passed `byok::azure_endpoint`.
+    pub endpoint: Option<String>,
 }
 
 impl fmt::Debug for Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Credentials")
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("endpoint", &self.endpoint)
             .finish()
     }
 }

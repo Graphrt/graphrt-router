@@ -32,6 +32,8 @@ use super::{
 pub struct Candidate {
     pub model: String,
     pub provider: Arc<dyn Provider>,
+    /// The caller's own key for this provider (hosted BYOK). Wins over the credentials of the call.
+    pub creds: Option<Credentials>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -256,7 +258,10 @@ pub async fn chat(
         let c = &candidates[i];
         tokio::time::timeout(
             settings.attempt_timeout,
-            c.provider.chat(&request_for(norm, &c.model), creds),
+            c.provider.chat(
+                &request_for(norm, &c.model),
+                c.creds.as_ref().unwrap_or(creds),
+            ),
         )
         .await
         .unwrap_or(Err(ProviderError::Unavailable("timeout")))
@@ -277,7 +282,10 @@ pub async fn chat_stream(
         let c = &candidates[i];
         let stream = c
             .provider
-            .chat_stream(&request_for(norm, &c.model), creds)
+            .chat_stream(
+                &request_for(norm, &c.model),
+                c.creds.as_ref().unwrap_or(creds),
+            )
             .await?;
         prime(stream, settings.first_token_timeout).await
     })
@@ -356,10 +364,12 @@ mod tests {
             Candidate {
                 model: "a-main".into(),
                 provider: Arc::new(a.clone()),
+                creds: None,
             },
             Candidate {
                 model: "b-backup".into(),
                 provider: Arc::new(b.clone()),
+                creds: None,
             },
         ];
         Rig {
