@@ -22,6 +22,9 @@ const BOUND: &str = "bound-token-for-core";
 const OTHER_BOUND: &str = "bound-token-for-acme";
 const MB: i64 = 1_000_000;
 
+/// What it is, the headers sent, the code word expected.
+type Case<'a> = (&'a str, Vec<(&'a str, &'a str)>, &'a str);
+
 struct Rig {
     router: Router,
     billing: FakeBilling,
@@ -104,7 +107,7 @@ async fn a_bound_token_is_refused_for_another_team_a_user_or_no_team() {
     rig.billing.set_balance("team", "ws_acme", 3 * MB);
     rig.billing.set_balance("user", "acct_alice", 3 * MB);
     let actor = ("x-graphrt-actor", "acct_alice");
-    let cases: [(&str, Vec<(&str, &str)>, &str); 5] = [
+    let cases: [Case; 5] = [
         (
             "another team",
             vec![("x-graphrt-team", "ws_acme"), actor],
