@@ -156,7 +156,7 @@ A billing service that stores provider keys answers these calls (service token).
   model, route_tier, tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, tokens_reasoning, outcome}`,
   sent after an answered request. Billing records it and charges the route fee, `{fee_micro, collected_micro,
   free_requests_left}`. It never refuses an answered request. The router sends token counts, never amounts.
-- `GET /v1/service/usage/summary?account_id=&days=`: `{days, models, today, month, free_requests_left}` for the
+- `GET /v1/service/usage/summary?account_id=&days=`: `{days, models, today, month, free_requests_left, route_fee_micro, free_requests_per_month}` for the
   console dashboard. Rows of `GET /v1/service/usage` carry `byok`.
 
 A billing without the master key answers `503 not_configured`; the router then says `503 byok_not_configured`

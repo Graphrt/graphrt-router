@@ -1155,6 +1155,8 @@ async fn usage_summary(
             "today": {"requests": 0, "byok_requests": 0, "tokens": 0, "token_charged_micro": 0, "route_fee_micro": 0},
             "month": {"requests": 0, "byok_requests": 0, "tokens": 0, "token_charged_micro": 0, "route_fee_micro": 0},
             "free_requests_left": null,
+            "route_fee_micro": 0,
+            "free_requests_per_month": 0,
         }),
     ))
 }
