@@ -124,6 +124,7 @@ off (never use it on a public address).
 | `ROUTER_FALLBACK_RETRY_MS` | 150 | Wait before the one retry on the same provider after a 429 or 5xx |
 | `ROUTER_ATTEMPT_TIMEOUT_SECS` | 120 | One normal (not streamed) provider call gets this long, then it counts as failed and the next provider is tried |
 | `ROUTER_FIRST_TOKEN_TIMEOUT_SECS` | 30 | A stream with no first token by then goes to the next provider |
+| `ROUTER_SKIP_SLOW_MODEL_SECS` | 300 | A model that timed out (first token or attempt) is left alone this long for the same conversation of a routed request: its next calls go to the backup at once. Tried again when the time is up. 0 turns it off. See [docs/fallback.md](docs/fallback.md) |
 | `ROUTER_ROUTING_CONFIG` | built in | Path of the routing JSON (tiers, models, provider prices, rules). Read again while running |
 | `ROUTER_ROUTING_RELOAD_SECS` | 30 | How often that file is checked. 0 never |
 | `JEV_API_KEY` | none | Turns on the hosted scorer (Jev). Without it only the rules score |

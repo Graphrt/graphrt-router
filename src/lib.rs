@@ -108,18 +108,20 @@ pub fn build_state(config: &Config) -> anyhow::Result<app::AppState> {
     if let Some(verifier) = accounts {
         state = state.with_accounts(verifier);
     }
-    let state = state.with_resilience(
-        BreakerSettings {
-            failure_threshold: r.breaker_failures,
-            window: std::time::Duration::from_secs(r.breaker_window_secs),
-            open_for: std::time::Duration::from_secs(r.breaker_open_secs),
-        },
-        FallbackSettings {
-            retry_delay: std::time::Duration::from_millis(r.retry_delay_ms),
-            first_token_timeout: std::time::Duration::from_secs(r.first_token_timeout_secs),
-            attempt_timeout: std::time::Duration::from_secs(r.attempt_timeout_secs),
-        },
-    );
+    let state = state
+        .with_resilience(
+            BreakerSettings {
+                failure_threshold: r.breaker_failures,
+                window: std::time::Duration::from_secs(r.breaker_window_secs),
+                open_for: std::time::Duration::from_secs(r.breaker_open_secs),
+            },
+            FallbackSettings {
+                retry_delay: std::time::Duration::from_millis(r.retry_delay_ms),
+                first_token_timeout: std::time::Duration::from_secs(r.first_token_timeout_secs),
+                attempt_timeout: std::time::Duration::from_secs(r.attempt_timeout_secs),
+            },
+        )
+        .with_skip_slow_model(std::time::Duration::from_secs(r.skip_slow_model_secs));
     let registry = state.registry();
     let store = match &config.routing.config_path {
         Some(path) => RoutingStore::from_file(path, registry)

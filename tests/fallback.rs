@@ -49,6 +49,10 @@ struct Rig {
 }
 
 async fn rig() -> Rig {
+    rig_skip(Duration::from_secs(300)).await
+}
+
+async fn rig_skip(skip: Duration) -> Rig {
     let billing = FakeBilling::start().await;
     billing.set_balance("user", "alice", BALANCE);
     let mut s = BillingSettings::new(&billing.url, SERVICE_TOKEN);
@@ -71,7 +75,8 @@ async fn rig() -> Rig {
                 first_token_timeout: Duration::from_millis(300),
                 attempt_timeout: Duration::from_millis(400),
             },
-        );
+        )
+        .with_skip_slow_model(skip);
     let path = write_routing(&temp_dir(), &fb_config());
     let store = Arc::new(RoutingStore::from_file(path, state.registry()).expect("valid"));
     let router = graphrt_router::app::app(state.with_routing(Arc::new(Planner::new(store, None))));
@@ -589,4 +594,116 @@ async fn a_call_that_takes_longer_than_the_attempt_timeout_goes_to_the_next_prov
     assert_eq!(res.json()["model"], "beta-lite");
     assert!(started.elapsed() < Duration::from_secs(3));
     assert_eq!(r.billing.holds()[0].status, HoldStatus::Committed);
+}
+
+// --- a slow model is left alone for the conversation --------------------------------------
+
+fn talk(session: &'static str) -> [(&'static str, &'static str); 3] {
+    [
+        ("x-graphrt-user", "alice"),
+        ("x-graphrt-task", "extract"),
+        ("x-graphrt-session", session),
+    ]
+}
+
+async fn say(r: &Rig, session: &'static str) -> Reply {
+    send(&r.router, post(&auto_request(json!({})), &talk(session))).await
+}
+
+#[tokio::test]
+async fn a_model_that_timed_out_is_left_alone_for_the_conversation_and_billing_stays_the_cheaper() {
+    let r = rig().await;
+    r.alpha.set_down(Some(MockFailure::Timeout));
+    r.beta.push(reply(40, 7));
+    let first = say(&r, "s1").await;
+    assert_eq!(first.status, 200, "{}", first.body);
+    assert_eq!(first.json()["model"], "beta-lite");
+    assert_eq!(r.alpha.calls(), 1, "the first call paid for the timeout");
+
+    // The next call of the same conversation goes straight to beta: alpha is not called.
+    r.beta.push(reply(40, 7));
+    let second = say(&r, "s1").await;
+    assert_eq!(second.status, 200, "{}", second.body);
+    assert_eq!(second.json()["model"], "beta-lite");
+    assert_eq!(r.alpha.calls(), 1, "alpha was left alone");
+    assert_eq!(second.headers["x-graphrt-fallback"], "true");
+    assert_eq!(
+        second.headers["x-graphrt-fallback-reason"],
+        "alpha-lite:skipped/slow_recently"
+    );
+    // Priced as before: held as the tier's model, billing prices the cheaper of the two (the
+    // same rule as for any fallback, see the tests above) and is told who served it.
+    let calls = r.billing.calls();
+    let commit = &calls[calls.len() - 1].body;
+    assert_eq!(commit["primary"]["model"], "alpha-lite");
+    assert_eq!(commit["served_by"]["model"], "beta-lite");
+
+    // Another conversation is not told about it.
+    r.beta.push(reply(40, 7));
+    let other = say(&r, "s2").await;
+    assert_eq!(other.status, 200, "{}", other.body);
+    assert_eq!(
+        r.alpha.calls(),
+        2,
+        "alpha is tried for a conversation that has no memory of it"
+    );
+}
+
+#[tokio::test]
+async fn a_model_left_alone_is_tried_again_when_the_time_is_up() {
+    let r = rig_skip(Duration::from_millis(400)).await;
+    r.alpha.set_down(Some(MockFailure::Timeout));
+    r.beta.push(reply(40, 7));
+    assert_eq!(say(&r, "s1").await.status, 200);
+    r.beta.push(reply(40, 7));
+    assert_eq!(say(&r, "s1").await.status, 200);
+    assert_eq!(r.alpha.calls(), 1);
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    r.alpha.set_down(None);
+    r.alpha.push(reply(40, 7));
+    let back = say(&r, "s1").await;
+    assert_eq!(back.status, 200, "{}", back.body);
+    assert_eq!(r.alpha.calls(), 2, "alpha is tried again");
+    assert_eq!(back.json()["model"], "alpha-lite");
+    assert!(back.headers.get("x-graphrt-fallback").is_none());
+}
+
+#[tokio::test]
+async fn a_model_left_alone_still_answers_when_nothing_before_it_does() {
+    let r = rig().await;
+    r.alpha.set_down(Some(MockFailure::Timeout));
+    r.beta.push(reply(40, 7));
+    assert_eq!(say(&r, "s1").await.status, 200);
+    // Now beta is down and alpha is back: alpha is the last resort and is used.
+    r.beta.set_down(Some(MockFailure::Unavailable));
+    r.alpha.set_down(None);
+    r.alpha.push(reply(40, 7));
+    let res = say(&r, "s1").await;
+    assert_eq!(res.status, 200, "{}", res.body);
+    assert_eq!(res.json()["model"], "alpha-lite");
+    assert!(
+        res.headers.get("x-graphrt-fallback").is_none(),
+        "alpha answered, so it is not passed over"
+    );
+}
+
+#[tokio::test]
+async fn zero_turns_it_off_and_a_plain_failure_does_not_start_it() {
+    let r = rig_skip(Duration::ZERO).await;
+    r.alpha.set_down(Some(MockFailure::Timeout));
+    for _ in 0..2 {
+        r.beta.push(reply(40, 7));
+        assert_eq!(say(&r, "s1").await.status, 200);
+    }
+    assert_eq!(r.alpha.calls(), 2, "off: alpha is tried every time");
+
+    // A 503 is not a timeout: alpha is still tried at every call (the breaker handles that).
+    let r = rig().await;
+    r.alpha.set_down(Some(MockFailure::Unavailable));
+    for _ in 0..2 {
+        r.beta.push(reply(40, 7));
+        assert_eq!(say(&r, "s1").await.status, 200);
+    }
+    assert!(r.alpha.calls() >= 2);
 }

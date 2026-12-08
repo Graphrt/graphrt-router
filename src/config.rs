@@ -215,6 +215,9 @@ pub struct Resilience {
     pub first_token_timeout_secs: u64,
     /// One normal (not streamed) provider call gets this long before it counts as failed.
     pub attempt_timeout_secs: u64,
+    /// A model that missed its first token (or its time) is left alone for the same conversation
+    /// this long, and the backup is used at once. 0 turns it off.
+    pub skip_slow_model_secs: u64,
 }
 
 /// Where the routing configuration comes from and how the hosted scorer (Jev) is reached.
@@ -505,6 +508,7 @@ impl Config {
             retry_delay_ms: number(&get, "ROUTER_FALLBACK_RETRY_MS", 150_u64)?,
             first_token_timeout_secs: number(&get, "ROUTER_FIRST_TOKEN_TIMEOUT_SECS", 30_u64)?,
             attempt_timeout_secs: number(&get, "ROUTER_ATTEMPT_TIMEOUT_SECS", 120_u64)?,
+            skip_slow_model_secs: number(&get, "ROUTER_SKIP_SLOW_MODEL_SECS", 300_u64)?,
         };
         for (name, v) in [
             (
@@ -760,6 +764,13 @@ mod tests {
         );
         assert_eq!((r.retry_delay_ms, r.first_token_timeout_secs), (150, 30));
         assert_eq!(r.attempt_timeout_secs, 120);
+        assert_eq!(r.skip_slow_model_secs, 300);
+        let off = Config::from_lookup(lookup(&[
+            ("ROUTER_SERVICE_TOKENS", "a"),
+            ("ROUTER_SKIP_SLOW_MODEL_SECS", "0"),
+        ]))
+        .expect("0 turns it off, it is not an error");
+        assert_eq!(off.resilience.skip_slow_model_secs, 0);
         assert_eq!(cfg.openai_base_url, "https://api.openai.com");
         for name in [
             "ROUTER_BREAKER_FAILURES",
