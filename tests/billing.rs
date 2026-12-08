@@ -482,7 +482,6 @@ async fn a_spent_hold_is_refused_before_the_provider_is_called() {
                 model: "mock-small".into(),
                 usage: usage(10, 5),
                 route_tier: None,
-                auxiliary: Vec::new(),
                 served_by: None,
                 outcome: "ok",
                 usage_estimated: false,

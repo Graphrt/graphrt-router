@@ -72,23 +72,26 @@ impl Reservation {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Settlement {
     /// What the wallet can spend after the charge, when the meter knows.
     pub available_micro: Option<i64>,
+    /// What the charge was, when the meter says.
+    pub charged_micro: Option<i64>,
+    /// The model the charge was priced as, when the meter says. After a fallback this is the
+    /// cheaper of the tier's model and the one that answered.
+    pub priced: Option<PricedAs>,
 }
 
-/// Usage of a helper that worked for this request, such as the hosted scorer. Billing prices
-/// it as an extra line of the same commit.
+/// The provider and model a commit was priced as.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AuxUsage {
+pub struct PricedAs {
     pub provider: String,
     pub model: String,
-    pub usage: Usage,
 }
 
-/// The provider and model that really answered, when it is not the one the request is priced
-/// as (a fallback). Billing may record it; the price is not changed by it.
+/// The provider and model that really answered, when it is not the one the request is stamped
+/// with (a fallback). Billing prices the cheaper of the two with the real tokens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServedBy {
     pub provider: String,
@@ -102,7 +105,6 @@ pub struct CommitRequest {
     pub usage: Usage,
     /// The tier that served the request, when it was routed.
     pub route_tier: Option<&'static str>,
-    pub auxiliary: Vec<AuxUsage>,
     pub served_by: Option<ServedBy>,
     /// How the request ended: `ok`, `partial` (the provider broke off after tokens went out),
     /// `client_disconnected`.

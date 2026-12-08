@@ -46,11 +46,18 @@ earlier turns and past the excerpt must not arrive) and `tests/routing_logging.r
 
 ## Cost and billing
 
-Jev charges per input token (the plan counts $0.042 per million). The tokens Jev reports are
-added to the commit of the request as an extra line (`provider: typesafe`, `model` as Jev
-reports it), so billing prices it with the same price book as everything else. If billing has no
-price for that model name, the router commits the request again without that line, so the real
-charge is never lost; the cost of the Jev call is then ours.
+Jev charges per input token (the plan counts $0.042 per million). **That cost is Graphrt's, never the
+user's**: the tokens Jev reports are not sent to billing and are not in any charge. The router records
+them in its own log, one line per call Jev answered:
+
+```
+event="helper_cost_absorbed" request_id=... provider="typesafe" model="jev-..." input_tokens=120
+cost_usd_micro=6 process_total_usd_micro=...
+```
+
+`cost_usd_micro` is `input_tokens` at `JEV_USD_MICRO_PER_MTOK` (42,000 micro USD per million, rounded
+up) and `process_total_usd_micro` the running sum since the process started, so what routing costs us
+can be read from the logs without a metrics system. Change the constant when TypeSafe changes its price.
 
 ## When Jev is not available
 

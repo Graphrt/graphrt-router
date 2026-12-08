@@ -19,7 +19,7 @@ prose after the word may change. Errors inside a stream have the same shape (`da
 | `insufficient_credit` | 402 | Not enough credit for this request | `requested_micro`, `available_micro`, `resumable` (true: top up and send the same step again) |
 | `trial_hold_limit_exceeded` | 402 | Bigger than the per request limit of the free credit (12.000 credits). Topping up lifts it | `requested_micro`, `limit_micro`, `resumable: false` |
 | `member_cap_exceeded` | 402 | The team owner's monthly limit for this member is reached | `resumable: false` |
-| `confirm_required` | 402 | The request is a large part of the balance. Send the same request again with `x-graphrt-confirm: <confirm_token>` | `estimate_micro`, `balance_micro`, `threshold_pct`, `confirm_token`, `confirm_expires_in_secs`, `confirm_rejected` (why a token you sent was refused: `invalid`, `expired`, `not_for_this_request`, `already_used`) |
+| `confirm_required` | 402 | The request is a large part of the balance. Send the same request again with `x-graphrt-confirm: <confirm_token>` | `estimate_micro`, `balance_micro`, `threshold_pct`, `confirm_token`, `confirm_expires_in_secs`, `confirm_rejected` (why a token you sent was refused: `invalid`, `expired`, `not_for_this_request`, `already_used`), `run_confirm` (true: the request named a run, so confirming covers the rest of the run), `run_confirm_ended` (why the confirmation of the run no longer covers this call: `exhausted`, `expired`) |
 | `wallet_frozen` | 403 | The wallet is frozen (for example a deleted team) | |
 | `model_not_available` | 404 | The model has no price, so it is not sold | |
 | `billing_unavailable` | 503 | The credit service cannot be reached (requests with credit stop, requests with your own provider key do not) | |
@@ -130,5 +130,39 @@ web users) keeps nothing per token. A refused token gets a fresh 402 with a new 
 `ROUTER_CONFIRM_REQUIRE_TOKEN=1`; with it any request is confirmed by anyone who sends the word, so turn it
 off (require tokens) when the clients send the token. With several router tasks set the same
 `ROUTER_CONFIRM_SECRET` (16+ characters) on all of them.
+
+### Confirming once per run
+
+An agent run makes many calls; asking at every one is noise. A client that names its run with
+**`x-graphrt-run-id`** (any printable ASCII, up to 128 characters, the same on every call of the run)
+confirms **once**:
+
+1. The first expensive call gets the 402 `confirm_required` as above, with `run_confirm: true`.
+2. The client sends it again with `x-graphrt-confirm: <confirm_token>` (nothing different from a
+   per-call confirmation), and the run id on both.
+3. The router accepts the token and opens an **allowance** for that run. The answer carries
+   `x-graphrt-run-confirmed: <seconds left>`. The later calls of the same run are not asked while the
+   allowance lasts, whatever the request, and they carry the same header.
+
+The allowance is not a second token: it is what a valid token buys for the run, so it works the same
+with `ROUTER_CONFIRM_REQUIRE_TOKEN` on or off (the bare `x-graphrt-confirm: true`, where it is still
+accepted, confirms that one call and **never** opens an allowance). The limits:
+
+- It is kept for `(wallet kind, wallet, actor, run id)`. Another member, another wallet or another
+  run id finds nothing and is asked as usual; a run id cannot be borrowed.
+- It lasts `ROUTER_CONFIRM_RUN_TTL_SECS` (1800) from the confirmation. It is not renewed.
+- It has a total, `ROUTER_CONFIRM_RUN_CAP_PCT` (50) percent of the balance at the confirmation. The
+  confirmed call counts, a covered call counts as its hold while it runs and as what it was charged
+  once it settles (as its hold if billing does not say). A call that no longer fits is asked again
+  (`run_confirm_ended: exhausted`); so is one after the time is over (`expired`). Confirming again opens
+  a new allowance.
+- It does not lift any other limit: every call still has its own hold, and billing refuses a hold the
+  balance cannot cover (`insufficient_credit`), so a run cannot take the balance below zero. The
+  trial limit and the member cap apply as before.
+- It lives in the memory of the router task that confirmed. A call that lands on another task is
+  asked again, which is the safe direction. `ROUTER_CONFIRM_RUN_TTL_SECS=0` (or `..._CAP_PCT=0`)
+  turns it off: every expensive call is confirmed on its own.
+
+A client that does not send a run id behaves exactly as before.
 
 `seed` and `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`; else 400 `invalid_reasoning_effort`) are accepted as hints. `seed` goes to OpenAI, Azure and Gemini. `reasoning_effort` goes to OpenAI reasoning models only. A provider that has no such setting (Claude, non-reasoning models) answers as it would without it.

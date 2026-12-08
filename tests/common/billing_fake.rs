@@ -80,6 +80,8 @@ struct State_ {
     topup_rate_limited: bool,
     gateway: Gateway,
     wallets: HashMap<(String, String), i64>,
+    /// Price of a model as a percent of the base rates of this fake (default 100).
+    model_rates: HashMap<String, i64>,
     holds: HashMap<String, Hold>,
     replies: HashMap<String, (u16, Value)>,
     calls: Vec<Call>,
@@ -179,6 +181,16 @@ impl FakeBilling {
             })),
             url: String::new(),
         }
+    }
+
+    /// What a model costs as a percent of the fake's base rates, so a fallback can be cheaper
+    /// or dearer than the tier's own model.
+    pub fn set_model_rate(&self, model: &str, pct: i64) {
+        self.inner
+            .lock()
+            .unwrap()
+            .model_rates
+            .insert(model.to_owned(), pct);
     }
 
     pub fn set_balance(&self, kind: &str, owner: &str, micro: i64) {
@@ -609,11 +621,32 @@ fn commit_logic(s: &mut State_, key: &str, id: &str, body: &Value) -> (u16, Valu
     }
     let t = &body["primary"]["tokens"];
     let n = |f: &str| t[f].as_i64().unwrap_or(0);
-    let charge = n("input") * 1000
+    let base = n("input") * 1000
         + n("output") * 5000
         + n("cache_read") * 100
         + n("cache_write") * 1250
         + n("reasoning") * 5000;
+    // Like the real billing: after a fallback the cheaper of the tier's model and the one that
+    // answered is priced, with the real tokens. A tie keeps the tier's model.
+    let rate = |s: &State_, m: &str| s.model_rates.get(m).copied().unwrap_or(100);
+    let primary = (
+        body["primary"]["provider"]
+            .as_str()
+            .unwrap_or("")
+            .to_owned(),
+        body["primary"]["model"].as_str().unwrap_or("").to_owned(),
+    );
+    let mut priced = primary.clone();
+    if let Some(by) = body["served_by"].as_object() {
+        let served = (
+            by["provider"].as_str().unwrap_or("").to_owned(),
+            by["model"].as_str().unwrap_or("").to_owned(),
+        );
+        if rate(s, &served.1) < rate(s, &primary.1) {
+            priced = served;
+        }
+    }
+    let charge = base * rate(s, &priced.1) / 100;
     let charged = charge.min(hold.amount);
     if let Some(h) = s.holds.get_mut(id) {
         h.status = HoldStatus::Committed;
@@ -627,6 +660,7 @@ fn commit_logic(s: &mut State_, key: &str, id: &str, body: &Value) -> (u16, Valu
             "hold_id": id, "wallet_id": id, "charged_micro": charged, "collected_micro": charged,
             "shortfall_micro": charge - charged, "released_micro": hold.amount - charged,
             "available_micro": available(s, &hold.owner),
+            "priced_provider": priced.0, "priced_model": priced.1,
         }),
     );
     s.replies.insert(scoped, reply.clone());

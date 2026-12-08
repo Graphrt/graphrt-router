@@ -26,9 +26,7 @@ impl Meter for NoopMeter {
         _reservation: &Reservation,
         _commit: &CommitRequest,
     ) -> Result<Settlement, MeterError> {
-        Ok(Settlement {
-            available_micro: None,
-        })
+        Ok(Settlement::default())
     }
 
     async fn release(&self, _reservation: &Reservation) -> Result<(), MeterError> {

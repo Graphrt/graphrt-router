@@ -108,6 +108,7 @@ off (never use it on a public address).
 | `ROUTER_DRAIN_SECS` | 100 | After SIGTERM (or Ctrl-C) the router stops accepting connections, `/healthz` answers 503, and running requests get this long to finish before the process exits. Keep it under the container stop timeout (ECS Fargate allows at most 120 s) |
 | `ROUTER_KEEPALIVE_SECS` | 15 | SSE keepalive comment interval |
 | `ROUTER_CONFIRM_THRESHOLD_PCT` | 25 | See "Expensive requests" |
+| `ROUTER_CONFIRM_RUN_TTL_SECS`, `ROUTER_CONFIRM_RUN_CAP_PCT` | 1800, 50 | One confirmation covers the rest of a run (`x-graphrt-run-id`) for this long, up to this percent of the balance at the confirmation. 0 turns it off. See [docs/errors.md](docs/errors.md) |
 | `BILLING_URL` | none | Base URL of a billing service. Setting it turns on `BillingMeter`; without it the router uses `NoopMeter` |
 | `BILLING_SERVICE_TOKEN` | none | Bearer token for the billing service. Required with `BILLING_URL` |
 | `ROUTER_COMMIT_RETRY_DELAYS_MS` | 2000,5000,15000,30000,60000,120000 | Waits between the background tries of a commit billing could not take. Empty = no background retry |
@@ -140,7 +141,7 @@ signs the token, not the API shape:
 | `x-graphrt-team: ws_...` | Charge the team wallet. Needs `x-graphrt-actor` |
 | `x-graphrt-actor: <account id>` | The member that caused the request |
 | `x-graphrt-user: <account id>` | Charge the personal wallet of this user (the user is the actor) |
-| `x-graphrt-run-id` | Optional, groups the steps of one agent run |
+| `x-graphrt-run-id` | Optional, groups the steps of one agent run. With it, one confirmation of an expensive step covers the rest of the run (below) |
 | `x-graphrt-provider-key` | Bring your own provider key. The request is **not charged** and needs no owner. The key is used for this call only and never logged |
 | `x-graphrt-confirm: <confirm_token>` | Go ahead with an expensive request: the token from the 402 `confirm_required` (below). The old `true` still works unless tokens are required |
 | `x-graphrt-task` | Optional hint for routing (`extract`, `summarize`, `analyze`...). Only read when the model is `graphrt-auto` |
@@ -188,6 +189,11 @@ default), the router releases the hold and answers 402 `confirm_required` with t
 client shows it and sends the same request again with `x-graphrt-confirm: <confirm_token>`, the token
 that came with the 402. The token is bound to the wallet, the actor and the exact request, lives two
 minutes and works once ([`docs/errors.md`](docs/errors.md)). Setting the threshold to 100 switches this off.
+
+A client that names its run (`x-graphrt-run-id`) confirms **once per run**: the answer to a confirmed
+call carries `x-graphrt-run-confirmed`, and the later calls of that run (same wallet and actor) are not
+asked while the run's allowance lasts (30 minutes, half of the balance at the confirmation, by default).
+It does not change the balance rules: every call still has its own hold.
 
 ## Balance
 

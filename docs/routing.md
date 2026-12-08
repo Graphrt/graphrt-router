@@ -55,7 +55,8 @@ Every routed answer has headers, and the JSON body (or the usage chunk of a stre
 |---|---|---|
 | `x-graphrt-tier` | `tier` | the tier the request was stamped with |
 | `x-graphrt-served-model` / `-provider` | `served_model`, `served_provider` | who really answered |
-| `x-graphrt-priced-model` | `priced_model` | the model the request is priced as (first model of the tier) |
+| `x-graphrt-priced-model` | `priced_model` | the model the charge is priced as. After a fallback this is the cheaper of the tier's model and the one that answered (billing decides, with the real tokens). **A stream** sends its headers before the answer is charged, so the header names the tier's model (the ceiling, what the hold is for); the usage chunk at the end (`stream_options.include_usage`) has the final `priced_model` |
+| (none) | `tier_model` | the model the request is stamped with (first model of the tier) and the hold is for. Only in the body or the last chunk |
 | `x-graphrt-fallback: true` | `fallback` | a backup answered |
 | `x-graphrt-fallback-reason` | `fallback_reason` | `model:reason[/detail]`, comma separated, e.g. `claude-sonnet-5-5:unavailable/timeout` |
 | `x-graphrt-escalated: true` | `escalated` | redone one tier up |
@@ -78,14 +79,26 @@ judges the answer.
 
 - The cheap attempt keeps its own hold and is charged for what it used. The second attempt gets
   a **new hold at the higher tier's model** (request id `<id>:esc`), so it follows the same
-  rules as any request: not enough credit, a hold over `ROUTER_CONFIRM_THRESHOLD_PCT` without
-  `x-graphrt-confirm: true`, or the provider failing all mean the first answer is delivered as
-  it is, and the second hold is released. Nothing is spent unasked.
-- The helper line for Jev is billed with the first commit only.
+  rules as any request: not enough credit, a hold over `ROUTER_CONFIRM_THRESHOLD_PCT` that the
+  confirmation does not cover (see "Confirming once per run" in [errors.md](errors.md)), or the
+  provider failing all mean the first answer is delivered as it is, and the second hold is
+  released. Nothing is spent unasked.
+- Jev, the hosted scorer, is never billed: see below.
 - Once. A bad second answer is delivered.
 - Streams are never escalated: tokens are already with the client. The answer then carries
   `x-graphrt-escalated: true` if it was redone.
 - `escalation.enabled: false` turns it off.
+
+## What routing costs us, and what the user pays
+
+- **The hosted scorer (Jev) is paid by Graphrt and is never charged to the user.** Its tokens are not
+  in any commit. Each call that Jev answered leaves one log line, `event=helper_cost_absorbed`,
+  with `request_id`, `provider`, `model`, `input_tokens`, `cost_usd_micro` (at
+  `JEV_USD_MICRO_PER_MTOK`, $0.042 per million, rounded up) and `process_total_usd_micro` (the sum
+  for this process since it started). Add the lines up (or take the largest total per task) to see
+  what routing costs us.
+- **A fallback is priced as the cheaper of the tier's model and the model that answered**, with the
+  real tokens; the hold stays at the tier's model, so it is an upper bound ([fallback.md](fallback.md)).
 
 ## Retries with the same key
 
@@ -99,7 +112,8 @@ and its own charge. A request with no key is decided afresh.
 Routing only chooses the model. The hold, the trial limit of the billing service
 (`trial_hold_limit_exceeded`) and `confirm_required` work on the chosen model exactly as for a
 named one. A routed request is never stepped down to fit a limit: it is refused like any other. When a
-backup provider answers, the price is the tier's own, so the hold is still an upper bound.
+backup provider answers, the price is the cheaper of the tier's model and the backup, so the hold
+(for the tier's model) is still an upper bound.
 
 ## The configuration file
 
@@ -132,7 +146,7 @@ is checked every `ROUTER_ROUTING_RELOAD_SECS` (30; 0 = never) and picked up with
   them ([images.md](images.md)).
 - `tiers.*.models` are in order of preference; the first one is the tier's model and prices the
   tier. Later ones are backups for when its provider is down ([fallback.md](fallback.md)). Keep
-  them at about the same price: the user pays the tier's price whoever answers.
+  them at about the same price: the user pays the tier's price, or the backup's when that is lower.
 - Everything is checked when it is loaded, and all problems are reported together: unknown
   fields; a model in a tier that has no price; a model whose provider is not the one named, or is
   not served by this router; a backup whose price is above what the tier sells for

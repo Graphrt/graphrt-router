@@ -155,10 +155,6 @@ async fn rules_pick_the_tier_and_the_hold_and_commit_follow_it() {
     let commits = meter.commits.lock().unwrap();
     let tiers: Vec<_> = commits.iter().map(|c| c.route_tier).collect();
     assert_eq!(tiers, vec![Some("lite"), Some("standard"), Some("pro")]);
-    assert!(
-        commits.iter().all(|c| c.auxiliary.is_empty()),
-        "no jev, no helper line"
-    );
 }
 
 #[tokio::test]
@@ -178,7 +174,7 @@ async fn keywords_and_input_size_route_when_there_is_no_hint() {
 // --- Jev --------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn jev_decides_and_is_billed_as_a_helper_line() {
+async fn jev_decides_and_is_never_billed_to_the_user() {
     let jev = FakeJev::start(JevMode::Answer {
         weights: [0.1, 0.1, 0.8],
         confidence: 0.9,
@@ -204,17 +200,10 @@ async fn jev_decides_and_is_billed_as_a_helper_line() {
         jev.auth(),
         vec![format!("Bearer {}", common::jev_fake::JEV_KEY)]
     );
+    // The commit has only the model that answered: the scorer's tokens are ours to pay.
     let commits = meter.commits.lock().unwrap();
-    let aux = &commits[0].auxiliary;
-    assert_eq!(aux.len(), 1);
-    assert_eq!(
-        (
-            aux[0].provider.as_str(),
-            aux[0].model.as_str(),
-            aux[0].usage.input
-        ),
-        ("typesafe", "jev-1.14.0", 120)
-    );
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].provider, "mock");
 }
 
 #[tokio::test]
@@ -347,7 +336,6 @@ async fn jev_failing_never_fails_the_request_and_the_rules_answer() {
             "waited for a slow jev"
         );
         assert_eq!(jev.bodies().len(), 1, "jev was asked once");
-        assert!(meter.commits.lock().unwrap()[0].auxiliary.is_empty());
     }
 }
 
@@ -394,18 +382,14 @@ async fn a_failed_check_redoes_the_answer_one_tier_up_with_its_own_hold_and_comm
     assert_eq!(calls[0].body["estimate"]["model"], "mock-lite");
     assert_eq!(calls[1].body["primary"]["model"], "mock-lite");
     assert_eq!(calls[1].body["route_tier"], "lite");
-    // The cheap attempt is charged for what it used, with the scorer as a helper line.
+    // The cheap attempt is charged for what it used, and the scorer is not on the bill.
     assert_eq!(calls[1].body["primary"]["tokens"]["input"], 10);
-    assert_eq!(calls[1].body["auxiliary"][0]["provider"], "typesafe");
-    assert_eq!(calls[1].body["auxiliary"][0]["tokens"]["input"], 120);
+    assert!(calls[1].body.get("auxiliary").is_none());
     assert!(calls[2].key.ends_with(":esc"), "{}", calls[2].key);
     assert_eq!(calls[2].body["estimate"]["model"], "mock-standard");
     assert_eq!(calls[3].body["primary"]["model"], "mock-standard");
     assert_eq!(calls[3].body["route_tier"], "standard");
-    assert!(
-        calls[3].body.get("auxiliary").is_none(),
-        "the scorer is billed once"
-    );
+    assert!(calls[3].body.get("auxiliary").is_none());
     // 10 in + 1 out, then 3 in + 2 out, at the fake's rates.
     assert_eq!(
         b.billing.balance("user", "alice"),
@@ -690,7 +674,7 @@ async fn too_little_credit_is_a_402_and_nothing_is_called() {
 }
 
 #[tokio::test]
-async fn a_scorer_line_billing_cannot_price_is_dropped_and_the_real_charge_still_lands() {
+async fn a_scorer_with_no_price_at_billing_changes_nothing_because_it_is_never_sent() {
     let jev = FakeJev::start(JevMode::Answer {
         weights: [1.0, 0.0, 0.0],
         confidence: 0.9,
@@ -714,14 +698,8 @@ async fn a_scorer_line_billing_cannot_price_is_dropped_and_the_real_charge_still
     .await;
     assert_eq!(res.status, 200, "{}", res.body);
     let calls = b.billing.calls();
-    assert_eq!(
-        calls.len(),
-        3,
-        "hold, commit refused, commit again: {calls:?}"
-    );
-    assert!(calls[1].body.get("auxiliary").is_some());
-    assert!(calls[2].body.get("auxiliary").is_none());
-    assert!(calls[2].key.ends_with(":noaux"));
+    assert_eq!(calls.len(), 2, "hold and one commit: {calls:?}");
+    assert!(calls[1].body.get("auxiliary").is_none());
     assert_eq!(b.billing.balance("user", "alice"), BALANCE - 35_000);
 }
 

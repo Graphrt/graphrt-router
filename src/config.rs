@@ -51,6 +51,11 @@ pub struct ConfirmConfig {
     pub ttl_secs: u64,
     /// Refuse the bare `x-graphrt-confirm: true`; only a token from a 402 confirms.
     pub require_token: bool,
+    /// How long one confirmation covers the later calls of the same run (`x-graphrt-run-id`),
+    /// in seconds. 0 = every expensive call is confirmed on its own.
+    pub run_ttl_secs: u64,
+    /// What a run may use without being asked again, in percent of the balance at the confirmation.
+    pub run_cap_pct: u32,
 }
 
 impl std::fmt::Debug for ConfirmConfig {
@@ -59,6 +64,8 @@ impl std::fmt::Debug for ConfirmConfig {
             .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
             .field("ttl_secs", &self.ttl_secs)
             .field("require_token", &self.require_token)
+            .field("run_ttl_secs", &self.run_ttl_secs)
+            .field("run_cap_pct", &self.run_cap_pct)
             .finish()
     }
 }
@@ -394,7 +401,15 @@ impl Config {
             secret: get("ROUTER_CONFIRM_SECRET").filter(|v| !v.trim().is_empty()),
             ttl_secs: number(&get, "ROUTER_CONFIRM_TTL_SECS", 120_u64)?,
             require_token: flag(get("ROUTER_CONFIRM_REQUIRE_TOKEN")),
+            run_ttl_secs: number(&get, "ROUTER_CONFIRM_RUN_TTL_SECS", 1_800_u64)?,
+            run_cap_pct: number(&get, "ROUTER_CONFIRM_RUN_CAP_PCT", 50_u32)?,
         };
+        if confirm.run_cap_pct > 100 {
+            return Err(ConfigError::Invalid {
+                name: "ROUTER_CONFIRM_RUN_CAP_PCT",
+                reason: "must be between 0 and 100".into(),
+            });
+        }
         if confirm.secret.as_deref().is_some_and(|s| s.len() < 16) {
             return Err(ConfigError::Invalid {
                 name: "ROUTER_CONFIRM_SECRET",

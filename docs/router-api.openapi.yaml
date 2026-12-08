@@ -260,7 +260,7 @@ paths:
         - { name: x-graphrt-team, in: header, schema: { type: string }, description: 'Team workspace id (ws_...). Charge the team wallet. Needs x-graphrt-actor.' }
         - { name: x-graphrt-actor, in: header, schema: { type: string }, description: Account id of the member that caused the request }
         - { name: x-graphrt-user, in: header, schema: { type: string }, description: Account id. Charge the personal wallet. Do not combine with x-graphrt-team. }
-        - { name: x-graphrt-run-id, in: header, schema: { type: string } }
+        - { name: x-graphrt-run-id, in: header, schema: { type: string }, description: 'Names the run. Once a call of the run is confirmed with a confirm_token, the later calls of the same run (same wallet and actor) are not asked again while the run allowance lasts (ROUTER_CONFIRM_RUN_TTL_SECS, ROUTER_CONFIRM_RUN_CAP_PCT). Answers then carry x-graphrt-run-confirmed.' }
         - { name: x-graphrt-provider-key, in: header, schema: { type: string }, description: Your own provider key. The request is not charged. }
         - { name: x-graphrt-task, in: header, schema: { type: string, maxLength: 32 }, description: 'Task hint for routing, a lower case word such as extract, summarize or analyze. Only read when model is the routed model.' }
         - { name: x-graphrt-confirm, in: header, schema: { type: string }, description: 'The confirm_token of a 402 confirm_required, sent with the same request. Bound to the actor and the request, short lived, works once. The older value true is accepted unless the router requires tokens.' }
@@ -448,6 +448,8 @@ components:
             confirm_token: { type: string, description: 'Only for confirm_required. Send it back as x-graphrt-confirm with the same request.' }
             confirm_expires_in_secs: { type: integer, description: Only for confirm_required }
             confirm_rejected: { type: string, enum: [invalid, expired, not_for_this_request, already_used], description: 'Only for confirm_required, when a token you sent was refused' }
+            run_confirm: { type: boolean, description: 'Only for confirm_required, when the request named a run: confirming covers the rest of the run' }
+            run_confirm_ended: { type: string, enum: [exhausted, expired], description: 'Only for confirm_required: why the confirmation of the run no longer covers this call' }
             resumable: { type: boolean, description: 'True for insufficient_credit (after a top up the same step can be sent again), false for trial_hold_limit_exceeded' }
             requested_micro: { type: integer, format: int64 }
             available_micro: { type: integer, format: int64 }

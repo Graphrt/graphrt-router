@@ -124,12 +124,56 @@ impl TierWeights {
     }
 }
 
-/// Tokens a scorer spent at a paid service. Billed as an auxiliary line of the commit.
+/// Tokens a scorer spent at a paid service. The person is **never** charged for them: routing
+/// is ours to pay. They are only recorded (see [`note_absorbed_helper`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScorerCost {
     pub provider: &'static str,
     pub model: String,
     pub input_tokens: u64,
+}
+
+/// What Jev costs us per million input tokens, in micro USD (the plan counts $0.042). Only used
+/// to make the internal figure; nothing is sold with it. Update it when TypeSafe changes its price.
+pub const JEV_USD_MICRO_PER_MTOK: u64 = 42_000;
+
+static ABSORBED_USD_MICRO: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Micro USD the helpers of this process cost us since it started, for the log line.
+pub fn absorbed_usd_micro() -> u64 {
+    ABSORBED_USD_MICRO.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// What a helper call costs us, rounded up, in micro USD.
+pub fn helper_cost_usd_micro(input_tokens: u64) -> u64 {
+    input_tokens
+        .saturating_mul(JEV_USD_MICRO_PER_MTOK)
+        .div_ceil(1_000_000)
+}
+
+/// Record a helper call that Graphrt pays for (the hosted scorer). It leaves one structured log
+/// line (`event=helper_cost_absorbed`) with the tokens and the cost in micro USD, plus the running
+/// total of this process, so what we carry for routing can be added up from the logs. Never sent
+/// to billing and never part of any charge.
+pub fn note_absorbed_helper(request_id: &str, cost: &ScorerCost) {
+    if cost.input_tokens == 0 {
+        return;
+    }
+    let usd_micro = helper_cost_usd_micro(cost.input_tokens);
+    let total = ABSORBED_USD_MICRO
+        .fetch_add(usd_micro, std::sync::atomic::Ordering::Relaxed)
+        .saturating_add(usd_micro);
+    tracing::info!(
+        target: "graphrt_router::routing",
+        event = "helper_cost_absorbed",
+        request_id,
+        provider = cost.provider,
+        model = %cost.model,
+        input_tokens = cost.input_tokens,
+        cost_usd_micro = usd_micro,
+        process_total_usd_micro = total,
+        "routing helper paid by Graphrt, not charged to the user"
+    );
 }
 
 #[derive(Debug, Clone)]
