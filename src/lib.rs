@@ -76,6 +76,12 @@ pub fn build_state(config: &Config) -> anyhow::Result<app::AppState> {
         .context("could not build the azure openai client")?;
         registry = registry.with(Arc::new(azure));
     }
+    // After the others, so no name they serve changes hands. Their names share no prefix.
+    for c in &config.compat {
+        let provider = OpenAiProvider::compatible(c.vendor, c.base_url.clone(), c.api_key.clone())
+            .with_context(|| format!("could not build the {} client", c.vendor.id))?;
+        registry = registry.with(Arc::new(provider));
+    }
     if config.enable_mock_provider {
         registry = registry.with(Arc::new(MockProvider::new()));
     }

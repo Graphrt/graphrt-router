@@ -6,6 +6,8 @@ use std::time::Duration;
 
 use thiserror::Error;
 
+use crate::provider::compat::Vendor;
+
 #[derive(Debug, Error)]
 pub enum ConfigError {
     #[error("{name} is not valid: {reason}")]
@@ -183,6 +185,9 @@ pub struct Config {
     pub azure_openai_api_version: String,
     pub gemini_base_url: String,
     pub gemini_api_key: Option<String>,
+    /// The OpenAI compatible vendors this router serves (`provider/compat.rs`), each with the
+    /// router's own key when one is set. Without a key a vendor only works with the caller's key.
+    pub compat: Vec<CompatEnv>,
     pub enable_mock_provider: bool,
     /// Billing service. Without it the router runs with `NoopMeter`.
     pub billing: Option<BillingConfig>,
@@ -199,6 +204,46 @@ pub struct Config {
     /// Browser origins allowed to call the API (`ROUTER_CORS_ORIGINS`, comma separated, exact
     /// `https://host` values). Empty: no CORS headers, as before.
     pub cors_origins: Vec<String>,
+}
+
+/// One OpenAI compatible vendor as the environment describes it.
+#[derive(Clone)]
+pub struct CompatEnv {
+    pub vendor: &'static Vendor,
+    /// Another address than the vendor's own (`<VENDOR>_BASE_URL`).
+    pub base_url: Option<String>,
+    /// The router's own key (`<VENDOR>_API_KEY`).
+    pub api_key: Option<String>,
+}
+
+/// The vendors of `provider/compat.rs`, minus the ones `ROUTER_DISABLE_PROVIDERS` names (comma
+/// separated provider ids). A disabled vendor is not served at all, not even with a caller's key.
+fn compat_vendors(get: &impl Fn(&str) -> Option<String>) -> Result<Vec<CompatEnv>, ConfigError> {
+    let disabled: Vec<String> = get("ROUTER_DISABLE_PROVIDERS")
+        .unwrap_or_default()
+        .split(',')
+        .map(|p| p.trim().to_ascii_lowercase())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if let Some(unknown) = disabled
+        .iter()
+        .find(|id| crate::provider::compat::vendor(id).is_none())
+    {
+        return Err(ConfigError::Invalid {
+            name: "ROUTER_DISABLE_PROVIDERS",
+            reason: format!("{unknown} is not one of deepseek, qwen, moonshot, zhipu, minimax"),
+        });
+    }
+    let set = |name: &str| get(name).filter(|v| !v.trim().is_empty());
+    Ok(crate::provider::compat::VENDORS
+        .iter()
+        .filter(|v| !disabled.iter().any(|d| d == v.id))
+        .map(|vendor| CompatEnv {
+            vendor,
+            base_url: set(vendor.base_url_env),
+            api_key: set(vendor.key_env),
+        })
+        .collect())
 }
 
 /// When a provider is given up on, and what happens next.
@@ -300,6 +345,14 @@ impl std::fmt::Debug for Config {
             .field("openai_api_key", &self.openai_api_key.is_some())
             .field("gemini_base_url", &self.gemini_base_url)
             .field("gemini_api_key", &self.gemini_api_key.is_some())
+            .field(
+                "compat",
+                &self
+                    .compat
+                    .iter()
+                    .map(|c| (c.vendor.id, c.api_key.is_some()))
+                    .collect::<Vec<_>>(),
+            )
             .field("resilience", &self.resilience)
             .field("enable_mock_provider", &self.enable_mock_provider)
             .field("billing_url", &self.billing.as_ref().map(|b| &b.url))
@@ -562,6 +615,7 @@ impl Config {
             gemini_base_url: get("GEMINI_BASE_URL")
                 .unwrap_or_else(|| "https://generativelanguage.googleapis.com".into()),
             gemini_api_key: get("GEMINI_API_KEY").filter(|k| !k.trim().is_empty()),
+            compat: compat_vendors(&get)?,
             enable_mock_provider: flag(get("ROUTER_ENABLE_MOCK")),
             billing,
             limits,

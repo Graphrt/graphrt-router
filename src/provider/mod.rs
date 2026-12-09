@@ -10,6 +10,7 @@ use thiserror::Error;
 
 pub mod anthropic;
 pub mod breaker;
+pub mod compat;
 pub mod fallback;
 pub mod gemini;
 pub mod mock;
@@ -432,6 +433,11 @@ pub trait Provider: Send + Sync {
     fn id(&self) -> &'static str;
     /// Whether this provider serves the model name.
     fn supports(&self, model: &str) -> bool;
+    /// Whether the router has a key of its own for this provider. Without one, only a caller
+    /// who brings a key is served.
+    fn configured(&self) -> bool {
+        true
+    }
     /// What this provider can do with pictures when it serves `model`.
     fn images(&self, _model: &str) -> ImageSupport {
         ImageSupport::None

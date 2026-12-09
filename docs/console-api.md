@@ -13,7 +13,7 @@ shown to the sign in service like any account token. A service token or an API k
 | `GET /v1/usage?before=&limit=` | Requests of the personal wallet, newest first. `next_before` continues |
 | `GET /v1/usage/summary?days=` | Totals per day and per model, today and this month, the route fee and the free allowance left (the dashboard) |
 | `GET /v1/byok` | BYOK: mode, model pool, stored provider keys (last 4 characters only) and the models on offer |
-| `PUT /v1/byok/keys/{provider}` `{api_key, label?, endpoint?, workspace_id?}` | Store the key of `anthropic`, `openai`, `gemini` or `azure` (Azure also needs `endpoint`, an Anthropic key that is not scoped to one workspace needs `workspace_id`). The key is never returned |
+| `PUT /v1/byok/keys/{provider}` `{api_key, label?, endpoint?, workspace_id?}` | Store the key of `anthropic`, `openai`, `gemini`, `azure`, `deepseek`, `qwen`, `moonshot`, `zhipu` or `minimax` (Azure also needs `endpoint`, an Anthropic key that is not scoped to one workspace needs `workspace_id`). The key is never returned |
 | `DELETE /v1/byok/keys/{provider}` | Remove it for good. Removing the last key puts the account back in `credit` mode |
 | `PUT /v1/byok/settings` `{mode, pool}` | `mode` is `credit` or `byok`. `pool` is `{"lite": [models], "standard": [...], "pro": [...]}` |
 | `POST /v1/trial/claim` `{device_id}` | Claim the trial credit. Needs `Idempotency-Key`. Billing decides |
@@ -49,6 +49,9 @@ Graphrt charges only the **route fee** (the routing, the Jev scoring, the fallba
 - `mode: "byok"` needs a key for the provider of every model in the pool (`400 byok_key_missing`).
 - **Pool.** Models come from the routing config (`GET /v1/byok` lists them as `catalog`), and an Azure
   deployment of the person's own resource as `azure/<deployment>`. The order is the order they are tried.
+  The models of DeepSeek, Qwen, Moonshot, Zhipu and MiniMax are in the catalog with `tier: null` (they are
+  in no hosted tier; the person chooses the tier they serve), and a newer name of one of these vendors is
+  accepted before the catalog lists it ([china-models.md](china-models.md)).
 - **Which model answers.** `graphrt-auto`: the scorer picks the tier as usual, then the first model of the
   person's list for that tier that has a key; a model that fails passes the request to the next one of the
   list. A tier with no usable model uses the nearest tier above, then below (`x-graphrt-tier` says which).

@@ -18,12 +18,23 @@ use serde_json::Value;
 use tokio::time::Instant;
 
 use crate::meter::{ByokWho, ConsoleError, Meter};
-use crate::provider::Credentials;
+use crate::provider::{Credentials, compat};
 use crate::routing::Tier;
 use crate::routing::config::RoutingConfig;
 
-/// Providers a key can be stored for. Each has an adapter in `provider/`.
-pub const PROVIDERS: [&str; 4] = ["anthropic", "openai", "azure", "gemini"];
+/// Providers a key can be stored for. Each has an adapter in `provider/`; the last five are the
+/// OpenAI compatible vendors of `provider/compat.rs`.
+pub const PROVIDERS: [&str; 9] = [
+    "anthropic",
+    "openai",
+    "azure",
+    "gemini",
+    "deepseek",
+    "qwen",
+    "moonshot",
+    "zhipu",
+    "minimax",
+];
 /// How long billing's answer about an account is remembered. A new key, a removed key or a
 /// changed pool made through this router is forgotten at once; one made elsewhere shows within this.
 pub const RESOLVE_TTL: Duration = Duration::from_secs(15);
@@ -246,6 +257,30 @@ pub fn catalog(cfg: &RoutingConfig) -> Vec<CatalogEntry> {
     out
 }
 
+/// [`catalog`], plus the models of the OpenAI compatible vendors that `serves` (the router has
+/// the vendor switched on). They are in no tier until the routing config puts them in one, so a
+/// person can choose them for their own keys without them being part of hosted routing.
+#[must_use]
+pub fn catalog_with_vendors(
+    cfg: &RoutingConfig,
+    serves: &dyn Fn(&str) -> bool,
+) -> Vec<CatalogEntry> {
+    let mut out = catalog(cfg);
+    for vendor in &compat::VENDORS {
+        for known in vendor.models {
+            if serves(known.id) && !out.iter().any(|c| c.model == known.id) {
+                out.push(CatalogEntry {
+                    model: known.id.to_owned(),
+                    provider: vendor.id.to_owned(),
+                    tier: None,
+                });
+            }
+        }
+    }
+    out.sort_by(|a, b| (a.tier, &a.model).cmp(&(b.tier, &b.model)));
+    out
+}
+
 /// An Anthropic workspace id, for a key that is not scoped to one.
 #[must_use]
 pub fn valid_workspace_id(id: &str) -> bool {
@@ -276,7 +311,11 @@ pub fn check_pool(pool: &Pool, catalog: &[CatalogEntry]) -> Result<Pool, String>
         let mut list: Vec<String> = Vec::new();
         for m in models {
             let m = m.trim();
-            if !catalog.iter().any(|c| c.model == m) && !valid_azure_model(m) {
+            // A vendor's newer model can be saved before the catalog knows its name.
+            let offered = catalog.iter().any(|c| c.model == m)
+                || valid_azure_model(m)
+                || compat::valid_model_name(m);
+            if !offered {
                 return Err(format!("the model {m} is not offered"));
             }
             if !list.iter().any(|x| x == m) {
@@ -301,6 +340,11 @@ pub fn provider_in_catalog(model: &str, catalog: &[CatalogEntry]) -> Option<Stri
         .find(|c| c.model == model)
         .map(|c| c.provider.clone())
         .or_else(|| valid_azure_model(model).then(|| "azure".to_owned()))
+        .or_else(|| {
+            compat::valid_model_name(model)
+                .then(|| compat::vendor_of_model(model).map(|v| v.id.to_owned()))
+                .flatten()
+        })
 }
 
 /// What a key has to look like before billing stores it. Providers do the real check on the first

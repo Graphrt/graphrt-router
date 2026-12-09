@@ -1239,6 +1239,14 @@ async fn list_models(State(state): State<AppState>) -> Result<Json<serde_json::V
     if let Some(planner) = &state.planner {
         ids.push(planner.auto_model());
     }
+    // The models of the OpenAI compatible vendors are listed without a price too: they are
+    // served with the caller's own key (`byok_only`) until billing prices them.
+    let byok_only: Vec<&str> = crate::provider::compat::VENDORS
+        .iter()
+        .flat_map(|v| v.models.iter().map(|m| m.id))
+        .filter(|id| state.registry.resolve(id).is_some() && !ids.iter().any(|p| p == id))
+        .collect();
+    ids.extend(byok_only.iter().map(|id| (*id).to_owned()));
     ids.sort();
     ids.dedup();
     let auto = state.planner.as_ref().map(|p| p.auto_model());
@@ -1267,6 +1275,7 @@ async fn list_models(State(state): State<AppState>) -> Result<Json<serde_json::V
             serde_json::json!({
                 "id": id, "object": "model", "created": 0, "owned_by": "graphrt",
                 "vision": vision, "input_modalities": input,
+                "byok_only": byok_only.contains(&id.as_str()),
             })
         })
         .collect();
@@ -1287,7 +1296,11 @@ fn byok_catalog(state: &AppState) -> Vec<crate::byok::CatalogEntry> {
     state
         .planner
         .as_ref()
-        .map(|p| crate::byok::catalog(&p.store().current()))
+        .map(|p| {
+            crate::byok::catalog_with_vendors(&p.store().current(), &|m| {
+                state.registry.resolve(m).is_some()
+            })
+        })
         .unwrap_or_default()
 }
 
@@ -1560,6 +1573,19 @@ async fn chat_completions(
         return Err(ctx.fail(ApiError::invalid_request(
             "routing_needs_credit",
             "the routed model cannot be used with your own provider key; name the model you want",
+        )));
+    }
+
+    // A vendor the router holds no key for serves a caller's own key only. Said here, before any
+    // hold is asked of billing, so such a model can never be sold as hosted by accident.
+    if !byok
+        && let Some(only) = &named
+        && !only.provider.configured()
+        && crate::provider::compat::vendor(only.provider.id()).is_some()
+    {
+        return Err(ctx.fail(ApiError::invalid_request(
+            "model_byok_only",
+            "this model is served with your own provider key only: store the key in the console (BYOK) or send it in x-graphrt-provider-key",
         )));
     }
 
