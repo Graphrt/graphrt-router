@@ -118,6 +118,25 @@ before its first token` (target `graphrt_router::provider`) has `thinking_starte
 `first_token_ms` for each such call, and `provider stream dropped before its first token` has
 `thinking_started_ms` when the model was reasoning when it was dropped.
 
+The request line (`request done`, target `graphrt_router::request`) of **every stream** has
+`first_token_ms`: from the moment the provider that answered was asked to its first token (text, a
+tool call, or the end of an empty answer), whichever provider it was. `thinking_started_ms` is
+there too when the model said it was reasoning before that token, and `request_first_token_ms` is
+the same moment counted from the arrival of the request, so it holds the time spent on the
+providers that were passed over: it is what the caller waited. A normal (not streamed) call has
+none of the three. The same two provider times are in `x_graphrt` of the usage chunk (see
+`routing.md`).
+
+What the second run of round 21 showed (9 Dec 2026, 15 builder calls): the reasoning is counted in
+`max_tokens`, and it is most of the wait. Sonnet 5.5 took 111 and 118 s to its first token on the
+two calls that then stopped at `max_tokens` 16,000 one second later (nearly all of the 16,000 went
+to reasoning, about 135 tokens per second), and 83 and 90 s on the two that followed. Opus 5.5 said
+it was reasoning at 0 ms on both first drafts (28,000 input tokens) and had no token at 120 s, so
+both were a `thinking_timeout` and the backup answered. The marker is recognised; the model needs
+longer than the wait. Whether to wait longer or to ask for less reasoning (`output_config.effort`,
+not sent today, so Opus runs at its default `medium` and Sonnet at `high`) changes price and
+quality and is the owner's call.
+
 The wait for a first token is `ROUTER_FIRST_TOKEN_TIMEOUT_SECS` plus one second per 2,000 input
 tokens above 16,000, at most twice the base (a 50,000 token prompt waits 47 s of 30 s).
 

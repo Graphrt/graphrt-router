@@ -62,6 +62,14 @@ pub struct RequestLog<'a> {
     pub usage: Usage,
     pub usage_estimated: bool,
     pub latency: Duration,
+    /// A stream only: from the moment the provider that answered was asked to its first token
+    /// (text, a tool call, or the end of an empty answer).
+    pub first_token_ms: Option<u64>,
+    /// A stream whose model said it was reasoning before that token: when it said so.
+    pub thinking_started_ms: Option<u64>,
+    /// A stream only: from the arrival of the request to that first token. The providers that
+    /// were passed over first are in this one, so it is what the caller waited.
+    pub request_first_token_ms: Option<u64>,
     pub route: Option<&'a RouteInfo>,
 }
 
@@ -86,6 +94,9 @@ impl RequestLog<'_> {
             reasoning_tokens = self.usage.reasoning,
             usage_estimated = self.usage_estimated,
             latency_ms,
+            first_token_ms = self.first_token_ms,
+            thinking_started_ms = self.thinking_started_ms,
+            request_first_token_ms = self.request_first_token_ms,
             tier = self.route.map(|r| r.tier),
             scored_by = self.route.map(|r| r.scored_by),
             route_fallback = self.route.and_then(|r| r.fallback_reason),

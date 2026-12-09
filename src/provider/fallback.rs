@@ -96,6 +96,23 @@ pub struct Served {
     pub skipped: Vec<Skipped>,
     /// The breaker of the provider that answered, when breakers are in use.
     pub breaker: Option<Arc<CircuitBreaker>>,
+    /// How long the provider that answered took to its first token. Set for every stream,
+    /// `None` for a normal call.
+    pub first_token: Option<FirstToken>,
+}
+
+/// When the first token of a stream came, counted from the moment its provider was asked (the
+/// providers that were passed over before it are not in this number).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FirstToken {
+    /// To the first token: text, a tool call, or the end of an empty answer.
+    pub first_token_ms: u64,
+    /// When the model said it was reasoning, if it did.
+    pub thinking_started_ms: Option<u64>,
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 /// One candidate that did not answer.
@@ -336,6 +353,7 @@ where
                             passed_over,
                             skipped,
                             breaker,
+                            first_token: None,
                         },
                     ));
                 }
@@ -479,7 +497,7 @@ pub async fn chat_stream_in(
     scope: Option<&str>,
     settings: &FallbackSettings,
 ) -> Result<(EventStream, Served), ProviderError> {
-    run(
+    let ((stream, first_token), mut served) = run(
         candidates,
         health,
         scope,
@@ -487,6 +505,7 @@ pub async fn chat_stream_in(
         estimate::input_tokens(norm),
         |i| async move {
             let c = &candidates[i];
+            let asked = tokio::time::Instant::now();
             let stream = c
                 .provider
                 .chat_stream(
@@ -496,10 +515,12 @@ pub async fn chat_stream_in(
                 .await?;
             let budget =
                 first_token_budget(settings.first_token_timeout, estimate::input_tokens(norm));
-            prime(stream, budget, settings.attempt_timeout).await
+            prime(stream, budget, settings.attempt_timeout, asked).await
         },
     )
-    .await
+    .await?;
+    served.first_token = Some(first_token);
+    Ok((stream, served))
 }
 
 /// Read a stream up to its first token. Usage reports that come before it are kept and handed
@@ -507,15 +528,20 @@ pub async fn chat_stream_in(
 ///
 /// A model that says it is reasoning is given `thinking_timeout` (counted from the start) for its
 /// first token instead of `timeout`, when that is longer: the silence is the model at work.
+///
+/// `asked` is when the provider was called. The times that come back are counted from it, so
+/// they hold the wait for the provider's headers too; the two waits are counted from here.
 async fn prime(
     mut stream: EventStream,
     timeout: Duration,
     thinking_timeout: Duration,
-) -> Result<EventStream, ProviderError> {
+    asked: tokio::time::Instant,
+) -> Result<(EventStream, FirstToken), ProviderError> {
     let mut held: Vec<Result<StreamEvent, ProviderError>> = Vec::new();
     let opened = tokio::time::Instant::now();
     let mut deadline = opened + timeout;
     let mut thinking = false;
+    let mut thinking_started_ms: Option<u64> = None;
     loop {
         let next = tokio::time::timeout_at(deadline, stream.next())
             .await
@@ -533,6 +559,7 @@ async fn prime(
             Some(Ok(StreamEvent::Thinking)) => {
                 if !thinking {
                     thinking = true;
+                    thinking_started_ms = Some(millis(asked.elapsed()));
                     deadline = opened + timeout.max(thinking_timeout);
                 }
             }
@@ -548,7 +575,14 @@ async fn prime(
             }
         }
     }
-    Ok(Box::pin(futures_util::stream::iter(held).chain(stream)))
+    let first_token = FirstToken {
+        first_token_ms: millis(asked.elapsed()),
+        thinking_started_ms,
+    };
+    Ok((
+        Box::pin(futures_util::stream::iter(held).chain(stream)),
+        first_token,
+    ))
 }
 
 #[cfg(test)]
@@ -1052,6 +1086,24 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn every_stream_has_a_first_token_time_and_a_normal_call_has_none() {
+        let r = rig();
+        let (stream, served) =
+            chat_stream(&r.chain, &req(), &Credentials::default(), None, &settings())
+                .await
+                .expect("a streams");
+        let timing = served.first_token.expect("a stream has a first token time");
+        assert_eq!(timing.thinking_started_ms, None, "it did not reason");
+        assert!(timing.first_token_ms < 200, "{timing:?}");
+        drop(stream);
+
+        let (_, served) = chat(&r.chain, &req(), &Credentials::default(), None, &settings())
+            .await
+            .expect("a answers");
+        assert_eq!(served.first_token, None);
+    }
+
+    #[tokio::test]
     async fn a_model_that_is_reasoning_gets_the_time_of_a_whole_call_for_its_first_token() {
         let r = rig();
         let patient = FallbackSettings {
@@ -1075,6 +1127,14 @@ mod tests {
                 .expect("a streams");
         assert_eq!((served.provider, served.index), ("a", 0));
         assert_eq!(r.b.calls(), 0);
+        // How long it reasoned is known to whoever logs the call.
+        let timing = served.first_token.expect("a stream has a first token time");
+        let began = timing.thinking_started_ms.expect("it said it reasoned");
+        assert!(began < 400, "the marker came at once: {timing:?}");
+        assert!(
+            (400..5_000).contains(&timing.first_token_ms),
+            "the first token came after the reasoning: {timing:?}"
+        );
         let mut kinds = Vec::new();
         let mut text = String::new();
         while let Some(Ok(ev)) = stream.next().await {
@@ -1119,6 +1179,11 @@ mod tests {
             started.elapsed() >= Duration::from_millis(250),
             "it had the longer wait, not the first token one"
         );
+        // The time is the backup's own: the 250 ms spent on the first choice is not in it, and
+        // the backup did not reason.
+        let timing = served.first_token.expect("a stream has a first token time");
+        assert!(timing.first_token_ms < 250, "{timing:?}");
+        assert_eq!(timing.thinking_started_ms, None);
         assert!(started.elapsed() < Duration::from_secs(2));
         assert_eq!(r.a.calls(), 1, "a timeout is not retried");
         drop(stream);

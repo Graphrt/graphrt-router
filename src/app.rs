@@ -918,6 +918,9 @@ struct Ctx {
     served: Option<ServedFacts>,
     /// Set when `max_tokens` was lowered to fit the wallet.
     fit: Option<OutputFit>,
+    /// A stream's first token: how long the provider that answered took to it, and how long
+    /// the request had been here by then (the providers passed over before are in that one).
+    first_token: Option<(fallback::FirstToken, Duration)>,
 }
 
 /// What a client may be told about how a routed request was served.
@@ -935,6 +938,8 @@ struct ServedFacts {
     escalated: bool,
     /// `max_tokens` was lowered to fit the wallet.
     output_limit: Option<OutputFit>,
+    /// Set for a stream: how long the provider that answered took to its first token.
+    first_token: Option<fallback::FirstToken>,
 }
 
 impl ServedFacts {
@@ -968,6 +973,12 @@ impl ServedFacts {
             "fallback_reason": self.is_fallback().then(|| self.reason_text()),
             "escalated": self.escalated,
         });
+        if let (Some(t), Some(obj)) = (&self.first_token, v.as_object_mut()) {
+            obj.insert("first_token_ms".into(), json!(t.first_token_ms));
+            if let Some(began) = t.thinking_started_ms {
+                obj.insert("thinking_started_ms".into(), json!(began));
+            }
+        }
         if let (Some(fit), Some(obj)) = (&self.output_limit, v.as_object_mut()) {
             obj.insert(
                 "max_tokens".into(),
@@ -1003,6 +1014,11 @@ impl Ctx {
             usage,
             usage_estimated: estimated,
             latency: self.started.elapsed(),
+            first_token_ms: self.first_token.map(|(t, _)| t.first_token_ms),
+            thinking_started_ms: self.first_token.and_then(|(t, _)| t.thinking_started_ms),
+            request_first_token_ms: self
+                .first_token
+                .map(|(_, waited)| u64::try_from(waited.as_millis()).unwrap_or(u64::MAX)),
             route: self.route.as_ref(),
         }
         .emit();
@@ -1018,6 +1034,9 @@ impl Ctx {
 fn note_served(ctx: &mut Ctx, served: &Served, priced_model: &str) {
     ctx.provider_id = served.provider;
     ctx.model.clone_from(&served.model);
+    // A stream comes back from the fallback with its first token in hand, so now is when the
+    // caller stops waiting for it.
+    ctx.first_token = served.first_token.map(|t| (t, ctx.started.elapsed()));
     if let Some(info) = ctx.route.as_mut() {
         info.fallback_hops = served.index;
         let facts = ServedFacts {
@@ -1029,6 +1048,7 @@ fn note_served(ctx: &mut Ctx, served: &Served, priced_model: &str) {
             skipped: served.skipped.clone(),
             escalated: false,
             output_limit: ctx.fit.clone(),
+            first_token: served.first_token,
         };
         info.passed_over = (!served.skipped.is_empty()).then(|| facts.reason_text());
         ctx.served = Some(facts);
@@ -1560,6 +1580,9 @@ async fn chat_completions(
                     usage: Usage::default(),
                     usage_estimated: false,
                     latency: started.elapsed(),
+                    first_token_ms: None,
+                    thinking_started_ms: None,
+                    request_first_token_ms: None,
                     route: None,
                 }
                 .emit();
@@ -1579,6 +1602,7 @@ async fn chat_completions(
         route: None,
         served: None,
         fit: None,
+        first_token: None,
     };
 
     if planner.is_some() && own_key {

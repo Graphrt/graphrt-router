@@ -250,6 +250,14 @@ async fn a_stream_header_is_the_ceiling_and_the_last_chunk_says_what_was_priced(
         .expect("a chunk with x_graphrt");
     assert_eq!(usage_chunk["x_graphrt"]["priced_model"], "beta-lite");
     assert_eq!(usage_chunk["x_graphrt"]["tier_model"], "alpha-lite");
+    // A stream says how long the provider that answered took to its first token. It did not
+    // reason, so there is no time for that.
+    assert!(usage_chunk["x_graphrt"]["first_token_ms"].is_u64());
+    assert!(
+        usage_chunk["x_graphrt"]
+            .get("thinking_started_ms")
+            .is_none()
+    );
     r.billing.wait_for_calls(2).await;
     // 12 in and 3 out is 27,000 at the tier's rate.
     assert_eq!(r.billing.balance("user", "alice"), BALANCE - 13_500);
