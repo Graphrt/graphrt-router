@@ -60,6 +60,8 @@ Every routed answer has headers, and the JSON body (or the usage chunk of a stre
 | `x-graphrt-fallback: true` | `fallback` | a backup answered |
 | `x-graphrt-fallback-reason` | `fallback_reason` | `model:reason[/detail]`, comma separated, e.g. `claude-sonnet-5-5:unavailable/timeout` |
 | `x-graphrt-escalated: true` | `escalated` | redone one tier up |
+| (none) | `first_token_ms` | **a stream only**, in the usage chunk: milliseconds from the moment the provider that answered was asked to its first token (text, a tool call, or the end of an empty answer). The providers passed over before it are not in this number |
+| (none) | `thinking_started_ms` | a stream whose model said it was reasoning before that token: when it said so, counted the same way. Absent when it did not |
 
 ## Leaning Jev's weights for a task hint
 
