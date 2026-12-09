@@ -292,6 +292,8 @@ async fn gemini_gets_the_seed_and_claude_is_not_sent_one() {
     assert_eq!(r.status, 200, "{}", r.body);
     let seen = fake.seen.lock().unwrap();
     assert!(seen[0].1.get("seed").is_none() && seen[0].1.get("reasoning_effort").is_none());
+    // Claude takes the effort under its own name.
+    assert_eq!(seen[0].1["output_config"]["effort"], "high");
 }
 
 #[tokio::test]

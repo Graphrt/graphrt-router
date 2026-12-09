@@ -62,6 +62,9 @@ pub struct RequestLog<'a> {
     pub usage: Usage,
     pub usage_estimated: bool,
     pub latency: Duration,
+    /// `reasoning_effort` the caller asked for (`none`, `minimal`, `low`, `medium`, `high`),
+    /// before it is put in the words of the provider. Absent when the caller sent none.
+    pub reasoning_effort: Option<&'a str>,
     /// A stream only: from the moment the provider that answered was asked to its first token
     /// (text, a tool call, or the end of an empty answer).
     pub first_token_ms: Option<u64>,
@@ -94,6 +97,7 @@ impl RequestLog<'_> {
             reasoning_tokens = self.usage.reasoning,
             usage_estimated = self.usage_estimated,
             latency_ms,
+            reasoning_effort = self.reasoning_effort,
             first_token_ms = self.first_token_ms,
             thinking_started_ms = self.thinking_started_ms,
             request_first_token_ms = self.request_first_token_ms,

@@ -371,6 +371,48 @@ fn system_json(blocks: &[&str], marks: &[usize]) -> Value {
     Value::Array(out)
 }
 
+/// Does this Claude model take `output_config.effort`? Opus from 4.5, Sonnet from 4.6, Haiku
+/// from 5, and Fable and Mythos. The older ones answer 400 to the field, so they are not sent it.
+///
+/// A model name is `claude-<family>-<major>[-<minor>][-<date>]`; the Claude 3 names
+/// (`claude-3-5-sonnet-...`) start with the number and are all too old.
+fn takes_effort(model: &str) -> bool {
+    let mut parts = model.strip_prefix("claude-").unwrap_or(model).split('-');
+    let family = parts.next().unwrap_or("");
+    let Some(major) = parts.next().and_then(|p| p.parse::<u32>().ok()) else {
+        return false;
+    };
+    // A date (`20250514`) right after the major means there is no minor.
+    let minor = parts
+        .next()
+        .filter(|p| p.len() <= 2)
+        .and_then(|p| p.parse::<u32>().ok())
+        .unwrap_or(0);
+    match family {
+        "fable" | "mythos" => true,
+        "opus" => (major, minor) >= (4, 5),
+        "sonnet" => (major, minor) >= (4, 6),
+        "haiku" => major >= 5,
+        _ => false,
+    }
+}
+
+/// The `output_config.effort` to send: what the caller asked for (`reasoning_effort`), in
+/// Claude's words. Claude has no level under `low` and the current models cannot stop
+/// reasoning, so `none` and `minimal` are `low`. Nothing is sent when the caller did not ask
+/// (the model's own default applies) or the model does not know the field.
+fn effort(req: &NormalizedRequest) -> Option<&'static str> {
+    if !takes_effort(&req.model) {
+        return None;
+    }
+    match req.reasoning_effort.as_deref()? {
+        "none" | "minimal" | "low" => Some("low"),
+        "medium" => Some("medium"),
+        "high" => Some("high"),
+        _ => None,
+    }
+}
+
 fn request_body(req: &NormalizedRequest, stream: bool, policy: CachePolicy) -> Value {
     let marks = breakpoints(req, policy);
     let messages: Vec<Value> = req
@@ -412,6 +454,9 @@ fn request_body(req: &NormalizedRequest, stream: bool, policy: CachePolicy) -> V
         }
         if !req.stop.is_empty() {
             obj.insert("stop_sequences".into(), json!(req.stop));
+        }
+        if let Some(effort) = effort(req) {
+            obj.insert("output_config".into(), json!({ "effort": effort }));
         }
         if !req.tools.is_empty() {
             let tools: Vec<Value> = req
@@ -884,6 +929,39 @@ mod tests {
 
     fn events(kind: &str, data: &serde_json::Value) -> Result<Vec<StreamEvent>, ProviderError> {
         translate(Some(kind), &data.to_string(), &mut ToolIndexer::default())
+    }
+
+    #[test]
+    fn effort_is_for_the_models_that_know_it() {
+        for model in [
+            "claude-opus-5-5",
+            "claude-opus-5",
+            "claude-opus-4-8",
+            "claude-opus-4-5",
+            "claude-opus-4-5-20251101",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5",
+            "claude-sonnet-4-6",
+            "claude-haiku-5-5",
+            "claude-fable-5-2",
+            "claude-mythos-5-2",
+        ] {
+            assert!(super::takes_effort(model), "{model}");
+        }
+        for model in [
+            "claude-opus-4-1",
+            "claude-opus-4-20250514",
+            "claude-sonnet-4-5",
+            "claude-sonnet-4-5-20250929",
+            "claude-sonnet-4-20250514",
+            "claude-haiku-4-5",
+            "claude-3-5-sonnet-20241022",
+            "claude-3-haiku-20240307",
+            "claude-2.1",
+            "claude-instant-1.2",
+        ] {
+            assert!(!super::takes_effort(model), "{model}");
+        }
     }
 
     #[test]
