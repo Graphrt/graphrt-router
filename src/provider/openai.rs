@@ -1,4 +1,5 @@
-//! OpenAI Chat Completions adapter, for OpenAI itself and for Azure OpenAI.
+//! OpenAI Chat Completions adapter, for OpenAI itself, for Azure OpenAI and for the vendors
+//! that speak the same shape (`compat.rs`: DeepSeek, Qwen, Moonshot, Zhipu, MiniMax).
 //!
 //! Azure speaks the same Chat Completions bodies and stream chunks. Only the address
 //! (`<endpoint>/openai/deployments/<deployment>/chat/completions?api-version=<version>`),
@@ -14,6 +15,7 @@ use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::compat::Vendor;
 use super::sse::SseDecoder;
 use super::stream::{
     ToolIndexer, error_for_status, is_billing_message, retry_after, spawn_stream, transport_error,
@@ -32,7 +34,11 @@ pub const AZURE_PREFIX: &str = "azure/";
 #[derive(Clone)]
 enum Flavor {
     OpenAi,
-    Azure { api_version: String },
+    Azure {
+        api_version: String,
+    },
+    /// Another vendor's OpenAI compatible API. `base_url` already has the vendor's path prefix.
+    Compat(&'static Vendor),
 }
 
 pub struct OpenAiProvider {
@@ -73,6 +79,28 @@ impl OpenAiProvider {
         Ok(p)
     }
 
+    /// An OpenAI compatible vendor. `base_url` replaces the vendor's own address (a proxy, a
+    /// regional address, a test server); `/chat/completions` is appended to it.
+    pub fn compatible(
+        vendor: &'static Vendor,
+        base_url: Option<String>,
+        api_key: Option<String>,
+    ) -> Result<Self, reqwest::Error> {
+        let mut p = Self::new(
+            base_url.unwrap_or_else(|| vendor.base_url.to_owned()),
+            api_key,
+        )?;
+        p.flavor = Flavor::Compat(vendor);
+        Ok(p)
+    }
+
+    fn vendor(&self) -> Option<&'static Vendor> {
+        match self.flavor {
+            Flavor::Compat(v) => Some(v),
+            _ => None,
+        }
+    }
+
     fn key<'a>(&'a self, creds: &'a Credentials) -> Result<&'a str, ProviderError> {
         creds
             .api_key
@@ -109,6 +137,14 @@ impl OpenAiProvider {
                     .header("api-key", key)
                     .json(&request_body(&named, stream))
             }
+            Flavor::Compat(vendor) => {
+                let mut body = request_body(req, stream);
+                vendor.adapt(&mut body, req);
+                self.http
+                    .post(format!("{}/chat/completions", self.base_url))
+                    .bearer_auth(key)
+                    .json(&body)
+            }
         };
         if !stream {
             builder = builder.timeout(Duration::from_secs(300));
@@ -120,6 +156,9 @@ impl OpenAiProvider {
         let status = res.status();
         let retry = retry_after(&res);
         let body: Value = res.json().await.unwrap_or(Value::Null);
+        if let Some(vendor) = self.vendor() {
+            return Err(vendor.error(status, retry, &body));
+        }
         let message = body["error"]["message"]
             .as_str()
             .unwrap_or("the provider rejected the request")
@@ -337,12 +376,23 @@ struct WireUsage {
     prompt_tokens_details: Option<PromptDetails>,
     #[serde(default)]
     completion_tokens_details: Option<CompletionDetails>,
+    /// DeepSeek's own name for cached tokens, next to `prompt_tokens_details`.
+    #[serde(default)]
+    prompt_cache_hit_tokens: Option<u64>,
+    /// Kimi K2 reported cached tokens here.
+    #[serde(default)]
+    cached_tokens: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct PromptDetails {
     #[serde(default)]
     cached_tokens: u64,
+    /// Tokens this request wrote to the cache, billed apart: Kimi's name, then Model Studio's.
+    #[serde(default)]
+    cache_write_tokens: u64,
+    #[serde(default)]
+    cache_creation_input_tokens: u64,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -354,23 +404,32 @@ struct CompletionDetails {
 impl WireUsage {
     /// OpenAI counts cached tokens inside `prompt_tokens` and reasoning tokens inside
     /// `completion_tokens`. Billing prices each kind on its own, so they are split out here
-    /// and nothing is counted twice.
+    /// and nothing is counted twice. The compatible vendors do the same; where one reports
+    /// cache writes they are inside `prompt_tokens` too.
     fn normalize(&self) -> Usage {
-        let cached = self
-            .prompt_tokens_details
-            .as_ref()
-            .map_or(0, |d| d.cached_tokens)
+        let details = self.prompt_tokens_details.as_ref();
+        let cached = details
+            .map(|d| d.cached_tokens)
+            .filter(|c| *c > 0)
+            .or(self.prompt_cache_hit_tokens)
+            .or(self.cached_tokens)
+            .unwrap_or(0)
             .min(self.prompt_tokens);
+        let written = details
+            .map_or(0, |d| {
+                d.cache_write_tokens.max(d.cache_creation_input_tokens)
+            })
+            .min(self.prompt_tokens - cached);
         let reasoning = self
             .completion_tokens_details
             .as_ref()
             .map_or(0, |d| d.reasoning_tokens)
             .min(self.completion_tokens);
         Usage {
-            input: self.prompt_tokens - cached,
+            input: self.prompt_tokens - cached - written,
             output: self.completion_tokens - reasoning,
             cache_read: cached,
-            cache_write: 0,
+            cache_write: written,
             reasoning,
         }
     }
@@ -447,7 +506,12 @@ impl Provider for OpenAiProvider {
         match self.flavor {
             Flavor::OpenAi => "openai",
             Flavor::Azure { .. } => "azure",
+            Flavor::Compat(vendor) => vendor.id,
         }
+    }
+
+    fn configured(&self) -> bool {
+        self.api_key.is_some()
     }
 
     fn supports(&self, model: &str) -> bool {
@@ -460,6 +524,7 @@ impl Provider for OpenAiProvider {
             Flavor::Azure { .. } => model
                 .strip_prefix(AZURE_PREFIX)
                 .is_some_and(|deployment| !deployment.is_empty()),
+            Flavor::Compat(vendor) => vendor.supports(model),
         }
     }
 
@@ -468,6 +533,7 @@ impl Provider for OpenAiProvider {
             // The deployment name says nothing about the model; Azure answers a 400 for one that
             // takes no pictures, and that answer is passed on.
             Flavor::Azure { .. } => ImageSupport::InlineAndUrl,
+            Flavor::Compat(vendor) => vendor.images(model),
             Flavor::OpenAi if openai_vision(model) => ImageSupport::InlineAndUrl,
             Flavor::OpenAi => ImageSupport::None,
         }
@@ -479,7 +545,13 @@ impl Provider for OpenAiProvider {
         creds: &Credentials,
     ) -> Result<NormalizedResponse, ProviderError> {
         let res = self.send(req, creds, false).await?;
-        let body: Completion = res.json().await.map_err(|_| ProviderError::Protocol)?;
+        let value: Value = res.json().await.map_err(|_| ProviderError::Protocol)?;
+        // MiniMax reports an error inside a 200.
+        if let Some(err) = self.vendor().and_then(|v| v.body_error(&value)) {
+            return Err(err);
+        }
+        let body: Completion =
+            serde_json::from_value(value).map_err(|_| ProviderError::Protocol)?;
         let choice = body
             .choices
             .into_iter()
@@ -530,6 +602,7 @@ impl Provider for OpenAiProvider {
     ) -> Result<EventStream, ProviderError> {
         let res = self.send(req, creds, true).await?;
         let mut bytes = res.bytes_stream();
+        let vendor = self.vendor();
         Ok(spawn_stream(move |tx| async move {
             let mut decoder = SseDecoder::new();
             let mut tools = ToolIndexer::default();
@@ -548,7 +621,7 @@ impl Provider for OpenAiProvider {
                     return;
                 };
                 for ev in events {
-                    match translate(&ev.data, &mut tools) {
+                    match translate(&ev.data, &mut tools, vendor) {
                         Ok(items) => {
                             for item in items {
                                 if tx.send(Ok(item)).await.is_err() {
@@ -567,12 +640,20 @@ impl Provider for OpenAiProvider {
     }
 }
 
-/// One chunk of an OpenAI stream as zero or more normalized events.
-fn translate(data: &str, tools: &mut ToolIndexer) -> Result<Vec<StreamEvent>, ProviderError> {
+/// One chunk of an OpenAI stream as zero or more normalized events. `vendor` is set for a
+/// compatible vendor, whose own error codes are read first.
+fn translate(
+    data: &str,
+    tools: &mut ToolIndexer,
+    vendor: Option<&'static Vendor>,
+) -> Result<Vec<StreamEvent>, ProviderError> {
     if data.trim() == "[DONE]" {
         return Ok(Vec::new());
     }
     let value: Value = serde_json::from_str(data).map_err(|_| ProviderError::Protocol)?;
+    if let Some(err) = vendor.and_then(|v| v.body_error(&value)) {
+        return Err(err);
+    }
     if value.get("error").is_some() {
         return Err(match value["error"]["type"].as_str() {
             Some("server_error" | "service_unavailable") => ProviderError::Unavailable("upstream"),
@@ -601,6 +682,14 @@ fn translate(data: &str, tools: &mut ToolIndexer) -> Result<Vec<StreamEvent>, Pr
         out.push(StreamEvent::Usage(usage.normalize()));
     }
     if let Some(choice) = value["choices"].get(0) {
+        // Reasoning text of the compatible vendors. It is not passed on; it only says the model
+        // is at work, so the wait for the first token is not taken for silence.
+        if choice["delta"]["reasoning_content"]
+            .as_str()
+            .is_some_and(|r| !r.is_empty())
+        {
+            out.push(StreamEvent::Thinking);
+        }
         if let Some(text) = choice["delta"]["content"].as_str()
             && !text.is_empty()
         {
@@ -689,12 +778,14 @@ mod tests {
         let delta = translate(
             r#"{"choices":[{"delta":{"content":"hi"},"finish_reason":null}]}"#,
             &mut ToolIndexer::default(),
+            None,
         )
         .expect("ok");
         assert!(matches!(delta.as_slice(), [StreamEvent::Delta(t)] if t == "hi"));
         let last = translate(
             r#"{"choices":[],"usage":{"prompt_tokens":4,"completion_tokens":2}}"#,
             &mut ToolIndexer::default(),
+            None,
         )
         .expect("ok");
         assert!(matches!(
@@ -708,6 +799,7 @@ mod tests {
         let stop = translate(
             r#"{"choices":[{"delta":{},"finish_reason":"length"}]}"#,
             &mut ToolIndexer::default(),
+            None,
         )
         .expect("ok");
         assert!(matches!(
@@ -715,18 +807,19 @@ mod tests {
             [StreamEvent::Finish(FinishReason::Length)]
         ));
         assert!(
-            translate("[DONE]", &mut ToolIndexer::default())
+            translate("[DONE]", &mut ToolIndexer::default(), None)
                 .expect("ok")
                 .is_empty()
         );
         assert!(matches!(
-            translate("nope", &mut ToolIndexer::default()),
+            translate("nope", &mut ToolIndexer::default(), None),
             Err(ProviderError::Protocol)
         ));
         assert!(matches!(
             translate(
                 r#"{"error":{"type":"server_error","message":"x"}}"#,
-                &mut ToolIndexer::default()
+                &mut ToolIndexer::default(),
+                None
             ),
             Err(ProviderError::Unavailable(_))
         ));

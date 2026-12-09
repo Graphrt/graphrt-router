@@ -51,6 +51,7 @@ prose after the word may change. Errors inside a stream have the same shape (`da
 | `invalid_response_format` | 400 | `response_format` is not `text`, `json_object` or `json_schema` with a name and a schema |
 | `unsupported_feature`, `unsupported_content`, `unsupported_role` | 400 | Something the router does not serve (the legacy `functions` field, content parts other than `text` and `image_url`, a picture outside a user message, other roles) |
 | `invalid_image`, `unsupported_image_type`, `image_too_large`, `too_many_images` | 400 | A picture the router refuses (see `images.md`): not a picture, bad base64, bytes of another type than the data URL says, an address that is not a public `https` host name, a bad `detail`; a type other than png, jpeg, gif, webp; over 5 MiB; over 10 in a request |
+| `model_byok_only` | 400 | The model is one of an OpenAI compatible vendor (DeepSeek, Qwen, Moonshot, Zhipu, MiniMax) the router holds no key for. It is served with your own key: stored in the console, or sent in `x-graphrt-provider-key`. Nothing was held ([china-models.md](china-models.md)) |
 | `model_no_vision` | 400 | The request has pictures and the model cannot read them (or, for Gemini, cannot take an address). No provider was called and nothing was held. `graphrt-auto` gives this only when no model of any tier can |
 | `routing_needs_credit` | 400 | The routed model cannot be used with your own provider key |
 | `invalid_tools`, `invalid_tool_choice`, `invalid_tool_calls`, `invalid_tool_message` | 400 | Tool calling input is wrong (see `tools.md`) |

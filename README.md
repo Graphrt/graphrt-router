@@ -118,6 +118,8 @@ off (never use it on a public address).
 | `AZURE_OPENAI_ENDPOINT` | none | Address of an Azure OpenAI resource (`https://<resource>.cognitiveservices.azure.com`). Setting it adds the `azure` provider (Chat Completions, tool calls and streaming included). Its models are named `azure/<deployment>`, for example `azure/gpt-5.4-nano`, and the routing config lists them with `"provider": "azure"` |
 | `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_API_VERSION` | none, `2025-04-01-preview` | The resource key (sent as `api-key`) and the `api-version` of the calls |
 | `GEMINI_API_KEY` | none | The router's own Gemini key, from a paid project. `GEMINI_BASE_URL` (default `https://generativelanguage.googleapis.com`) |
+| `DEEPSEEK_API_KEY`, `DASHSCOPE_API_KEY`, `MOONSHOT_API_KEY`, `ZAI_API_KEY`, `MINIMAX_API_KEY` | none | The router's own key for DeepSeek, Qwen (Alibaba Cloud Model Studio, international), Moonshot (Kimi), Zhipu (Z.ai, GLM) and MiniMax. Without one, the vendor's models are served with a caller's own key only (`400 model_byok_only` otherwise). `<NAME>_BASE_URL` replaces the vendor's international address. See [docs/china-models.md](docs/china-models.md) |
+| `ROUTER_DISABLE_PROVIDERS` | none | Comma separated ids out of `deepseek`, `qwen`, `moonshot`, `zhipu`, `minimax`: a vendor named here is not served at all, not even with a caller's key |
 | `ROUTER_BREAKER_FAILURES` | 5 | Failed calls in a row that pause a provider |
 | `ROUTER_BREAKER_WINDOW_SECS` | 30 | The failures have to fall inside this long a stretch |
 | `ROUTER_BREAKER_OPEN_SECS` | 20 | How long a paused provider is left alone before one request probes it |
