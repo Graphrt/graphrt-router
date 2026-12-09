@@ -137,6 +137,44 @@ async fn an_answer_with_nothing_in_it_is_unreadable() {
     );
 }
 
+// Round 21: the prepaid credit of the AI Studio project ran out. Google answers 402 with its
+// billing text. That is our account, not the caller's request: no 400, and no billing text of
+// Google's in what the caller reads.
+#[tokio::test]
+async fn our_google_account_out_of_credit_is_an_unavailable_provider_without_googles_text() {
+    let (url, _fake) = start(Answer::Status(
+        402,
+        json!({"error": {"code": 402, "status": "FAILED_PRECONDITION", "message":
+            "Your prepayment credits are depleted. Please go to AI Studio at https://ai.studio/projects to manage your project and billing."}}),
+        None,
+    ))
+    .await;
+    let router = router_for(&url, Some("k"));
+    let r = send(&router, post(&body(json!({})), &[])).await;
+    assert_eq!(
+        (r.status.as_u16(), r.json()["error"]["code"].as_str()),
+        (502, Some("provider_unavailable")),
+        "{}",
+        r.body
+    );
+    for word in ["prepayment", "ai.studio", "billing", "depleted"] {
+        assert!(!r.body.contains(word), "{word} leaked: {}", r.body);
+    }
+    // With the caller's own key it is the caller's account, and they are told so in our words.
+    let r = send(
+        &router,
+        post(&body(json!({})), &[("x-graphrt-provider-key", "own")]),
+    )
+    .await;
+    assert_eq!(
+        (r.status.as_u16(), r.json()["error"]["code"].as_str()),
+        (402, Some("provider_key_out_of_credit")),
+        "{}",
+        r.body
+    );
+    assert!(!r.body.contains("ai.studio"), "{}", r.body);
+}
+
 #[tokio::test]
 async fn errors_map_and_a_bad_key_is_auth_even_though_google_says_400() {
     let (url, fake) = start(Answer::Status(

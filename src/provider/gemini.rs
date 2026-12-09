@@ -11,7 +11,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::sse::SseDecoder;
-use super::stream::{ToolIndexer, error_for_status, retry_after, spawn_stream, transport_error};
+use super::stream::{
+    ToolIndexer, error_for_status, is_billing_message, retry_after, spawn_stream, transport_error,
+};
 use super::{
     Credentials, EventStream, FinishReason, ImageSource, ImageSupport, NormMessage,
     NormalizedRequest, NormalizedResponse, Provider, ProviderError, ResponseFormat, Role, Segment,
@@ -545,6 +547,12 @@ fn translate(data: &str, tools: &mut ToolIndexer) -> Result<Vec<StreamEvent>, Pr
                 retry_after_secs: None,
             },
             Some("UNAUTHENTICATED" | "PERMISSION_DENIED") => ProviderError::Auth,
+            _ if value["error"]["message"]
+                .as_str()
+                .is_some_and(is_billing_message) =>
+            {
+                ProviderError::Unavailable("billing")
+            }
             _ => ProviderError::Rejected {
                 status: 400,
                 message: value["error"]["message"]

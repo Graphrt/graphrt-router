@@ -364,6 +364,10 @@ pub enum StreamEvent {
     ToolCall(ToolCallDelta),
     Usage(Usage),
     Finish(FinishReason),
+    /// The model is reasoning before it answers. It carries no text and nothing of it goes to
+    /// the client: it only says the provider is at work, so a long silence before the first
+    /// token is not taken for a provider that went quiet.
+    Thinking,
 }
 
 #[derive(Clone, PartialEq, Eq)]

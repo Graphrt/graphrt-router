@@ -20,9 +20,12 @@ under the guard below, so they cannot be backups of a Claude first tier; a deplo
 hosted routing config in the private deploy repo). A replacement is picked later (the price per token has to
 stay under the `pricing_guard` limit of the tier it backs up, see below).
 
-Anthropic's own account running out of credit counts as the provider being unavailable too: a 402, or a 400 whose message
-says the credit balance is too low, billing, or a spend limit. The caller did nothing wrong, so a routed request goes to the next provider of
-its tier, and the circuit breaker pauses Anthropic after a few of them (the log shows `passed_over: unavailable`).
+The router's own account at a provider running out of credit counts as the provider being unavailable too, for every provider: a 402, or a
+400 whose message says so (Anthropic: the credit balance is too low, billing, a spend limit; Google AI Studio: "Your prepayment credits are
+depleted"; OpenAI: "exceeded your current quota"). The caller did nothing wrong, so a routed request goes to the next provider of its tier
+without a retry, the circuit breaker pauses that provider after a few of them (the log shows `passed_over: <model>:unavailable/billing`), and
+the provider's billing text never reaches the caller (they get `provider_unavailable` if nobody else answers). With the caller's own key
+(`x-graphrt-provider-key`) it is the caller's account: they get 402 `provider_key_out_of_credit`.
 
 A provider without a key is still there; its turn in a fallback list is just skipped.
 
@@ -37,8 +40,9 @@ something unreadable, or the router's own key for it is refused. Before that, a 
 `Retry-After` is at most one second) or an upstream error is **tried once more on the same
 provider** after a short random wait (`ROUTER_FALLBACK_RETRY_MS`, 150 ms, up to half as much
 again is added). A `4xx` that is the caller's doing (bad input) is the answer, it is not sent
-elsewhere, unless a provider has already failed (then it may be that backup's own objection and
-the next one is tried). If nobody answers the client gets the error of the first failure.
+elsewhere, unless a provider has already failed, or the first choice is being left alone for the
+conversation (see below), in which case it may be that backup's own objection and the next one is
+tried. If nobody answers the client gets the error of the first failure.
 
 A timeout is **not** retried on the same provider (the retry would wait as long again, 30 s
 for a first token, before the next provider got its turn); 5xx and short 429 still are. The
@@ -47,7 +51,7 @@ now reads `model:reason/detail`.
 
 Every provider that does not answer leaves one `WARN` line (`provider did not answer`, target
 `graphrt_router::fallback`) with `provider`, `model`, `reason`, `detail` (`upstream`, `connection`,
-`stream`, `billing`, `first_token_timeout`, `attempt_timeout`, `timeout`), `elapsed_ms`, `retried`,
+`stream`, `billing`, `first_token_timeout`, `thinking_timeout`, `attempt_timeout`, `timeout`), `elapsed_ms`, `retried`,
 `input_tokens` and the timeouts in force. The provider's side adds a line with the HTTP `status`,
 `error_type` and `provider_request_id` (Anthropic's `request-id`, to ask them about a call). No
 prompt text and no provider message is logged.
@@ -87,7 +91,7 @@ conversation or session id.
 
 ### A slow model is left alone for a while
 
-A model that times out (`first_token_timeout` or `attempt_timeout`) is remembered for that **conversation**
+A model that times out (`first_token_timeout`, `thinking_timeout` or `attempt_timeout`) is remembered for that **conversation**
 of a routed request (the `x-graphrt-session` the client sent, or the derived one, see `docs/routing.md`)
 for `ROUTER_SKIP_SLOW_MODEL_SECS` (300; 0 = never). While it lasts, that conversation's calls put the model
 at the end of the line: the backup answers at once instead of every call waiting for the same timeout again.
@@ -102,6 +106,17 @@ left alone for this conversation` (WARN, with `skip_secs`, when it starts), `mod
 conversation, it was too slow a moment ago` (INFO, with `remaining_secs`, at each call that goes to the
 backup because of it) and `model tried again for this conversation` (INFO, when the time is up). The memory is
 per router task and is lost on a restart, which only means the model is tried again.
+
+A model that reasons before it answers is not quiet. Claude Opus 5.5 and Sonnet 5.5 reason by default
+and leave the reasoning text out, so for a hard request nothing but the opening of a `thinking` block
+comes for a long time (round 21: 35 to 40 s on every builder call, each one counted as a
+`first_token_timeout` although Anthropic had accepted the call). The Anthropic adapter passes that
+opening on as a sign of life, and a stream that gave one gets `ROUTER_ATTEMPT_TIMEOUT_SECS` (120),
+counted from the start of the call, for its first token. Past that it is a `thinking_timeout` and the
+next provider is tried. Nothing of the reasoning goes to the client. The log line `provider reasoned
+before its first token` (target `graphrt_router::provider`) has `thinking_started_ms` and
+`first_token_ms` for each such call, and `provider stream dropped before its first token` has
+`thinking_started_ms` when the model was reasoning when it was dropped.
 
 The wait for a first token is `ROUTER_FIRST_TOKEN_TIMEOUT_SECS` plus one second per 2,000 input
 tokens above 16,000, at most twice the base (a 50,000 token prompt waits 47 s of 30 s).

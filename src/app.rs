@@ -704,6 +704,13 @@ fn provider_error(err: &ProviderError, byok: bool) -> ApiError {
             "the provider is rate limiting requests",
         )
         .with_retry_after(*retry_after_secs),
+        // The caller's own key has no credit at its provider: theirs to fix, so they are told.
+        ProviderError::Unavailable("billing") if byok => ApiError::new(
+            StatusCode::PAYMENT_REQUIRED,
+            "billing_error",
+            "provider_key_out_of_credit",
+            "the provider says the account of the api key you sent has no credit or billing left",
+        ),
         ProviderError::Unavailable(_) => ApiError::new(
             StatusCode::BAD_GATEWAY,
             "server_error",
@@ -2755,6 +2762,8 @@ fn stream_response(
                         }
                         Some(Ok(StreamEvent::Usage(u))) => usage = usage.merged(u),
                         Some(Ok(StreamEvent::Finish(r))) => finish = Some(r),
+                        // Reasoning has no text for the client; the keepalive covers the wait.
+                        Some(Ok(StreamEvent::Thinking)) => {}
                         Some(Err(e)) => break End::Failed(e),
                     },
                 }

@@ -13,6 +13,12 @@
 //! first token here, and an error before that goes to the next provider. After the first token
 //! the stream belongs to that provider, a different model is never joined into the middle of a
 //! sentence.
+//!
+//! A model that says it is reasoning (`StreamEvent::Thinking`) before its first token is at
+//! work, not quiet: it gets the time of a whole call (`attempt_timeout`) for that first token.
+//!
+//! A provider whose account with us is out of credit (`Unavailable("billing")`) is down like any
+//! other, whatever status it used to say so.
 
 use std::borrow::Cow;
 use std::future::Future;
@@ -45,7 +51,8 @@ pub struct FallbackSettings {
     /// A stream that has not produced its first token by then is given up on.
     pub first_token_timeout: Duration,
     /// One normal (not streamed) call gets this long. Past it the call counts as a timeout
-    /// and the next provider is tried.
+    /// and the next provider is tried. A stream whose model said it is reasoning gets this
+    /// long for its first token too (when it is more than the first token wait).
     pub attempt_timeout: Duration,
 }
 
@@ -178,6 +185,8 @@ fn retryable(err: &ProviderError) -> bool {
         // A timeout is not retried on the same provider: the retry would wait just as long
         // again (30 s for a first token) before the next provider gets its turn.
         ProviderError::Unavailable(d) if d.ends_with("timeout") => false,
+        // An account that is out of credit is still out of credit 150 ms later.
+        ProviderError::Unavailable("billing") => false,
         ProviderError::Unavailable(_) => true,
         // A long Retry-After is the provider asking for time we do not have.
         ProviderError::RateLimited { retry_after_secs } => retry_after_secs.is_none_or(|s| s <= 1),
@@ -272,6 +281,12 @@ where
             reason: "skipped",
             detail: "slow_recently",
         });
+    }
+    // The first choice is not answering for this conversation, which is why a backup is asked
+    // first now. A refusal from that backup is then its own objection, as it is right after a
+    // failure, and the rest of the line still gets its turn.
+    if !left_alone.is_empty() {
+        provider_failed = true;
     }
 
     for index in order {
@@ -481,7 +496,7 @@ pub async fn chat_stream_in(
                 .await?;
             let budget =
                 first_token_budget(settings.first_token_timeout, estimate::input_tokens(norm));
-            prime(stream, budget).await
+            prime(stream, budget, settings.attempt_timeout).await
         },
     )
     .await
@@ -489,16 +504,38 @@ pub async fn chat_stream_in(
 
 /// Read a stream up to its first token. Usage reports that come before it are kept and handed
 /// on, in order. Dropping a stream that failed cancels its upstream call.
-async fn prime(mut stream: EventStream, timeout: Duration) -> Result<EventStream, ProviderError> {
+///
+/// A model that says it is reasoning is given `thinking_timeout` (counted from the start) for its
+/// first token instead of `timeout`, when that is longer: the silence is the model at work.
+async fn prime(
+    mut stream: EventStream,
+    timeout: Duration,
+    thinking_timeout: Duration,
+) -> Result<EventStream, ProviderError> {
     let mut held: Vec<Result<StreamEvent, ProviderError>> = Vec::new();
-    let deadline = tokio::time::Instant::now() + timeout;
+    let opened = tokio::time::Instant::now();
+    let mut deadline = opened + timeout;
+    let mut thinking = false;
     loop {
         let next = tokio::time::timeout_at(deadline, stream.next())
             .await
-            .map_err(|_| ProviderError::Unavailable("first_token_timeout"))?;
+            .map_err(|_| {
+                ProviderError::Unavailable(if thinking {
+                    "thinking_timeout"
+                } else {
+                    "first_token_timeout"
+                })
+            })?;
         match next {
             None => return Err(ProviderError::Unavailable("stream")),
             Some(Err(e)) => return Err(e),
+            // Not part of the answer, so it is not kept.
+            Some(Ok(StreamEvent::Thinking)) => {
+                if !thinking {
+                    thinking = true;
+                    deadline = opened + timeout.max(thinking_timeout);
+                }
+            }
             Some(Ok(event)) => {
                 let started = matches!(
                     event,
@@ -890,6 +927,7 @@ mod tests {
                 StreamEvent::Delta(_) => "delta",
                 StreamEvent::ToolCall(_) => "tool_call",
                 StreamEvent::Finish(_) => "finish",
+                StreamEvent::Thinking => "thinking",
             });
         }
         assert_eq!(kinds, vec!["usage", "delta", "usage", "finish"]);
@@ -934,5 +972,159 @@ mod tests {
         assert_eq!(served.skipped[0].detail, "first_token_timeout");
         assert!(started.elapsed() < Duration::from_secs(2));
         drop(stream);
+    }
+
+    #[tokio::test]
+    async fn a_provider_out_of_credit_hands_over_at_once_and_counts_against_its_breaker() {
+        let r = rig();
+        r.a.set_down(Some(MockFailure::Billing));
+        let (_, served) = ask(&r).await.expect("answered");
+        assert_eq!((served.provider, served.index), ("b", 1));
+        assert_eq!(r.a.calls(), 1, "no retry: the credit is not back in 150 ms");
+        assert_eq!(served.skipped[0].reason, "unavailable");
+        assert_eq!(served.skipped[0].detail, "billing");
+        // Three of them pause the provider, so the next request does not even ask.
+        for _ in 0..2 {
+            ask(&r).await.expect("answered");
+        }
+        assert_eq!(r.health.breaker("a").state(), BreakerState::Open);
+        ask(&r).await.expect("answered");
+        assert_eq!(r.a.calls(), 3, "paused, not called again");
+    }
+
+    /// Three in a line, as the hosted tiers are: `[a-main, b-backup, c-last]`.
+    fn rig_of_three() -> (Rig, MockProvider) {
+        let mut r = rig();
+        let c = MockProvider::with_identity("c", "c-");
+        r.chain.push(Candidate {
+            model: "c-last".into(),
+            provider: Arc::new(c.clone()),
+            creds: None,
+        });
+        (r, c)
+    }
+
+    async fn stream_in(
+        r: &Rig,
+        scope: &str,
+        settings: &FallbackSettings,
+    ) -> Result<(EventStream, Served), ProviderError> {
+        chat_stream_in(
+            &r.chain,
+            &req(),
+            &Credentials::default(),
+            Some(&r.health),
+            Some(scope),
+            settings,
+        )
+        .await
+    }
+
+    // Round 21: Sonnet had timed out for the conversation, so the third call asked Gemini first.
+    // Gemini refused (its account was out of credit, a 4xx), and with nobody "failed" before it
+    // in that call the refusal went to the client although Azure was next in line.
+    #[tokio::test]
+    async fn a_backup_that_refuses_while_the_first_choice_is_left_alone_is_passed_over() {
+        let (r, c) = rig_of_three();
+        r.health.set_skip_for(Duration::from_secs(300));
+        r.a.set_down(Some(MockFailure::Timeout));
+        r.b.set_down(Some(MockFailure::Rejected));
+        let (_, served) = stream_in(&r, "talk", &settings()).await.expect("c streams");
+        assert_eq!(served.provider, "c", "a failed, so b's refusal is b's own");
+
+        // The next call of the conversation: a is left alone, b is asked first and refuses.
+        let (stream, served) = stream_in(&r, "talk", &settings()).await.expect("c streams");
+        assert_eq!(served.provider, "c");
+        assert_eq!(r.a.calls(), 1, "a was left alone, then not needed");
+        assert_eq!(c.calls(), 2);
+        assert_eq!(
+            served
+                .skipped
+                .iter()
+                .map(|k| (k.model.as_str(), k.reason, k.detail))
+                .collect::<Vec<_>>(),
+            vec![
+                ("a-main", "skipped", "slow_recently"),
+                ("b-backup", "rejected", "")
+            ]
+        );
+        drop(stream);
+    }
+
+    #[tokio::test]
+    async fn a_model_that_is_reasoning_gets_the_time_of_a_whole_call_for_its_first_token() {
+        let r = rig();
+        let patient = FallbackSettings {
+            retry_delay: Duration::ZERO,
+            first_token_timeout: Duration::from_millis(100),
+            attempt_timeout: Duration::from_secs(5),
+        };
+        // Quiet for four times the first token wait, but it said it was reasoning.
+        r.a.push(Script::Thinking {
+            think_for: Duration::from_millis(400),
+            pieces: vec!["thought it through".into()],
+            usage: Usage {
+                input: 3,
+                output: 9,
+                ..Usage::default()
+            },
+        });
+        let (mut stream, served) =
+            chat_stream(&r.chain, &req(), &Credentials::default(), None, &patient)
+                .await
+                .expect("a streams");
+        assert_eq!((served.provider, served.index), ("a", 0));
+        assert_eq!(r.b.calls(), 0);
+        let mut kinds = Vec::new();
+        let mut text = String::new();
+        while let Some(Ok(ev)) = stream.next().await {
+            kinds.push(match ev {
+                StreamEvent::Usage(_) => "usage",
+                StreamEvent::Delta(t) => {
+                    text.push_str(&t);
+                    "delta"
+                }
+                StreamEvent::ToolCall(_) => "tool_call",
+                StreamEvent::Finish(_) => "finish",
+                StreamEvent::Thinking => "thinking",
+            });
+        }
+        assert_eq!(text, "thought it through");
+        assert_eq!(
+            kinds,
+            vec!["usage", "delta", "usage", "finish"],
+            "the reasoning marker is not part of the answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn reasoning_without_end_is_given_up_on_and_the_model_is_left_alone() {
+        let r = rig();
+        r.health.set_skip_for(Duration::from_secs(300));
+        let s = FallbackSettings {
+            retry_delay: Duration::ZERO,
+            first_token_timeout: Duration::from_millis(50),
+            attempt_timeout: Duration::from_millis(250),
+        };
+        r.a.push(Script::Thinking {
+            think_for: Duration::from_secs(5),
+            pieces: vec!["late".into()],
+            usage: Usage::default(),
+        });
+        let started = std::time::Instant::now();
+        let (stream, served) = stream_in(&r, "talk", &s).await.expect("b streams");
+        assert_eq!(served.provider, "b");
+        assert_eq!(served.skipped[0].detail, "thinking_timeout");
+        assert!(
+            started.elapsed() >= Duration::from_millis(250),
+            "it had the longer wait, not the first token one"
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(r.a.calls(), 1, "a timeout is not retried");
+        drop(stream);
+        // Too slow is too slow: the conversation's next call goes to the backup at once.
+        let (_, served) = stream_in(&r, "talk", &s).await.expect("b streams");
+        assert_eq!(served.skipped[0].detail, "slow_recently");
+        assert_eq!(r.a.calls(), 1);
     }
 }

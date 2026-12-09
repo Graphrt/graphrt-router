@@ -39,6 +39,7 @@ prose after the word may change. Errors inside a stream have the same shape (`da
 | `team_not_found` | 404 | The account is not a member of that team (or it does not exist) |
 | `rate_limit_exceeded` | 429 | Too many requests, with `Retry-After` |
 | `invalid_provider_key` | 401 | The provider refused the key sent in `x-graphrt-provider-key` |
+| `provider_key_out_of_credit` | 402 | The provider says the account of the key you sent (or stored) has no credit or billing left. Only with your own key: when it is the router's account, the next provider is tried |
 
 ## The request
 

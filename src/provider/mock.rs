@@ -51,11 +51,19 @@ pub enum Script {
         usage: Usage,
         gap: Duration,
     },
+    /// Say the model is reasoning, stay quiet for `think_for`, then answer with the pieces.
+    Thinking {
+        think_for: Duration,
+        pieces: Vec<String>,
+        usage: Usage,
+    },
 }
 
 #[derive(Debug, Clone, Copy)]
 pub enum MockFailure {
     Unavailable,
+    /// The provider says our account with it has no credit left.
+    Billing,
     /// A timeout (not retried on the same provider).
     Timeout,
     RateLimited,
@@ -68,6 +76,7 @@ impl MockFailure {
     fn error(self) -> ProviderError {
         match self {
             MockFailure::Unavailable => ProviderError::Unavailable("upstream"),
+            MockFailure::Billing => ProviderError::Unavailable("billing"),
             MockFailure::Timeout => ProviderError::Unavailable("timeout"),
             MockFailure::RateLimited => ProviderError::RateLimited {
                 retry_after_secs: Some(2),
@@ -275,7 +284,12 @@ impl Provider for MockProvider {
                 finish: FinishReason::Stop,
                 usage,
             }),
-            Script::Slow { pieces, usage, gap } => {
+            Script::Thinking {
+                think_for: gap,
+                pieces,
+                usage,
+            }
+            | Script::Slow { pieces, usage, gap } => {
                 tokio::time::sleep(gap).await;
                 Ok(NormalizedResponse {
                     id: "mock-msg".into(),
@@ -300,6 +314,8 @@ impl Provider for MockProvider {
         let items: Vec<Result<StreamEvent, ProviderError>>;
         let mut gap = None;
         let mut hang = false;
+        // Waited once, right after the model said it is reasoning.
+        let mut think_for = None;
         match script {
             Script::Reply {
                 pieces,
@@ -366,6 +382,21 @@ impl Provider for MockProvider {
                 v.push(Err(failure.error()));
                 items = v;
             }
+            Script::Thinking {
+                think_for: t,
+                pieces,
+                usage,
+            } => {
+                let mut v = vec![
+                    Ok(StreamEvent::Usage(Usage { output: 0, ..usage })),
+                    Ok(StreamEvent::Thinking),
+                ];
+                v.extend(pieces.into_iter().map(|p| Ok(StreamEvent::Delta(p))));
+                v.push(Ok(StreamEvent::Usage(usage)));
+                v.push(Ok(StreamEvent::Finish(FinishReason::Stop)));
+                items = v;
+                think_for = Some(t);
+            }
             Script::Slow {
                 pieces,
                 usage,
@@ -383,7 +414,21 @@ impl Provider for MockProvider {
             if let Some(g) = gap {
                 tokio::time::sleep(g).await;
             }
-            item
+            let said_thinking = matches!(item, Ok(StreamEvent::Thinking));
+            (item, said_thinking)
+        });
+        // The quiet time comes after the reasoning event was handed over, not before it.
+        let mut wait_next = false;
+        let stream = stream.then(move |(item, said_thinking)| {
+            let wait = std::mem::replace(&mut wait_next, said_thinking)
+                .then_some(think_for)
+                .flatten();
+            async move {
+                if let Some(t) = wait {
+                    tokio::time::sleep(t).await;
+                }
+                item
+            }
         });
         let stream = stream.chain(futures_util::stream::once(async move {
             if hang {
