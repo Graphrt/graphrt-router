@@ -9,7 +9,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::sse::SseDecoder;
-use super::stream::{ToolIndexer, spawn_stream};
+use super::stream::{ToolIndexer, is_billing_message, is_out_of_credit, spawn_stream};
 use super::{
     Credentials, EventStream, FinishReason, Image, ImageSource, ImageSupport, NormMessage,
     NormalizedRequest, NormalizedResponse, Provider, ProviderError, Role, Segment, StreamEvent,
@@ -492,9 +492,7 @@ async fn error_from_response(res: reqwest::Response) -> ProviderError {
     // to access the Anthropic API"), and a billing 402 is treated the same. That is our account,
     // not the caller's request, so the next provider of the tier is tried (the breaker pauses this
     // one after a few of them) instead of the 400 going to the client.
-    if status.as_u16() == 402
-        || (status == StatusCode::BAD_REQUEST && is_credit_exhausted(&message))
-    {
+    if is_out_of_credit(status, &message) {
         return ProviderError::Unavailable("billing");
     }
     match status {
@@ -508,12 +506,6 @@ async fn error_from_response(res: reqwest::Response) -> ProviderError {
             message,
         },
     }
-}
-
-/// The wording Anthropic uses when the account has no credit left or is over a spend limit.
-fn is_credit_exhausted(message: &str) -> bool {
-    let m = message.to_ascii_lowercase();
-    m.contains("credit balance") || m.contains("billing") || m.contains("spend limit")
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -666,6 +658,9 @@ impl Provider for AnthropicProvider {
             // call that then goes quiet can be told apart: did Anthropic read the prompt from
             // its cache, write it, or say nothing at all?
             let mut started: Option<(crate::provider::Usage, u64)> = None;
+            // When Claude began to reason, if it did: a call that was dropped while it was
+            // reasoning is a slow answer, not a dead provider.
+            let mut thinking_ms: Option<u64> = None;
             loop {
                 // Stop at once when the consumer is gone, so the provider call is cancelled
                 // even while the provider is quiet.
@@ -685,6 +680,7 @@ impl Provider for AnthropicProvider {
                                 input_tokens = started.map(|(u, _)| u.input),
                                 cache_read_tokens = started.map(|(u, _)| u.cache_read),
                                 cache_write_tokens = started.map(|(u, _)| u.cache_write),
+                                thinking_started_ms = thinking_ms,
                                 waited_ms = u64::try_from(opened.elapsed().as_millis()).unwrap_or(u64::MAX),
                                 "provider stream dropped before its first token"
                             );
@@ -722,12 +718,39 @@ impl Provider for AnthropicProvider {
                                             .unwrap_or(u64::MAX),
                                     ));
                                 }
-                                token_seen |= matches!(
-                                    item,
-                                    StreamEvent::Delta(_)
-                                        | StreamEvent::ToolCall(_)
-                                        | StreamEvent::Finish(_)
-                                );
+                                if matches!(item, StreamEvent::Thinking) {
+                                    // One sign of life is enough: the rest of the reasoning
+                                    // events say nothing new.
+                                    if thinking_ms.is_some() || token_seen {
+                                        continue;
+                                    }
+                                    thinking_ms = Some(
+                                        u64::try_from(opened.elapsed().as_millis())
+                                            .unwrap_or(u64::MAX),
+                                    );
+                                }
+                                let first_token = !token_seen
+                                    && matches!(
+                                        item,
+                                        StreamEvent::Delta(_)
+                                            | StreamEvent::ToolCall(_)
+                                            | StreamEvent::Finish(_)
+                                    );
+                                if first_token {
+                                    token_seen = true;
+                                    // How long the reasoning took before the first token, to
+                                    // set the first token timeout by what really happens.
+                                    if let Some(began) = thinking_ms {
+                                        tracing::info!(
+                                            target: "graphrt_router::provider",
+                                            provider = "anthropic",
+                                            model = %model,
+                                            thinking_started_ms = began,
+                                            first_token_ms = u64::try_from(opened.elapsed().as_millis()).unwrap_or(u64::MAX),
+                                            "provider reasoned before its first token"
+                                        );
+                                    }
+                                }
                                 if tx.send(Ok(item)).await.is_err() {
                                     return;
                                 }
@@ -770,6 +793,15 @@ fn translate(
                     arguments: String::new(),
                 })]);
             }
+            // Claude reasons before it answers (on by default from Opus 5 and Sonnet 5.5, and
+            // the reasoning text is left out unless asked for). The block opening is the only
+            // sign of it for a while, so it is passed on as a sign of life.
+            if matches!(
+                block["type"].as_str(),
+                Some("thinking" | "redacted_thinking")
+            ) {
+                return Ok(vec![StreamEvent::Thinking]);
+            }
             Ok(Vec::new())
         }
         "content_block_delta" => {
@@ -789,6 +821,12 @@ fn translate(
                     name: None,
                     arguments: part.to_owned(),
                 })]);
+            }
+            if matches!(
+                value["delta"]["type"].as_str(),
+                Some("thinking_delta" | "signature_delta")
+            ) {
+                return Ok(vec![StreamEvent::Thinking]);
             }
             Ok(Vec::new())
         }
@@ -818,6 +856,13 @@ fn translate(
                     retry_after_secs: None,
                 }),
                 Some("authentication_error" | "permission_error") => Err(ProviderError::Auth),
+                Some("billing_error") => Err(ProviderError::Unavailable("billing")),
+                _ if value["error"]["message"]
+                    .as_str()
+                    .is_some_and(is_billing_message) =>
+                {
+                    Err(ProviderError::Unavailable("billing"))
+                }
                 _ => Err(ProviderError::Rejected {
                     status: 400,
                     message: value["error"]["message"]
@@ -828,5 +873,80 @@ fn translate(
             }
         }
         _ => Ok(Vec::new()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{ProviderError, StreamEvent, ToolIndexer, translate};
+
+    fn events(kind: &str, data: &serde_json::Value) -> Result<Vec<StreamEvent>, ProviderError> {
+        translate(Some(kind), &data.to_string(), &mut ToolIndexer::default())
+    }
+
+    #[test]
+    fn reasoning_is_a_sign_of_life_and_carries_no_text() {
+        // Opus 5.5 and Sonnet 5.5 reason by default and leave the text out: the block opening
+        // is all that comes for a while.
+        for (kind, data) in [
+            (
+                "content_block_start",
+                json!({"index": 0, "content_block": {"type": "thinking", "thinking": ""}}),
+            ),
+            (
+                "content_block_start",
+                json!({"index": 0, "content_block": {"type": "redacted_thinking", "data": "x"}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"index": 0, "delta": {"type": "thinking_delta", "thinking": "private"}}),
+            ),
+            (
+                "content_block_delta",
+                json!({"index": 0, "delta": {"type": "signature_delta", "signature": "s"}}),
+            ),
+        ] {
+            let out = events(kind, &data).unwrap_or_default();
+            assert!(
+                matches!(out.as_slice(), [StreamEvent::Thinking]),
+                "{kind} {data}"
+            );
+        }
+        // A text block opening says nothing yet, and a ping is not the model.
+        let text = json!({"index": 1, "content_block": {"type": "text", "text": ""}});
+        assert!(
+            events("content_block_start", &text)
+                .unwrap_or_default()
+                .is_empty()
+        );
+        assert!(
+            events("ping", &json!({"type": "ping"}))
+                .unwrap_or_default()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_billing_error_in_the_stream_is_the_provider_unavailable() {
+        for error in [
+            json!({"type": "billing_error", "message": "x"}),
+            json!({"type": "invalid_request_error", "message": "Your credit balance is too low"}),
+        ] {
+            let err = events("error", &json!({ "error": error }));
+            assert!(
+                matches!(err, Err(ProviderError::Unavailable("billing"))),
+                "{error}"
+            );
+        }
+        let err = events(
+            "error",
+            &json!({"error": {"type": "invalid_request_error", "message": "bad input"}}),
+        );
+        assert!(matches!(
+            err,
+            Err(ProviderError::Rejected { status: 400, .. })
+        ));
     }
 }

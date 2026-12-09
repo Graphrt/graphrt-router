@@ -45,6 +45,12 @@ pub(super) fn error_for_status(
         retry_after_secs,
         "provider answered with an error"
     );
+    // Our account at the provider has no credit left (Google AI Studio answers 402 "Your prepayment
+    // credits are depleted"). The caller did nothing wrong, so this is the provider being
+    // unavailable: the next one of the tier is tried and the provider's billing text stays here.
+    if is_out_of_credit(status, &message) {
+        return ProviderError::Unavailable("billing");
+    }
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ProviderError::Auth,
         StatusCode::TOO_MANY_REQUESTS => ProviderError::RateLimited { retry_after_secs },
@@ -55,6 +61,30 @@ pub(super) fn error_for_status(
             message,
         },
     }
+}
+
+/// An error status that is about the account's credit or billing at the provider, not about the
+/// request: a 402, or a 400 whose message says so.
+pub(super) fn is_out_of_credit(status: StatusCode, message: &str) -> bool {
+    status == StatusCode::PAYMENT_REQUIRED
+        || (status == StatusCode::BAD_REQUEST && is_billing_message(message))
+}
+
+/// The wording providers use when the account has no credit left or is over a spend limit
+/// (Anthropic: "Your credit balance is too low"; Google: "Your prepayment credits are depleted";
+/// OpenAI: "You exceeded your current quota, please check your plan and billing details").
+pub(super) fn is_billing_message(message: &str) -> bool {
+    let m = message.to_ascii_lowercase();
+    [
+        "credit balance",
+        "billing",
+        "spend limit",
+        "prepayment credits",
+        "credits are depleted",
+        "exceeded your current quota",
+    ]
+    .iter()
+    .any(|needle| m.contains(needle))
 }
 
 /// `Retry-After` in whole seconds, when the header is a number.
@@ -114,7 +144,36 @@ impl ToolIndexer {
 
 #[cfg(test)]
 mod tests {
-    use super::ToolIndexer;
+    use reqwest::StatusCode;
+
+    use super::{ToolIndexer, error_for_status};
+    use crate::provider::ProviderError;
+
+    #[test]
+    fn an_account_out_of_credit_is_the_provider_unavailable_not_a_bad_request() {
+        // What Google AI Studio answered in round 21, and the same thing said with a 400.
+        let google = "Your prepayment credits are depleted. Please go to AI Studio at \
+                      https://ai.studio/projects to manage your project and billing.";
+        for (status, message) in [
+            (402, google),
+            (402, ""),
+            (400, google),
+            (
+                400,
+                "You exceeded your current quota, please check your plan and billing details.",
+            ),
+        ] {
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
+            let err = error_for_status(status, None, message.to_owned());
+            assert!(
+                matches!(err, ProviderError::Unavailable("billing")),
+                "{status} {message}: {err:?}"
+            );
+        }
+        // A request the provider does not accept is still the caller's to fix.
+        let err = error_for_status(StatusCode::BAD_REQUEST, None, "bad input".to_owned());
+        assert!(matches!(err, ProviderError::Rejected { status: 400, .. }));
+    }
 
     #[test]
     fn indexes_are_dense_from_zero() {
