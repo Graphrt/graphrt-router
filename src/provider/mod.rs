@@ -9,6 +9,7 @@ use serde_json::Value;
 use thiserror::Error;
 
 pub mod anthropic;
+pub mod aws;
 pub mod breaker;
 pub mod compat;
 pub mod fallback;
