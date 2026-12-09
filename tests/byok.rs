@@ -46,6 +46,18 @@ impl AccountVerifier for Collab {
             .cloned()
             .ok_or(AuthError::Unauthorized("token_rejected"))
     }
+
+    /// Collab names a workspace only to a member of it.
+    async fn workspace_names(&self, token: &str, ids: &[String]) -> HashMap<String, String> {
+        let people = self.people.lock().unwrap();
+        let Some(who) = people.get(token) else {
+            return HashMap::new();
+        };
+        ids.iter()
+            .filter(|id| who.role_in(id).is_some() && id.as_str() == TEAM)
+            .map(|id| (id.clone(), "Acme Studio".to_string()))
+            .collect()
+    }
 }
 
 struct Rig {
@@ -1072,7 +1084,7 @@ async fn teams_are_listed_with_the_role_and_the_usage_is_not_for_viewers() {
     assert_eq!(list.status, 200, "{}", list.text);
     assert_eq!(
         list.body["teams"],
-        json!([{"team_id": TEAM, "role": "operator", "can_manage": false, "can_use": true}])
+        json!([{"team_id": TEAM, "name": "Acme Studio", "role": "operator", "can_manage": false, "can_use": true}])
     );
     let none = call(&r, "GET", "/v1/teams", "sam", &[], None).await;
     assert_eq!(none.body["teams"], json!([]));

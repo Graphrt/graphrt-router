@@ -83,6 +83,13 @@ pub enum Caller {
 #[async_trait]
 pub trait AccountVerifier: Send + Sync {
     async fn verify(&self, token: &str) -> Result<Identity, AuthError>;
+
+    /// The names of the given workspaces, asked with the token of a member (only for the console
+    /// picker). A workspace whose name cannot be had is left out: a name is a label, never a
+    /// reason to refuse anything.
+    async fn workspace_names(&self, _token: &str, _ids: &[String]) -> HashMap<String, String> {
+        HashMap::new()
+    }
 }
 
 fn now_secs() -> i64 {
@@ -133,6 +140,7 @@ struct MeWorkspace {
 pub struct CollabVerifier {
     client: reqwest::Client,
     me_url: String,
+    workspaces_url: String,
     max_token_lifetime: Duration,
 }
 
@@ -149,6 +157,7 @@ impl CollabVerifier {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             me_url: format!("{}/v1/me", base_url.trim_end_matches('/')),
+            workspaces_url: format!("{}/v1/workspaces", base_url.trim_end_matches('/')),
             max_token_lifetime,
         })
     }
@@ -194,6 +203,45 @@ impl AccountVerifier for CollabVerifier {
             team_scope: claims.ws.filter(|w| !w.is_empty()),
         })
     }
+
+    async fn workspace_names(&self, token: &str, ids: &[String]) -> HashMap<String, String> {
+        let asks = ids.iter().filter(|id| is_path_id(id)).map(|id| async move {
+            let url = format!("{}/{id}", self.workspaces_url);
+            let response = self.client.get(url).bearer_auth(token).send().await.ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let body: WorkspaceName = response.json().await.ok()?;
+            let name = clean_name(&body.name?)?;
+            Some((id.clone(), name))
+        });
+        futures_util::future::join_all(asks)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+}
+
+#[derive(Deserialize)]
+struct WorkspaceName {
+    name: Option<String>,
+}
+
+/// A workspace id that is safe as a path segment.
+fn is_path_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// A name for the picker: one line, at most 80 characters; empty is no name.
+fn clean_name(raw: &str) -> Option<String> {
+    let one_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let name: String = one_line.chars().take(80).collect();
+    (!name.is_empty()).then_some(name)
 }
 
 type CacheMap = HashMap<[u8; 32], (Instant, Result<Identity, AuthError>)>;
@@ -207,7 +255,11 @@ pub struct CachedVerifier<V> {
     negative_ttl: Duration,
     max_entries: usize,
     entries: Mutex<CacheMap>,
+    names: Mutex<HashMap<String, (Instant, String)>>,
 }
+
+/// How long a workspace name is kept: names rarely change and are only a label.
+const NAME_TTL: Duration = Duration::from_secs(600);
 
 impl<V: AccountVerifier> CachedVerifier<V> {
     pub fn new(inner: V, ttl: Duration, negative_ttl: Duration) -> Self {
@@ -217,6 +269,7 @@ impl<V: AccountVerifier> CachedVerifier<V> {
             negative_ttl,
             max_entries: 10_000,
             entries: Mutex::new(HashMap::new()),
+            names: Mutex::new(HashMap::new()),
         }
     }
 
@@ -266,6 +319,36 @@ impl<V: AccountVerifier> AccountVerifier for CachedVerifier<V> {
             Err(AuthError::Unavailable) => {}
         }
         answer
+    }
+
+    async fn workspace_names(&self, token: &str, ids: &[String]) -> HashMap<String, String> {
+        let now = Instant::now();
+        let mut found = HashMap::new();
+        let mut missing = Vec::new();
+        {
+            let map = self.names.lock().unwrap_or_else(PoisonError::into_inner);
+            for id in ids {
+                match map.get(id) {
+                    Some((until, name)) if *until > now => {
+                        found.insert(id.clone(), name.clone());
+                    }
+                    _ => missing.push(id.clone()),
+                }
+            }
+        }
+        if missing.is_empty() {
+            return found;
+        }
+        let fresh = self.inner.workspace_names(token, &missing).await;
+        let mut map = self.names.lock().unwrap_or_else(PoisonError::into_inner);
+        if map.len() >= self.max_entries {
+            map.clear();
+        }
+        for (id, name) in fresh {
+            map.insert(id.clone(), (now + NAME_TTL, name.clone()));
+            found.insert(id, name);
+        }
+        found
     }
 }
 
@@ -353,5 +436,59 @@ mod tests {
         assert!(peek("garbage").is_none());
         assert!(peek("gca1.!!.x").is_none());
         assert!(peek(&format!("jwt.{payload}.mac")).is_none());
+    }
+
+    struct Named {
+        asks: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AccountVerifier for Named {
+        async fn verify(&self, _t: &str) -> Result<Identity, AuthError> {
+            Ok(identity(600))
+        }
+
+        async fn workspace_names(&self, _t: &str, ids: &[String]) -> HashMap<String, String> {
+            self.asks.fetch_add(1, Ordering::SeqCst);
+            ids.iter()
+                .filter(|id| id.as_str() != "ws_nameless")
+                .map(|id| (id.clone(), format!("Team {id}")))
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn names_are_kept_and_a_missing_name_is_asked_again() {
+        let v = CachedVerifier::new(
+            Named {
+                asks: AtomicUsize::new(0),
+            },
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+        );
+        let ids = vec!["ws_a".to_string(), "ws_nameless".to_string()];
+        let first = v.workspace_names("t", &ids).await;
+        assert_eq!(first.get("ws_a").map(String::as_str), Some("Team ws_a"));
+        assert!(!first.contains_key("ws_nameless"));
+        let second = v.workspace_names("t", &ids).await;
+        assert_eq!(second, first);
+        // ws_a came from the cache, only the nameless one was asked again
+        assert_eq!(v.inner.asks.load(Ordering::SeqCst), 2);
+        let only_known = v.workspace_names("t", &ids[..1]).await;
+        assert_eq!(only_known.len(), 1);
+        assert_eq!(v.inner.asks.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_name_is_one_short_line() {
+        assert_eq!(
+            clean_name("  Insignia \n Tim  Data ").as_deref(),
+            Some("Insignia Tim Data")
+        );
+        assert_eq!(clean_name("   "), None);
+        assert_eq!(clean_name(&"x".repeat(200)).map(|n| n.len()), Some(80));
+        assert!(is_path_id("ws_abc-1"));
+        assert!(!is_path_id("../x"));
+        assert!(!is_path_id(""));
     }
 }

@@ -350,7 +350,10 @@ pub(crate) async fn summary(
 
 /// `GET /v1/teams`: the teams the signed in person belongs to, with their role, for the
 /// context picker of the console. Only what collab says; nothing is asked of billing.
-pub(crate) fn teams(caller: &Caller) -> Result<Json<Value>, ApiError> {
+pub(crate) fn teams(
+    caller: &Caller,
+    names: &std::collections::HashMap<String, String>,
+) -> Result<Json<Value>, ApiError> {
     let who = person(caller)?;
     let mut list: Vec<(&String, &TeamRole)> = who.roles.iter().collect();
     list.sort_by(|a, b| a.0.cmp(b.0));
@@ -359,6 +362,7 @@ pub(crate) fn teams(caller: &Caller) -> Result<Json<Value>, ApiError> {
         .map(|(id, role)| {
             json!({
                 "team_id": id,
+                "name": names.get(id.as_str()),
                 "role": role.as_str(),
                 "can_manage": *role == TeamRole::Owner,
                 "can_use": *role >= TeamRole::Operator,

@@ -1294,11 +1294,30 @@ async fn usage_summary(
     crate::byok_console::summary(state.meter.as_ref(), &caller, &headers, query).await
 }
 
+/// The bearer token of a request, if any.
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+}
+
 /// `GET /v1/teams`: the teams of the signed in person and their role, for the console.
 async fn my_teams(
+    State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    crate::byok_console::teams(&caller)
+    let mut names = std::collections::HashMap::new();
+    if let (Caller::Account(who), Some(verifier), Some(token)) =
+        (&caller, &state.verifier, bearer_token(&headers))
+    {
+        let ids: Vec<String> = who.roles.keys().cloned().collect();
+        names = verifier.workspace_names(token, &ids).await;
+    }
+    crate::byok_console::teams(&caller, &names)
 }
 
 /// `GET /v1/byok`: mode, model pool, stored keys (last 4 only) and the models on offer.
