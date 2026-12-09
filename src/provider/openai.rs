@@ -1,5 +1,6 @@
-//! OpenAI Chat Completions adapter, for OpenAI itself, for Azure OpenAI and for the vendors
-//! that speak the same shape (`compat.rs`: DeepSeek, Qwen, Moonshot, Zhipu, MiniMax).
+//! OpenAI Chat Completions adapter, for OpenAI itself, for Azure OpenAI, for the vendors
+//! that speak the same shape (`compat.rs`: DeepSeek, Qwen, Moonshot, Zhipu, MiniMax) and for
+//! Amazon Bedrock's OpenAI compatible endpoint.
 //!
 //! Azure speaks the same Chat Completions bodies and stream chunks. Only the address
 //! (`<endpoint>/openai/deployments/<deployment>/chat/completions?api-version=<version>`),
@@ -7,7 +8,8 @@
 //! `azure/<deployment>`, so they never collide with the `gpt-*` names of OpenAI itself; the
 //! deployment name is what Azure is asked for.
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
@@ -15,6 +17,7 @@ use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::aws::{self, AwsCredentials};
 use super::compat::Vendor;
 use super::sse::SseDecoder;
 use super::stream::{
@@ -31,6 +34,10 @@ pub const DEFAULT_BASE_URL: &str = "https://api.openai.com";
 /// Prefix of the model names of the Azure provider.
 pub const AZURE_PREFIX: &str = "azure/";
 
+/// Prefix of the model names of the Bedrock provider: `bedrock/<model id>`, for example
+/// `bedrock/qwen.qwen3-235b-a22b-2507-v1:0`. The model id is what Bedrock is asked for.
+pub const BEDROCK_PREFIX: &str = "bedrock/";
+
 #[derive(Clone)]
 enum Flavor {
     OpenAi,
@@ -39,6 +46,13 @@ enum Flavor {
     },
     /// Another vendor's OpenAI compatible API. `base_url` already has the vendor's path prefix.
     Compat(&'static Vendor),
+    /// Amazon Bedrock in one region (`/openai/v1/chat/completions` of `bedrock-runtime`), signed
+    /// with the task role. Never a caller's key: the role is the router's own account.
+    /// Without credentials (outside a task) it is listed and skipped when its turn comes.
+    Bedrock {
+        region: String,
+        credentials: Option<Arc<AwsCredentials>>,
+    },
 }
 
 pub struct OpenAiProvider {
@@ -94,6 +108,89 @@ impl OpenAiProvider {
         Ok(p)
     }
 
+    /// Amazon Bedrock in `region`, called as the role `credentials` gives. `base_url` replaces
+    /// `https://bedrock-runtime.<region>.amazonaws.com` (a test server).
+    pub fn bedrock(
+        region: impl Into<String>,
+        credentials: Option<AwsCredentials>,
+        base_url: Option<String>,
+    ) -> Result<Self, reqwest::Error> {
+        let region = region.into();
+        let base =
+            base_url.unwrap_or_else(|| format!("https://bedrock-runtime.{region}.amazonaws.com"));
+        let mut p = Self::new(base, None)?;
+        p.flavor = Flavor::Bedrock {
+            region,
+            credentials: credentials.map(Arc::new),
+        };
+        Ok(p)
+    }
+
+    /// One signed call to Bedrock. The body is serialized here because its bytes are signed.
+    async fn bedrock_request(
+        &self,
+        req: &NormalizedRequest,
+        creds: &Credentials,
+        stream: bool,
+        region: &str,
+        credentials: Option<&AwsCredentials>,
+    ) -> Result<reqwest::RequestBuilder, ProviderError> {
+        // The role is the router's account. A caller's key does not make the call theirs, and
+        // a request with an own key is not charged, so it is refused instead of given away.
+        if creds.api_key.is_some() {
+            return Err(ProviderError::Rejected {
+                status: 400,
+                message: "this model is not served with your own provider key".to_owned(),
+            });
+        }
+        let credentials = credentials.ok_or(ProviderError::NotConfigured)?;
+        let keys = credentials
+            .keys(&self.http)
+            .await
+            .ok_or(ProviderError::Unavailable("credentials"))?;
+        let mut named = req.clone();
+        named.model = req
+            .model
+            .strip_prefix(BEDROCK_PREFIX)
+            .unwrap_or(&req.model)
+            .to_owned();
+        let mut body = request_body(&named, stream);
+        bedrock_adapt(&mut body, &named.model);
+        let bytes = serde_json::to_vec(&body).map_err(|_| ProviderError::Protocol)?;
+        let url = format!("{}{BEDROCK_PATH}", self.base_url);
+        let host = reqwest::Url::parse(&url)
+            .ok()
+            .and_then(|u| {
+                let host = u.host_str()?.to_owned();
+                Some(match u.port() {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host,
+                })
+            })
+            .ok_or(ProviderError::NotConfigured)?;
+        let signed = aws::sign(
+            &aws::ToSign {
+                method: "POST",
+                host: &host,
+                path: BEDROCK_PATH,
+                body: &bytes,
+                region,
+                service: "bedrock",
+            },
+            &keys,
+            SystemTime::now(),
+        );
+        let mut builder = self
+            .http
+            .post(url)
+            .header("content-type", "application/json")
+            .body(bytes);
+        for (name, value) in signed {
+            builder = builder.header(name, value);
+        }
+        Ok(builder)
+    }
+
     fn vendor(&self) -> Option<&'static Vendor> {
         match self.flavor {
             Flavor::Compat(v) => Some(v),
@@ -115,8 +212,18 @@ impl OpenAiProvider {
         creds: &Credentials,
         stream: bool,
     ) -> Result<reqwest::Response, ProviderError> {
+        if let Flavor::Bedrock {
+            region,
+            credentials,
+        } = &self.flavor
+        {
+            let builder = self
+                .bedrock_request(req, creds, stream, region, credentials.as_deref())
+                .await?;
+            return self.finish(builder, stream).await;
+        }
         let key = self.key(creds)?;
-        let mut builder = match &self.flavor {
+        let builder = match &self.flavor {
             Flavor::OpenAi => self
                 .http
                 .post(format!("{}/v1/chat/completions", self.base_url))
@@ -145,7 +252,18 @@ impl OpenAiProvider {
                     .bearer_auth(key)
                     .json(&body)
             }
+            // Returned above.
+            Flavor::Bedrock { .. } => return Err(ProviderError::NotConfigured),
         };
+        self.finish(builder, stream).await
+    }
+
+    /// Send a built request and turn an error status into the provider error it is.
+    async fn finish(
+        &self,
+        mut builder: reqwest::RequestBuilder,
+        stream: bool,
+    ) -> Result<reqwest::Response, ProviderError> {
         if !stream {
             builder = builder.timeout(Duration::from_secs(300));
         }
@@ -159,12 +277,39 @@ impl OpenAiProvider {
         if let Some(vendor) = self.vendor() {
             return Err(vendor.error(status, retry, &body));
         }
+        // AWS answers `{"message": ...}` for what its front door refuses (signature, permission).
         let message = body["error"]["message"]
             .as_str()
+            .or_else(|| body["message"].as_str())
             .unwrap_or("the provider rejected the request")
             .to_owned();
         Err(error_for_status(status, retry, message))
     }
+}
+
+const BEDROCK_PATH: &str = "/openai/v1/chat/completions";
+
+/// The most output tokens a Bedrock model gives, where that is under what the router allows.
+/// Asking for more is a 400, which would make a backup fail where it could have answered.
+fn bedrock_max_output(model: &str) -> Option<u64> {
+    model.starts_with("qwen.qwen3").then_some(8_000)
+}
+
+/// The OpenAI body as Bedrock's endpoint takes it for the open weight models: the older name of
+/// the output limit, capped at what the model gives, and none of the fields only OpenAI has.
+fn bedrock_adapt(body: &mut Value, model: &str) {
+    let Some(obj) = body.as_object_mut() else {
+        return;
+    };
+    if let Some(limit) = obj.remove("max_completion_tokens") {
+        let limit = match (limit.as_u64(), bedrock_max_output(model)) {
+            (Some(asked), Some(most)) => json!(asked.min(most)),
+            _ => limit,
+        };
+        obj.insert("max_tokens".into(), limit);
+    }
+    obj.remove("seed");
+    obj.remove("parallel_tool_calls");
 }
 
 /// Models that only accept their default sampling. Sending `temperature`, `top_p` or `stop`
@@ -507,11 +652,15 @@ impl Provider for OpenAiProvider {
             Flavor::OpenAi => "openai",
             Flavor::Azure { .. } => "azure",
             Flavor::Compat(vendor) => vendor.id,
+            Flavor::Bedrock { .. } => "bedrock",
         }
     }
 
     fn configured(&self) -> bool {
-        self.api_key.is_some()
+        match &self.flavor {
+            Flavor::Bedrock { credentials, .. } => credentials.is_some(),
+            _ => self.api_key.is_some(),
+        }
     }
 
     fn supports(&self, model: &str) -> bool {
@@ -525,6 +674,9 @@ impl Provider for OpenAiProvider {
                 .strip_prefix(AZURE_PREFIX)
                 .is_some_and(|deployment| !deployment.is_empty()),
             Flavor::Compat(vendor) => vendor.supports(model),
+            Flavor::Bedrock { .. } => model
+                .strip_prefix(BEDROCK_PREFIX)
+                .is_some_and(|id| !id.is_empty()),
         }
     }
 
@@ -534,6 +686,9 @@ impl Provider for OpenAiProvider {
             // takes no pictures, and that answer is passed on.
             Flavor::Azure { .. } => ImageSupport::InlineAndUrl,
             Flavor::Compat(vendor) => vendor.images(model),
+            // The open weight text models. A model that reads pictures says so in the routing
+            // config (`vision: true`).
+            Flavor::Bedrock { .. } => ImageSupport::None,
             Flavor::OpenAi if openai_vision(model) => ImageSupport::InlineAndUrl,
             Flavor::OpenAi => ImageSupport::None,
         }

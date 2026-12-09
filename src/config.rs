@@ -188,6 +188,8 @@ pub struct Config {
     /// The OpenAI compatible vendors this router serves (`provider/compat.rs`), each with the
     /// router's own key when one is set. Without a key a vendor only works with the caller's key.
     pub compat: Vec<CompatEnv>,
+    /// Amazon Bedrock (`BEDROCK_REGION`). Without it there is no `bedrock` provider.
+    pub bedrock: Option<BedrockEnv>,
     pub enable_mock_provider: bool,
     /// Billing service. Without it the router runs with `NoopMeter`.
     pub billing: Option<BillingConfig>,
@@ -204,6 +206,45 @@ pub struct Config {
     /// Browser origins allowed to call the API (`ROUTER_CORS_ORIGINS`, comma separated, exact
     /// `https://host` values). Empty: no CORS headers, as before.
     pub cors_origins: Vec<String>,
+}
+
+/// Amazon Bedrock as the environment describes it. The calls are signed as the task role
+/// (the container credentials ECS serves); there is no variable for an access key.
+#[derive(Debug, Clone)]
+pub struct BedrockEnv {
+    /// The region whose `bedrock-runtime` is called, for example `ap-southeast-3`. Models are
+    /// asked for in this region only (in-region, on demand).
+    pub region: String,
+    /// Another address than `https://bedrock-runtime.<region>.amazonaws.com` (`BEDROCK_BASE_URL`).
+    pub base_url: Option<String>,
+    /// Where the task role's credentials are read. `None` outside an ECS task: the provider is
+    /// then listed and skipped.
+    pub task_role: Option<crate::provider::aws::TaskRole>,
+}
+
+fn bedrock(get: &impl Fn(&str) -> Option<String>) -> Result<Option<BedrockEnv>, ConfigError> {
+    let Some(region) = get("BEDROCK_REGION")
+        .map(|r| r.trim().to_owned())
+        .filter(|r| !r.is_empty())
+    else {
+        return Ok(None);
+    };
+    // It becomes part of a host name and of the signature.
+    let ok = region.len() <= 32
+        && region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if !ok {
+        return Err(ConfigError::Invalid {
+            name: "BEDROCK_REGION",
+            reason: "expected a region such as ap-southeast-3".into(),
+        });
+    }
+    Ok(Some(BedrockEnv {
+        region,
+        base_url: get("BEDROCK_BASE_URL").filter(|u| !u.trim().is_empty()),
+        task_role: crate::provider::aws::TaskRole::from_lookup(get),
+    }))
 }
 
 /// One OpenAI compatible vendor as the environment describes it.
@@ -353,6 +394,7 @@ impl std::fmt::Debug for Config {
                     .map(|c| (c.vendor.id, c.api_key.is_some()))
                     .collect::<Vec<_>>(),
             )
+            .field("bedrock", &self.bedrock)
             .field("resilience", &self.resilience)
             .field("enable_mock_provider", &self.enable_mock_provider)
             .field("billing_url", &self.billing.as_ref().map(|b| &b.url))
@@ -616,6 +658,7 @@ impl Config {
                 .unwrap_or_else(|| "https://generativelanguage.googleapis.com".into()),
             gemini_api_key: get("GEMINI_API_KEY").filter(|k| !k.trim().is_empty()),
             compat: compat_vendors(&get)?,
+            bedrock: bedrock(&get)?,
             enable_mock_provider: flag(get("ROUTER_ENABLE_MOCK")),
             billing,
             limits,

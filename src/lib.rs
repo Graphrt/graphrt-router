@@ -82,6 +82,15 @@ pub fn build_state(config: &Config) -> anyhow::Result<app::AppState> {
             .with_context(|| format!("could not build the {} client", c.vendor.id))?;
         registry = registry.with(Arc::new(provider));
     }
+    if let Some(b) = &config.bedrock {
+        let credentials = b
+            .task_role
+            .clone()
+            .map(provider::aws::AwsCredentials::task_role);
+        let bedrock = OpenAiProvider::bedrock(b.region.clone(), credentials, b.base_url.clone())
+            .context("could not build the bedrock client")?;
+        registry = registry.with(Arc::new(bedrock));
+    }
     if config.enable_mock_provider {
         registry = registry.with(Arc::new(MockProvider::new()));
     }

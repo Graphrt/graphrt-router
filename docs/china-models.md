@@ -180,7 +180,27 @@ the router is the pipe. With a hosted key, Graphrt is the one sending its users'
 vendor, under Graphrt's terms and privacy notice. That is the difference that makes hosting a
 decision of its own.
 
-## Hosted: options, none of them switched on
+## Hosted: open weights on Bedrock in Jakarta (decided 2026-12-09)
+
+The owner chose option 1 below: an open weight model on Amazon Bedrock in Jakarta
+(`ap-southeast-3`) as a **backup of the lite tier**, after the lite models that were there. Not a
+first model, not in standard or pro.
+
+- **Provider.** `bedrock` (`BEDROCK_REGION=ap-southeast-3`): Bedrock's OpenAI compatible endpoint,
+  in-region and on demand (no global profile), signed with SigV4 as the router's ECS task role. The
+  role may invoke the chosen model only. No access key exists anywhere. A caller's own key is never
+  used with this provider (`400`), and it is not a BYOK provider: it is Graphrt's own AWS account.
+- **Model.** `bedrock/qwen.qwen3-235b-a22b-2507-v1:0` (Qwen3 235B A22B, Alibaba's open weights run
+  by AWS). 0.23 input and 0.91 output per million tokens in Jakarta, under both lite models before
+  it; 256K context; tool calling and streaming; lifecycle Active. The others looked at: GLM 4.7 Flash
+  is cheaper (0.08 and 0.48) but is marked Legacy with an end of life on 2027-03-30; Qwen3 32B (0.16
+  and 0.62) has a 32K context, which a long lite request would not fit.
+- **What the adapter changes.** `max_completion_tokens` is sent as `max_tokens` and capped at 8,000
+  (the model gives 8K of output; asking for more is a 400); `seed` and `parallel_tool_calls` are left
+  out. The model reads no pictures.
+- **Data.** Prompts stay inside AWS in Indonesia. Alibaba does not see them.
+
+## Hosted: the options that were on the table
 
 1. **Open weights on Bedrock in Jakarta** (recommended for a first hosted step). No prompt leaves
    AWS or the country, the bill is AWS's, and the candidates fit the lite tier as backups: GLM 4.7
