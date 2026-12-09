@@ -662,6 +662,10 @@ impl Provider for AnthropicProvider {
             let opened = std::time::Instant::now();
             let mut bytes_seen = false;
             let mut token_seen = false;
+            // What Anthropic said in `message_start` (the first usage report) and when, so a
+            // call that then goes quiet can be told apart: did Anthropic read the prompt from
+            // its cache, write it, or say nothing at all?
+            let mut started: Option<(crate::provider::Usage, u64)> = None;
             loop {
                 // Stop at once when the consumer is gone, so the provider call is cancelled
                 // even while the provider is quiet.
@@ -677,6 +681,10 @@ impl Provider for AnthropicProvider {
                                 model = %model,
                                 provider_request_id = provider_request_id.as_deref(),
                                 bytes_received = bytes_seen,
+                                message_start_ms = started.map(|(_, ms)| ms),
+                                input_tokens = started.map(|(u, _)| u.input),
+                                cache_read_tokens = started.map(|(u, _)| u.cache_read),
+                                cache_write_tokens = started.map(|(u, _)| u.cache_write),
                                 waited_ms = u64::try_from(opened.elapsed().as_millis()).unwrap_or(u64::MAX),
                                 "provider stream dropped before its first token"
                             );
@@ -705,6 +713,15 @@ impl Provider for AnthropicProvider {
                     match translate(ev.event.as_deref(), &ev.data, &mut tools) {
                         Ok(items) => {
                             for item in items {
+                                if started.is_none()
+                                    && let StreamEvent::Usage(u) = &item
+                                {
+                                    started = Some((
+                                        *u,
+                                        u64::try_from(opened.elapsed().as_millis())
+                                            .unwrap_or(u64::MAX),
+                                    ));
+                                }
                                 token_seen |= matches!(
                                     item,
                                     StreamEvent::Delta(_)
