@@ -100,7 +100,9 @@ async fn the_request_line_of_a_stream_has_its_first_token_time() {
 
     let (url, fake) = start_fake(Answer::Sse(sse(&text_events(true)), 9)).await;
     let router = router_for(&url, Some("sk-configured"));
-    let stream = claude(json!({"stream": true, "messages": [{"role": "user", "content": "2+2"}]}));
+    let stream = claude(
+        json!({"stream": true, "reasoning_effort": "low", "messages": [{"role": "user", "content": "2+2"}]}),
+    );
 
     // 1. A stream whose model reasoned first.
     let reasoned = send(&router, post(&stream, &[])).await;
@@ -129,6 +131,13 @@ async fn the_request_line_of_a_stream_has_its_first_token_time() {
     let began = number(&lines[0], "thinking_started_ms").expect("it reasoned, so it is logged");
     let waited = number(&lines[0], "request_first_token_ms").expect("what the caller waited");
     assert!(began <= first, "{}", lines[0]);
+    // What the caller asked of the reasoning is on the line too, and only when it asked.
+    assert!(
+        lines[0].contains("reasoning_effort=\"low\""),
+        "{}",
+        lines[0]
+    );
+    assert!(!lines[2].contains("reasoning_effort"), "{}", lines[2]);
     assert!(first <= waited, "{}", lines[0]);
     assert!(
         waited <= number(&lines[0], "latency_ms").unwrap(),

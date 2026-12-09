@@ -921,6 +921,8 @@ struct Ctx {
     /// A stream's first token: how long the provider that answered took to it, and how long
     /// the request had been here by then (the providers passed over before are in that one).
     first_token: Option<(fallback::FirstToken, Duration)>,
+    /// `reasoning_effort` as the caller sent it (checked to be one of the five words).
+    reasoning_effort: Option<String>,
 }
 
 /// What a client may be told about how a routed request was served.
@@ -1014,6 +1016,7 @@ impl Ctx {
             usage,
             usage_estimated: estimated,
             latency: self.started.elapsed(),
+            reasoning_effort: self.reasoning_effort.as_deref(),
             first_token_ms: self.first_token.map(|(t, _)| t.first_token_ms),
             thinking_started_ms: self.first_token.and_then(|(t, _)| t.thinking_started_ms),
             request_first_token_ms: self
@@ -1580,6 +1583,7 @@ async fn chat_completions(
                     usage: Usage::default(),
                     usage_estimated: false,
                     latency: started.elapsed(),
+                    reasoning_effort: None,
                     first_token_ms: None,
                     thinking_started_ms: None,
                     request_first_token_ms: None,
@@ -1603,6 +1607,7 @@ async fn chat_completions(
         served: None,
         fit: None,
         first_token: None,
+        reasoning_effort: None,
     };
 
     if planner.is_some() && own_key {
@@ -1630,6 +1635,7 @@ async fn chat_completions(
     let principal = principal(&headers, &caller, charged).map_err(|e| ctx.fail(e))?;
     ctx.principal.clone_from(&principal);
     let mut norm = normalize(req, &state.limits).map_err(|e| ctx.fail(e))?;
+    ctx.reasoning_effort.clone_from(&norm.reasoning_effort);
     // What a confirmation is for: the request as the client sent it, before routing picks a model.
     let fingerprint = confirm::fingerprint(&norm);
 

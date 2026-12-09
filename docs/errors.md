@@ -181,4 +181,4 @@ carries `x-graphrt-max-tokens`, `x-graphrt-max-tokens-asked`, `x-graphrt-max-tok
 `x_graphrt.max_tokens`; `confirm_required` carries `max_tokens_granted` and `max_tokens_asked`. The answer
 can end at the limit (`finish_reason: length`).
 
-`seed` and `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`; else 400 `invalid_reasoning_effort`) are accepted as hints. `seed` goes to OpenAI, Azure and Gemini. `reasoning_effort` goes to OpenAI reasoning models only. A provider that has no such setting (Claude, non-reasoning models) answers as it would without it.
+`seed` and `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`; else 400 `invalid_reasoning_effort`) are accepted as hints. `seed` goes to OpenAI, Azure and Gemini. `reasoning_effort` is put in each provider's own words (table in [fallback.md](fallback.md), "Reasoning effort"); a model that has no such setting answers as it would without it.

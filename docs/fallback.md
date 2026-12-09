@@ -155,6 +155,28 @@ output limit under 16,384 tokens is sent with `thinkingLevel: low` unless the ca
 `reasoning_effort` (`none`, `minimal`, `low` -> low; `medium`; `high`). Without it a request with
 `max_tokens` 8192 spent 7,866 tokens thinking, answered 322 and took a minute and a half.
 
+## Reasoning effort
+
+`reasoning_effort` of the request (`none`, `minimal`, `low`, `medium`, `high`, as OpenAI names it)
+says how much the model should reason before it answers. It is the same for a named model, for
+`graphrt-auto` and for a caller's own key, and it goes with the request to every model of the
+tier's list, each in its own words. A model that has no such setting is not sent the field (it
+would answer 400), so asking for it never makes a call fail. Not sent by the caller, nothing is
+sent and the model's own default applies (Claude Opus 5.5 `medium`, Sonnet 5.5 `high`).
+
+| Provider | Sent as | Notes |
+|---|---|---|
+| Anthropic | `output_config.effort` | `none`, `minimal`, `low` -> `low` (there is no lower level and the current models cannot stop reasoning); `medium`; `high`. For Opus from 4.5, Sonnet from 4.6, Haiku from 5, Fable and Mythos; older models are not sent it |
+| OpenAI, Azure OpenAI | `reasoning_effort` | as sent, for reasoning models (`o1`, `o3`, `o4`, `gpt-5*`) only |
+| Gemini | `generationConfig.thinkingConfig.thinkingLevel` | Gemini 3 only: `none`, `minimal`, `low` -> `low`; `medium`; `high` (see "Gemini 3 thinking" above for the default) |
+| DeepSeek, Qwen, Kimi, GLM, MiniMax | each vendor's field | see [china-models.md](china-models.md) |
+| Amazon Bedrock | not sent | the open weight models served there have no setting we know to be accepted |
+
+The reasoning counts in `max_tokens` and is most of the wait before a first token (round 21:
+Sonnet 5.5 at its default spent nearly all of 16,000 tokens and 111 to 118 s reasoning). The
+request line has `reasoning_effort` as the caller sent it, next to `first_token_ms` and
+`reasoning_tokens`, so the effect can be read from the log.
+
 ## What the user pays
 
 **The user pays the cheaper of two models: the tier's own and the one that answered.** The hold
