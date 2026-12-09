@@ -59,6 +59,32 @@ headers), `model`, `waited_ms` and `bytes_received` (whether Anthropic had sent 
 `message_start`, before it went quiet). The same line appears when the client hangs up before the first
 token.
 
+That line also carries what Anthropic said in `message_start`, when it said it: `message_start_ms`
+(milliseconds after the call opened), `input_tokens`, `cache_read_tokens` and `cache_write_tokens`.
+They tell a call that Anthropic accepted and read from its cache apart from one it was writing to its
+cache, or one that said nothing (then `bytes_received` is `false` and the four fields are left out).
+Only numbers, a model name and Anthropic's own id are logged: no prompt text, no account, no
+conversation or session id.
+
+### Reporting a slow Anthropic call (what to take from CloudWatch, what to send)
+
+1. Log group `/graphrt-gateway/router` (region `ap-southeast-1`). Find the stalls in the time window,
+   for example with the AWS CLI:
+   `aws logs filter-log-events --log-group-name /graphrt-gateway/router --start-time <ms> --end-time <ms>
+   --filter-pattern '"stream dropped before its first token"'`
+   (or Logs Insights: `filter message = "provider stream dropped before its first token"`; the fields
+   are under `fields.`).
+2. From each line keep `fields.provider_request_id` (`req_...`), `fields.model`, the line's `timestamp`
+   (UTC), `fields.waited_ms`, `fields.message_start_ms` and the three token counts. The line right
+   before it, `provider did not answer`, adds `elapsed_ms`, `input_tokens` (our estimate) and the
+   timeout in force.
+3. Send Anthropic support: the request ids, the model, the UTC time of each call, that the streaming
+   response (`/v1/messages`, `stream: true`) sent `message_start` (or nothing, if `bytes_received` is
+   `false`) and then no content for `waited_ms`, and the cache numbers of `message_start`. Say how many
+   of the calls in the window stalled and how many answered (count the `request done` lines of
+   provider `anthropic` in the same window). Do not send prompt text, API keys or account ids: the
+   request id is enough for them to find the call.
+
 ### A slow model is left alone for a while
 
 A model that times out (`first_token_timeout` or `attempt_timeout`) is remembered for that **conversation**
