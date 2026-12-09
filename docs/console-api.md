@@ -76,7 +76,7 @@ whoever in the team sent the request.
 
 - A change by a non-owner is `403 forbidden_role`. The router refuses it first; billing checks the role again
   from the person's own token, so the router is not believed about roles.
-- `GET /v1/teams` lists the teams of the signed in person with `role`, `can_manage` and `can_use`, for a context picker.
+- `GET /v1/teams` lists the teams of the signed in person with `name`, `role`, `can_manage` and `can_use`, for a context picker. `name` is the name collab holds for the workspace (`GET /v1/workspaces/{id}`, asked with the person's own token, kept 10 minutes) and `null` when it cannot be had; never a reason to refuse a call.
 - A request with the team's service token (`team:<ws_id>=...` in `ROUTER_SERVICE_TOKENS`, what Studio uses for the
   `graphrt` provider) and `x-graphrt-actor` uses the team's keys and pool when the team is in `byok` mode, with no
   hold. The actor is recorded on the usage row. The token itself is the proof billing is shown (billing holds the
