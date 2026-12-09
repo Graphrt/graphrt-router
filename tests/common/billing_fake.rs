@@ -1263,9 +1263,17 @@ async fn usage_summary(
     }
     let _ = st;
     let days: usize = q.get("days").and_then(|d| d.parse().ok()).unwrap_or(30);
+    // A team's summary names who used it; one of them is someone collab no longer knows.
+    let members = q.get("team_id").map(|_| {
+        json!([
+            {"actor": "acct_olga", "requests": 9, "byok_requests": 9, "tokens": 4000, "charged_micro": 0},
+            {"actor": "acct_gone", "requests": 1, "byok_requests": 1, "tokens": 10, "charged_micro": 0},
+        ])
+    });
     respond((
         200,
         json!({
+            "members": members,
             "days": (0..days).map(|i| json!({"date": format!("2026-12-{:02}", i + 1), "requests": 0,
                 "byok_requests": 0, "tokens": 0, "token_charged_micro": 0, "route_fee_micro": 0})).collect::<Vec<_>>(),
             "models": [],

@@ -90,6 +90,20 @@ pub trait AccountVerifier: Send + Sync {
     async fn workspace_names(&self, _token: &str, _ids: &[String]) -> HashMap<String, String> {
         HashMap::new()
     }
+
+    /// What collab says of the members of one workspace, by account id, asked with the token of
+    /// a member (only for the usage table of the console). Like a name it is a label: a member
+    /// collab does not tell about is left out, and nothing is refused for it.
+    async fn workspace_members(&self, _token: &str, _id: &str) -> HashMap<String, MemberLabel> {
+        HashMap::new()
+    }
+}
+
+/// What the console may call a member of a team. Either part may be missing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemberLabel {
+    pub name: Option<String>,
+    pub email: Option<String>,
 }
 
 fn now_secs() -> i64 {
@@ -221,11 +235,65 @@ impl AccountVerifier for CollabVerifier {
             .flatten()
             .collect()
     }
+
+    async fn workspace_members(&self, token: &str, id: &str) -> HashMap<String, MemberLabel> {
+        if !is_path_id(id) {
+            return HashMap::new();
+        }
+        let url = format!("{}/{id}", self.workspaces_url);
+        let Ok(response) = self.client.get(url).bearer_auth(token).send().await else {
+            return HashMap::new();
+        };
+        if !response.status().is_success() {
+            return HashMap::new();
+        }
+        let Ok(body) = response.json::<WorkspaceMembers>().await else {
+            return HashMap::new();
+        };
+        body.members_list
+            .into_iter()
+            .filter_map(|m| {
+                let label = MemberLabel {
+                    name: m.name.as_deref().and_then(clean_name),
+                    email: m.email.as_deref().and_then(clean_email),
+                };
+                let known = label.name.is_some() || label.email.is_some();
+                (known && !m.id.is_empty()).then_some((m.id, label))
+            })
+            .collect()
+    }
 }
 
 #[derive(Deserialize)]
 struct WorkspaceName {
     name: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WorkspaceMembers {
+    #[serde(default)]
+    members_list: Vec<WorkspaceMember>,
+}
+
+#[derive(Deserialize)]
+struct WorkspaceMember {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    email: Option<String>,
+}
+
+/// An email for the usage table: trimmed, no spaces, one `@`, of a sane length. Anything else is no email.
+fn clean_email(raw: &str) -> Option<String> {
+    let email = raw.trim();
+    let sane = email.len() <= 254
+        && email.matches('@').count() == 1
+        && !email.starts_with('@')
+        && !email.ends_with('@')
+        && !email.chars().any(|c| c.is_whitespace() || c.is_control());
+    sane.then(|| email.to_string())
 }
 
 /// A workspace id that is safe as a path segment.
@@ -244,6 +312,9 @@ fn clean_name(raw: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
+/// The members of one workspace, by account id.
+type Members = HashMap<String, MemberLabel>;
+
 type CacheMap = HashMap<[u8; 32], (Instant, Result<Identity, AuthError>)>;
 
 /// Short cache in front of a verifier, keyed by the hash of the token (the token itself is
@@ -256,6 +327,7 @@ pub struct CachedVerifier<V> {
     max_entries: usize,
     entries: Mutex<CacheMap>,
     names: Mutex<HashMap<String, (Instant, String)>>,
+    members: Mutex<HashMap<String, (Instant, Members)>>,
 }
 
 /// How long a workspace name is kept: names rarely change and are only a label.
@@ -270,6 +342,7 @@ impl<V: AccountVerifier> CachedVerifier<V> {
             max_entries: 10_000,
             entries: Mutex::new(HashMap::new()),
             names: Mutex::new(HashMap::new()),
+            members: Mutex::new(HashMap::new()),
         }
     }
 
@@ -349,6 +422,26 @@ impl<V: AccountVerifier> AccountVerifier for CachedVerifier<V> {
             found.insert(id, name);
         }
         found
+    }
+
+    async fn workspace_members(&self, token: &str, id: &str) -> HashMap<String, MemberLabel> {
+        let now = Instant::now();
+        {
+            let map = self.members.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some((_, labels)) = map.get(id).filter(|(until, _)| *until > now) {
+                return labels.clone();
+            }
+        }
+        let fresh = self.inner.workspace_members(token, id).await;
+        // An empty answer (collab down, or it would not say) is asked again next time.
+        if !fresh.is_empty() {
+            let mut map = self.members.lock().unwrap_or_else(PoisonError::into_inner);
+            if map.len() >= self.max_entries {
+                map.clear();
+            }
+            map.insert(id.to_string(), (now + NAME_TTL, fresh.clone()));
+        }
+        fresh
     }
 }
 
@@ -477,6 +570,68 @@ mod tests {
         let only_known = v.workspace_names("t", &ids[..1]).await;
         assert_eq!(only_known.len(), 1);
         assert_eq!(v.inner.asks.load(Ordering::SeqCst), 2);
+    }
+
+    struct Staffed {
+        asks: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AccountVerifier for Staffed {
+        async fn verify(&self, _t: &str) -> Result<Identity, AuthError> {
+            Ok(identity(600))
+        }
+
+        async fn workspace_members(&self, _t: &str, id: &str) -> HashMap<String, MemberLabel> {
+            self.asks.fetch_add(1, Ordering::SeqCst);
+            if id == "ws_silent" {
+                return HashMap::new();
+            }
+            HashMap::from([(
+                "acct_ana".to_string(),
+                MemberLabel {
+                    name: Some("Ana".into()),
+                    email: None,
+                },
+            )])
+        }
+    }
+
+    #[tokio::test]
+    async fn members_are_kept_per_workspace_and_an_empty_answer_is_asked_again() {
+        let v = CachedVerifier::new(
+            Staffed {
+                asks: AtomicUsize::new(0),
+            },
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+        );
+        let first = v.workspace_members("t", "ws_a").await;
+        assert_eq!(first["acct_ana"].name.as_deref(), Some("Ana"));
+        assert_eq!(v.workspace_members("t", "ws_a").await, first);
+        assert_eq!(v.inner.asks.load(Ordering::SeqCst), 1);
+        assert!(v.workspace_members("t", "ws_silent").await.is_empty());
+        assert!(v.workspace_members("t", "ws_silent").await.is_empty());
+        assert_eq!(v.inner.asks.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn an_email_is_one_plain_address() {
+        assert_eq!(
+            clean_email("  ana@insignia.id ").as_deref(),
+            Some("ana@insignia.id")
+        );
+        for junk in [
+            "",
+            "ana",
+            "@insignia.id",
+            "ana@",
+            "a b@c.id",
+            "a@b@c",
+            "a@b\n.id",
+        ] {
+            assert_eq!(clean_email(junk), None, "{junk:?}");
+        }
     }
 
     #[test]

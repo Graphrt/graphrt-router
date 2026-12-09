@@ -348,6 +348,46 @@ pub(crate) async fn summary(
     ))
 }
 
+/// Puts what collab says of each member (`name`, `email`) on the `members` of a team's summary.
+/// A member collab did not tell about gets `null` for both, so the console falls back to the id.
+pub(crate) fn label_members(
+    summary: &mut Value,
+    labels: &std::collections::HashMap<String, crate::auth::MemberLabel>,
+) {
+    let Some(members) = summary.get_mut("members").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for member in members {
+        let label = member
+            .get("actor")
+            .and_then(Value::as_str)
+            .and_then(|actor| labels.get(actor));
+        if let Some(row) = member.as_object_mut() {
+            row.insert("name".into(), json!(label.and_then(|l| l.name.as_deref())));
+            row.insert(
+                "email".into(),
+                json!(label.and_then(|l| l.email.as_deref())),
+            );
+        }
+    }
+}
+
+/// The team a summary is about, when it is a team's and has members to name.
+pub(crate) fn team_with_members<'a>(
+    caller: &'a Caller,
+    headers: &'a HeaderMap,
+    summary: &Value,
+) -> Option<&'a str> {
+    let has_members = summary
+        .get("members")
+        .and_then(Value::as_array)
+        .is_some_and(|m| !m.is_empty());
+    if !has_members {
+        return None;
+    }
+    scope(caller, headers).ok()?.who.team_id
+}
+
 /// `GET /v1/teams`: the teams the signed in person belongs to, with their role, for the
 /// context picker of the console. Only what collab says; nothing is asked of billing.
 pub(crate) fn teams(

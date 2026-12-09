@@ -1311,7 +1311,19 @@ async fn usage_summary(
     headers: HeaderMap,
     axum::extract::Query(query): axum::extract::Query<crate::byok_console::SummaryQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    crate::byok_console::summary(state.meter.as_ref(), &caller, &headers, query).await
+    let Json(mut summary) =
+        crate::byok_console::summary(state.meter.as_ref(), &caller, &headers, query).await?;
+    // A team's summary names its members. The names come from collab, with the person's own
+    // token, and are only labels: without them the summary is the same, with nulls.
+    if let (Some(team), Some(verifier), Some(token)) = (
+        crate::byok_console::team_with_members(&caller, &headers, &summary),
+        &state.verifier,
+        bearer_token(&headers),
+    ) {
+        let labels = verifier.workspace_members(token, team).await;
+        crate::byok_console::label_members(&mut summary, &labels);
+    }
+    Ok(Json(summary))
 }
 
 /// The bearer token of a request, if any.

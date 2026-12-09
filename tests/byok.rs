@@ -58,6 +58,28 @@ impl AccountVerifier for Collab {
             .map(|id| (id.clone(), "Acme Studio".to_string()))
             .collect()
     }
+
+    /// Collab tells a member who the others are. Here it knows Olga, with a name and an email.
+    async fn workspace_members(
+        &self,
+        token: &str,
+        id: &str,
+    ) -> HashMap<String, graphrt_router::auth::MemberLabel> {
+        let people = self.people.lock().unwrap();
+        let member = people
+            .get(token)
+            .is_some_and(|who| who.role_in(id).is_some());
+        if !member || id != TEAM {
+            return HashMap::new();
+        }
+        HashMap::from([(
+            "acct_olga".to_string(),
+            graphrt_router::auth::MemberLabel {
+                name: Some("Olga Putri".into()),
+                email: Some("olga@acme.test".into()),
+            },
+        )])
+    }
 }
 
 struct Rig {
@@ -1103,6 +1125,20 @@ async fn teams_are_listed_with_the_role_and_the_usage_is_not_for_viewers() {
     )
     .await;
     assert_eq!(op.status, 200, "{}", op.text);
+    // Each member carries what collab says of them; one collab does not know keeps nulls.
+    assert_eq!(
+        op.body["members"],
+        json!([
+            {"actor": "acct_olga", "requests": 9, "byok_requests": 9, "tokens": 4000, "charged_micro": 0,
+             "name": "Olga Putri", "email": "olga@acme.test"},
+            {"actor": "acct_gone", "requests": 1, "byok_requests": 1, "tokens": 10, "charged_micro": 0,
+             "name": null, "email": null},
+        ])
+    );
+    // A person's own summary has no members and asks collab nothing.
+    let own = call(&r, "GET", "/v1/usage/summary?days=3", "omar", &[], None).await;
+    assert_eq!(own.status, 200, "{}", own.text);
+    assert!(own.body["members"].is_null());
     let viewer = call(
         &r,
         "GET",
