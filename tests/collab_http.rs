@@ -48,12 +48,35 @@ async fn me(State(f): State<Fake>, headers: HeaderMap) -> (StatusCode, Json<Valu
     }
 }
 
+/// The workspace as collab shows it to a member, with one member that has no usable label.
+async fn workspace(State(f): State<Fake>) -> (StatusCode, Json<Value>) {
+    f.hits.fetch_add(1, Ordering::SeqCst);
+    if f.mode != "ok" {
+        return (StatusCode::FORBIDDEN, Json(json!({})));
+    }
+    (
+        StatusCode::OK,
+        Json(json!({
+            "id": "ws_acme", "name": "Acme", "role": "owner",
+            "members_list": [
+                { "id": "acct_ana", "name": " Ana \n Putri ", "email": "ana@insignia.id", "role": "owner" },
+                { "id": "acct_budi", "name": "", "email": " budi@insignia.id ", "role": "operator" },
+                { "id": "acct_blank", "name": null, "email": "not an email" },
+                { "name": "No id" }
+            ]
+        })),
+    )
+}
+
 async fn serve(mode: &'static str) -> (String, Arc<AtomicUsize>) {
     let hits = Arc::new(AtomicUsize::new(0));
-    let app = Router::new().route("/v1/me", get(me)).with_state(Fake {
-        hits: hits.clone(),
-        mode,
-    });
+    let app = Router::new()
+        .route("/v1/me", get(me))
+        .route("/v1/workspaces/ws_acme", get(workspace))
+        .with_state(Fake {
+            hits: hits.clone(),
+            mode,
+        });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -152,4 +175,41 @@ async fn the_cache_spares_collab() {
         assert!(cached.verify(&t).await.is_err());
     }
     assert_eq!(hits.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn members_are_read_from_the_workspace_and_kept() {
+    let (url, hits) = serve("ok").await;
+    let cached = CachedVerifier::new(
+        client(&url),
+        Duration::from_secs(60),
+        Duration::from_secs(5),
+    );
+    let t = token(0, 600);
+    let members = cached.workspace_members(&t, "ws_acme").await;
+    assert_eq!(members.len(), 2, "{members:?}");
+    assert_eq!(members["acct_ana"].name.as_deref(), Some("Ana Putri"));
+    assert_eq!(
+        members["acct_ana"].email.as_deref(),
+        Some("ana@insignia.id")
+    );
+    assert_eq!(members["acct_budi"].name, None);
+    assert_eq!(
+        members["acct_budi"].email.as_deref(),
+        Some("budi@insignia.id")
+    );
+    for _ in 0..4 {
+        assert_eq!(cached.workspace_members(&t, "ws_acme").await, members);
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    // An id that is no path segment never reaches collab, and a refusal is no members.
+    assert!(cached.workspace_members(&t, "../me").await.is_empty());
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    let (url, _) = serve("reject").await;
+    assert!(
+        client(&url)
+            .workspace_members(&t, "ws_acme")
+            .await
+            .is_empty()
+    );
 }
