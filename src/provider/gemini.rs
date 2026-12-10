@@ -1,6 +1,13 @@
-//! Google Gemini (Generative Language API) adapter.
+//! Google Gemini adapter, for both of Google's addresses of the same models.
 //!
-//! Use a key from a paid project: Google reads and learns from prompts sent on the free tier.
+//! - **Vertex AI** (Google Cloud, `aiplatform.googleapis.com`): where the router's own calls go
+//!   when `VERTEX_PROJECT` is set. They are billed to that project and Google does not learn from
+//!   them. The router signs in as a service account (`provider/google.rs`), there is no key.
+//! - **Gemini API** (AI Studio, `generativelanguage.googleapis.com`): a caller's own key always
+//!   goes here, and so does the router's own `GEMINI_API_KEY` when Vertex AI is not set up. Use
+//!   a key from a paid project: Google reads and learns from prompts sent on the free tier.
+//!
+//! The request and the answer have the same shape on both.
 
 use std::time::Duration;
 
@@ -10,6 +17,7 @@ use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::google::GoogleTokens;
 use super::sse::SseDecoder;
 use super::stream::{
     ToolIndexer, error_for_status, is_billing_message, retry_after, spawn_stream, transport_error,
@@ -22,10 +30,45 @@ use super::{
 
 pub const DEFAULT_BASE_URL: &str = "https://generativelanguage.googleapis.com";
 
+/// Vertex AI in one project and location, and how the router signs in there.
+#[derive(Debug)]
+pub struct Vertex {
+    /// Up to and including `/publishers/google`.
+    base_url: String,
+    tokens: GoogleTokens,
+}
+
+impl Vertex {
+    /// `location` is `global` or a region such as `asia-southeast1`. `origin` replaces
+    /// `https://aiplatform.googleapis.com` (or the region's own host), for a test server.
+    pub fn new(project: &str, location: &str, origin: Option<&str>, tokens: GoogleTokens) -> Self {
+        let origin = match origin {
+            Some(o) => o.trim_end_matches('/').to_owned(),
+            None if location == "global" => "https://aiplatform.googleapis.com".to_owned(),
+            None => format!("https://{location}-aiplatform.googleapis.com"),
+        };
+        Self {
+            base_url: format!(
+                "{origin}/v1/projects/{project}/locations/{location}/publishers/google"
+            ),
+            tokens,
+        }
+    }
+}
+
 pub struct GeminiProvider {
     http: Client,
     base_url: String,
     api_key: Option<String>,
+    vertex: Option<Vertex>,
+}
+
+/// Where one call goes and what signs it.
+enum Target<'a> {
+    /// The Gemini API with a key: the caller's, else the router's.
+    Studio(&'a str),
+    /// Vertex AI with the router's access token.
+    Vertex(&'a Vertex, String),
 }
 
 impl GeminiProvider {
@@ -41,14 +84,34 @@ impl GeminiProvider {
             http,
             base_url: base_url.into().trim_end_matches('/').to_owned(),
             api_key,
+            vertex: None,
         })
     }
 
-    fn key<'a>(&'a self, creds: &'a Credentials) -> Result<&'a str, ProviderError> {
-        creds
-            .api_key
+    /// The router's own calls go to Vertex AI instead of the Gemini API.
+    #[must_use]
+    pub fn with_vertex(mut self, vertex: Vertex) -> Self {
+        self.vertex = Some(vertex);
+        self
+    }
+
+    /// A caller's key is a Gemini API key, so it goes to the Gemini API. Without one the call
+    /// is the router's: Vertex AI when it is set up, else the router's Gemini API key.
+    async fn target<'a>(&'a self, creds: &'a Credentials) -> Result<Target<'a>, ProviderError> {
+        if let Some(key) = creds.api_key.as_deref() {
+            return Ok(Target::Studio(key));
+        }
+        if let Some(vertex) = &self.vertex {
+            let token = vertex
+                .tokens
+                .token(&self.http)
+                .await
+                .ok_or(ProviderError::Unavailable("credentials"))?;
+            return Ok(Target::Vertex(vertex, token));
+        }
+        self.api_key
             .as_deref()
-            .or(self.api_key.as_deref())
+            .map(Target::Studio)
             .ok_or(ProviderError::NotConfigured)
     }
 
@@ -58,24 +121,27 @@ impl GeminiProvider {
         creds: &Credentials,
         stream: bool,
     ) -> Result<reqwest::Response, ProviderError> {
-        let key = self.key(creds)?;
-        let url = if stream {
-            format!(
-                "{}/v1beta/models/{}:streamGenerateContent?alt=sse",
-                self.base_url, req.model
-            )
+        let target = self.target(creds).await?;
+        let method = if stream {
+            "streamGenerateContent?alt=sse"
         } else {
-            format!(
-                "{}/v1beta/models/{}:generateContent",
-                self.base_url, req.model
-            )
+            "generateContent"
         };
-        let mut builder = self
-            .http
-            .post(url)
-            // In a header, not the query string, so the key never lands in a URL log.
-            .header("x-goog-api-key", key)
-            .json(&request_body(req));
+        let mut builder = match &target {
+            Target::Studio(key) => self
+                .http
+                .post(format!(
+                    "{}/v1beta/models/{}:{method}",
+                    self.base_url, req.model
+                ))
+                // In a header, not the query string, so the key never lands in a URL log.
+                .header("x-goog-api-key", *key),
+            Target::Vertex(vertex, token) => self
+                .http
+                .post(format!("{}/models/{}:{method}", vertex.base_url, req.model))
+                .bearer_auth(token),
+        }
+        .json(&request_body(req));
         if !stream {
             builder = builder.timeout(Duration::from_secs(300));
         }
@@ -86,6 +152,10 @@ impl GeminiProvider {
         let status = res.status();
         let retry = retry_after(&res);
         let body: Value = res.json().await.unwrap_or(Value::Null);
+        if let (Target::Vertex(vertex, _), 401) = (&target, status.as_u16()) {
+            // The token was refused (revoked, or the clock): the next call asks for a new one.
+            vertex.tokens.forget().await;
+        }
         // Google answers a bad key with a 400, not a 401.
         let bad_key = body["error"]["details"]
             .as_array()

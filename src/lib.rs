@@ -57,11 +57,20 @@ pub fn build_state(config: &Config) -> anyhow::Result<app::AppState> {
         config.openai_api_key.clone(),
     )
     .context("could not build the openai client")?;
-    let gemini = GeminiProvider::new(
+    let mut gemini = GeminiProvider::new(
         config.gemini_base_url.clone(),
         config.gemini_api_key.clone(),
     )
     .context("could not build the gemini client")?;
+    if let Some(v) = &config.vertex {
+        gemini = gemini.with_vertex(vertex(v));
+        tracing::info!(
+            target: "graphrt_router::provider",
+            project = %v.project,
+            location = %v.location,
+            "the router's own gemini calls go to Vertex AI"
+        );
+    }
     // A provider with no key is still listed: it is skipped when its turn comes.
     let mut registry = Registry::new()
         .with(Arc::new(anthropic))
@@ -159,6 +168,28 @@ pub fn build_state(config: &Config) -> anyhow::Result<app::AppState> {
     };
     let store = Arc::new(store);
     Ok(state.with_routing(Arc::new(Planner::new(store, hosted))))
+}
+
+/// Vertex AI as the configuration describes it.
+fn vertex(v: &config::VertexEnv) -> provider::gemini::Vertex {
+    use provider::google::{AwsFederation, GoogleTokens};
+    let tokens = match &v.auth {
+        config::VertexAuth::Token(token) => GoogleTokens::fixed(token.clone()),
+        config::VertexAuth::Aws {
+            audience,
+            service_account,
+            region,
+            task_role,
+        } => GoogleTokens::aws(AwsFederation::new(
+            task_role
+                .clone()
+                .map(provider::aws::AwsCredentials::task_role),
+            region.clone(),
+            audience.clone(),
+            service_account.clone(),
+        )),
+    };
+    provider::gemini::Vertex::new(&v.project, &v.location, v.base_url.as_deref(), tokens)
 }
 
 /// Start the task that reads the routing file again when it changes. Needs a running runtime,

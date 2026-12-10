@@ -1,6 +1,7 @@
 //! What a call to AWS needs and the router does not get from a crate: the credentials of the
-//! task role, and the SigV4 signature of a request. Only what Amazon Bedrock's OpenAI compatible
-//! endpoint needs (one signed `POST` with a JSON body); no static access key is ever read.
+//! task role, and the SigV4 signature of a request. Only what the router signs: one `POST` with a
+//! JSON body to Amazon Bedrock's OpenAI compatible endpoint, and the `GetCallerIdentity` request
+//! Google takes as proof of the task role (`provider/google.rs`). No static access key is ever read.
 //!
 //! On ECS and Fargate the credentials of the task role are served inside the task, at
 //! `http://169.254.170.2$AWS_CONTAINER_CREDENTIALS_RELATIVE_URI`. They rotate, so they are asked
@@ -200,12 +201,18 @@ pub fn amz_date(at: SystemTime) -> (String, String) {
     (date, stamp)
 }
 
-/// One request to sign: a `POST` (or any method) with no query string.
+/// One request to sign.
 pub struct ToSign<'a> {
     pub method: &'a str,
     pub host: &'a str,
     /// The path as it is sent, made of unreserved characters and `/` only.
     pub path: &'a str,
+    /// The query string as it is sent, already in canonical form (names in order, values
+    /// encoded), or empty.
+    pub query: &'a str,
+    /// Headers to sign next to `host` and the `x-amz-*` ones: lowercase names. The caller sends
+    /// them itself.
+    pub headers: &'a [(&'a str, &'a str)],
     pub body: &'a [u8],
     pub region: &'a str,
     pub service: &'a str,
@@ -216,10 +223,13 @@ pub struct ToSign<'a> {
 /// client sends anyway.
 pub fn sign(req: &ToSign<'_>, keys: &AwsKeys, at: SystemTime) -> Vec<(&'static str, String)> {
     let (date, stamp) = amz_date(at);
-    let mut headers: Vec<(&'static str, &str)> = vec![("host", req.host), ("x-amz-date", &stamp)];
+    let mut headers: Vec<(&str, &str)> = vec![("host", req.host), ("x-amz-date", &stamp)];
     if let Some(token) = &keys.session_token {
         headers.push(("x-amz-security-token", token));
     }
+    headers.extend_from_slice(req.headers);
+    // SigV4 wants the signed headers in the order of their names.
+    headers.sort_by(|a, b| a.0.cmp(b.0));
     let canonical_headers: String = headers
         .iter()
         .map(|(name, value)| format!("{name}:{}\n", value.trim()))
@@ -227,9 +237,10 @@ pub fn sign(req: &ToSign<'_>, keys: &AwsKeys, at: SystemTime) -> Vec<(&'static s
     let signed: Vec<&str> = headers.iter().map(|(name, _)| *name).collect();
     let signed = signed.join(";");
     let canonical = format!(
-        "{}\n{}\n\n{canonical_headers}\n{signed}\n{}",
+        "{}\n{}\n{}\n{canonical_headers}\n{signed}\n{}",
         req.method,
         req.path,
+        req.query,
         sha256_hex(req.body)
     );
     let scope = format!("{date}/{}/{}/aws4_request", req.region, req.service);
@@ -298,6 +309,8 @@ mod tests {
             method: "GET",
             host: "example.amazonaws.com",
             path: "/",
+            query: "",
+            headers: &[],
             body: b"",
             region: "us-east-1",
             service: "service",
@@ -324,6 +337,8 @@ mod tests {
             method: "POST",
             host: "bedrock-runtime.ap-southeast-3.amazonaws.com",
             path: "/openai/v1/chat/completions",
+            query: "",
+            headers: &[],
             body: br#"{"model":"m"}"#,
             region: "ap-southeast-3",
             service: "bedrock",
@@ -336,6 +351,54 @@ mod tests {
         // Another body is another signature.
         let other = sign(&ToSign { body: b"{}", ..req }, &keys(Some("TOKEN")), at);
         assert_ne!(with[1].1, other[1].1);
+    }
+
+    #[test]
+    fn a_query_and_more_headers_are_signed_in_the_order_of_their_names() {
+        // get-vanilla-query-order-key-case of the SigV4 test suite: the query is part of what is
+        // signed.
+        let at = UNIX_EPOCH + Duration::from_secs(1_440_938_160);
+        let req = ToSign {
+            method: "GET",
+            host: "example.amazonaws.com",
+            path: "/",
+            query: "Param1=value1&Param2=value2",
+            headers: &[],
+            body: b"",
+            region: "us-east-1",
+            service: "service",
+        };
+        let auth = |r: &ToSign<'_>, k: &AwsKeys| {
+            sign(r, k, at)
+                .into_iter()
+                .find(|(n, _)| *n == "authorization")
+                .unwrap()
+                .1
+        };
+        assert!(
+            auth(&req, &keys(None)).ends_with(
+                "Signature=b97d918cfa904a5beff61c982a1b6f458b799221646efd99d3219ec94cdf2500"
+            ),
+            "{}",
+            auth(&req, &keys(None))
+        );
+        // A header of the caller is signed, between the others by name, and changes the signature.
+        let more = ToSign {
+            headers: &[("x-goog-cloud-target-resource", "//iam.googleapis.com/x")],
+            ..req
+        };
+        let with = auth(&more, &keys(Some("TOKEN")));
+        assert!(
+            with.contains(
+                "SignedHeaders=host;x-amz-date;x-amz-security-token;x-goog-cloud-target-resource"
+            ),
+            "{with}"
+        );
+        let plain = ToSign {
+            headers: &[],
+            ..more
+        };
+        assert_ne!(with, auth(&plain, &keys(Some("TOKEN"))));
     }
 
     #[test]
