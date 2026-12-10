@@ -185,6 +185,9 @@ pub struct Config {
     pub azure_openai_api_version: String,
     pub gemini_base_url: String,
     pub gemini_api_key: Option<String>,
+    /// Vertex AI (`VERTEX_PROJECT`). With it the router's own Gemini calls go to Vertex AI in
+    /// that Google Cloud project, not to the Gemini API with `GEMINI_API_KEY`.
+    pub vertex: Option<VertexEnv>,
     /// The OpenAI compatible vendors this router serves (`provider/compat.rs`), each with the
     /// router's own key when one is set. Without a key a vendor only works with the caller's key.
     pub compat: Vec<CompatEnv>,
@@ -206,6 +209,135 @@ pub struct Config {
     /// Browser origins allowed to call the API (`ROUTER_CORS_ORIGINS`, comma separated, exact
     /// `https://host` values). Empty: no CORS headers, as before.
     pub cors_origins: Vec<String>,
+}
+
+/// Vertex AI as the environment describes it.
+#[derive(Debug, Clone)]
+pub struct VertexEnv {
+    /// The Google Cloud project that is called and billed (`VERTEX_PROJECT`).
+    pub project: String,
+    /// `global` (the default) or a region such as `asia-southeast1` (`VERTEX_LOCATION`).
+    pub location: String,
+    /// Another address than Google's (`VERTEX_BASE_URL`), for a test server.
+    pub base_url: Option<String>,
+    pub auth: VertexAuth,
+}
+
+/// How the router signs in to Google Cloud.
+#[derive(Clone)]
+pub enum VertexAuth {
+    /// A token given as it is (`VERTEX_ACCESS_TOKEN`). It lasts an hour: for a local run.
+    Token(String),
+    /// Workload identity federation from AWS: the ECS task role is the proof, no key is stored.
+    Aws {
+        /// The pool provider (`VERTEX_WIF_AUDIENCE`).
+        audience: String,
+        /// The service account whose token is used (`VERTEX_SERVICE_ACCOUNT`).
+        service_account: Option<String>,
+        /// The AWS region whose STS is named in the proof (`AWS_REGION`, which ECS sets).
+        region: String,
+        /// `None` outside an ECS task: Gemini is then listed and passed over.
+        task_role: Option<crate::provider::aws::TaskRole>,
+    },
+}
+
+impl std::fmt::Debug for VertexAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Token(_) => f.write_str("Token(<redacted>)"),
+            Self::Aws {
+                audience,
+                service_account,
+                region,
+                task_role,
+            } => f
+                .debug_struct("Aws")
+                .field("audience", audience)
+                .field("service_account", service_account)
+                .field("region", region)
+                .field("task_role", &task_role.is_some())
+                .finish(),
+        }
+    }
+}
+
+fn vertex(get: &impl Fn(&str) -> Option<String>) -> Result<Option<VertexEnv>, ConfigError> {
+    let set = |name: &str| {
+        get(name)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let Some(project) = set("VERTEX_PROJECT") else {
+        return Ok(None);
+    };
+    // Both become part of an address.
+    let plain = |v: &str| {
+        v.len() <= 64
+            && v.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    if !plain(&project) {
+        return Err(ConfigError::Invalid {
+            name: "VERTEX_PROJECT",
+            reason: "expected a Google Cloud project id such as my-project".into(),
+        });
+    }
+    let location = set("VERTEX_LOCATION").unwrap_or_else(|| "global".into());
+    if !plain(&location) {
+        return Err(ConfigError::Invalid {
+            name: "VERTEX_LOCATION",
+            reason: "expected global or a region such as asia-southeast1".into(),
+        });
+    }
+    let auth = if let Some(token) = set("VERTEX_ACCESS_TOKEN") {
+        VertexAuth::Token(token)
+    } else if let Some(audience) = set("VERTEX_WIF_AUDIENCE") {
+        if !audience.starts_with("//iam.googleapis.com/") {
+            return Err(ConfigError::Invalid {
+                name: "VERTEX_WIF_AUDIENCE",
+                reason: "expected //iam.googleapis.com/projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>".into(),
+            });
+        }
+        let service_account = set("VERTEX_SERVICE_ACCOUNT");
+        // It becomes part of an address too.
+        let ok = service_account.as_deref().is_none_or(|a| {
+            a.len() <= 128
+                && a.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'@'))
+        });
+        if !ok {
+            return Err(ConfigError::Invalid {
+                name: "VERTEX_SERVICE_ACCOUNT",
+                reason: "expected the email of a service account".into(),
+            });
+        }
+        let region = set("AWS_REGION")
+            .or_else(|| set("AWS_DEFAULT_REGION"))
+            .unwrap_or_else(|| "us-east-1".into());
+        if !plain(&region) {
+            return Err(ConfigError::Invalid {
+                name: "AWS_REGION",
+                reason: "expected a region such as ap-southeast-1".into(),
+            });
+        }
+        VertexAuth::Aws {
+            audience,
+            service_account,
+            region,
+            task_role: crate::provider::aws::TaskRole::from_lookup(get),
+        }
+    } else {
+        return Err(ConfigError::Invalid {
+            name: "VERTEX_PROJECT",
+            reason: "Vertex AI needs a way to sign in: set VERTEX_WIF_AUDIENCE (on AWS) or VERTEX_ACCESS_TOKEN (a local run)".into(),
+        });
+    };
+    Ok(Some(VertexEnv {
+        project,
+        location,
+        base_url: set("VERTEX_BASE_URL"),
+        auth,
+    }))
 }
 
 /// Amazon Bedrock as the environment describes it. The calls are signed as the task role
@@ -386,6 +518,7 @@ impl std::fmt::Debug for Config {
             .field("openai_api_key", &self.openai_api_key.is_some())
             .field("gemini_base_url", &self.gemini_base_url)
             .field("gemini_api_key", &self.gemini_api_key.is_some())
+            .field("vertex", &self.vertex)
             .field(
                 "compat",
                 &self
@@ -657,6 +790,7 @@ impl Config {
             gemini_base_url: get("GEMINI_BASE_URL")
                 .unwrap_or_else(|| "https://generativelanguage.googleapis.com".into()),
             gemini_api_key: get("GEMINI_API_KEY").filter(|k| !k.trim().is_empty()),
+            vertex: vertex(&get)?,
             compat: compat_vendors(&get)?,
             bedrock: bedrock(&get)?,
             enable_mock_provider: flag(get("ROUTER_ENABLE_MOCK")),
@@ -834,9 +968,12 @@ mod tests {
             ("JEV_API_KEY", "jev-secret"),
             ("OPENAI_API_KEY", "oa-secret"),
             ("GEMINI_API_KEY", "gem-secret"),
+            ("VERTEX_PROJECT", "my-project"),
+            ("VERTEX_ACCESS_TOKEN", "ya29.vertex-secret"),
         ]))
         .expect("config parses");
         let text = format!("{cfg:?}");
+        assert!(!text.contains("vertex-secret"), "{text}");
         assert!(
             !text.contains("tok-secret")
                 && !text.contains("sk-secret")
@@ -844,6 +981,97 @@ mod tests {
                 && !text.contains("oa-secret")
                 && !text.contains("gem-secret")
         );
+    }
+
+    #[test]
+    fn vertex_is_off_without_a_project_and_needs_a_way_to_sign_in() {
+        const AUDIENCE: &str = "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/aws";
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut vars = vec![("ROUTER_SERVICE_TOKENS", "a")];
+            vars.extend_from_slice(extra);
+            Config::from_lookup(lookup(&vars))
+        };
+        // Nothing of Vertex is read without a project: a stray audience changes nothing.
+        let off = with(&[("VERTEX_WIF_AUDIENCE", AUDIENCE)]).expect("config parses");
+        assert!(off.vertex.is_none());
+
+        let on = with(&[
+            ("VERTEX_PROJECT", "my-project"),
+            ("VERTEX_WIF_AUDIENCE", AUDIENCE),
+            (
+                "VERTEX_SERVICE_ACCOUNT",
+                "caller@my-project.iam.gserviceaccount.com",
+            ),
+            ("AWS_REGION", "ap-southeast-1"),
+            (
+                "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+                "/v2/credentials/abc",
+            ),
+        ])
+        .expect("config parses")
+        .vertex
+        .expect("vertex is on");
+        assert_eq!(
+            (on.project.as_str(), on.location.as_str()),
+            ("my-project", "global")
+        );
+        match on.auth {
+            VertexAuth::Aws {
+                audience,
+                service_account,
+                region,
+                task_role,
+            } => {
+                assert_eq!(audience, AUDIENCE);
+                assert_eq!(
+                    service_account.as_deref(),
+                    Some("caller@my-project.iam.gserviceaccount.com")
+                );
+                assert_eq!(region, "ap-southeast-1");
+                assert!(task_role.is_some());
+            }
+            VertexAuth::Token(_) => unreachable!("an audience means federation"),
+        }
+
+        let region = with(&[
+            ("VERTEX_PROJECT", "my-project"),
+            ("VERTEX_LOCATION", "asia-southeast1"),
+            ("VERTEX_ACCESS_TOKEN", "ya29.x"),
+        ])
+        .expect("config parses")
+        .vertex
+        .expect("vertex is on");
+        assert_eq!(region.location, "asia-southeast1");
+        assert!(matches!(region.auth, VertexAuth::Token(_)));
+
+        for bad in [
+            // A project and no way to sign in.
+            vec![("VERTEX_PROJECT", "my-project")],
+            // Values that would become part of an address.
+            vec![
+                ("VERTEX_PROJECT", "my/project"),
+                ("VERTEX_ACCESS_TOKEN", "t"),
+            ],
+            vec![
+                ("VERTEX_PROJECT", "my-project"),
+                ("VERTEX_LOCATION", "evil.example/x"),
+                ("VERTEX_ACCESS_TOKEN", "t"),
+            ],
+            vec![
+                ("VERTEX_PROJECT", "my-project"),
+                ("VERTEX_WIF_AUDIENCE", "https://evil.example"),
+            ],
+            vec![
+                ("VERTEX_PROJECT", "my-project"),
+                ("VERTEX_WIF_AUDIENCE", AUDIENCE),
+                ("VERTEX_SERVICE_ACCOUNT", "a/b:c"),
+            ],
+        ] {
+            assert!(
+                matches!(with(&bad), Err(ConfigError::Invalid { .. })),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

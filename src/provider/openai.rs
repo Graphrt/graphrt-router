@@ -173,6 +173,8 @@ impl OpenAiProvider {
                 method: "POST",
                 host: &host,
                 path: BEDROCK_PATH,
+                query: "",
+                headers: &[],
                 body: &bytes,
                 region,
                 service: "bedrock",

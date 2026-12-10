@@ -14,6 +14,7 @@ pub mod breaker;
 pub mod compat;
 pub mod fallback;
 pub mod gemini;
+pub mod google;
 pub mod mock;
 pub mod openai;
 pub mod sse;

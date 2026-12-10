@@ -24,6 +24,8 @@ pub struct Seen {
     pub uri: String,
     pub headers: HeaderMap,
     pub body: Value,
+    /// The body as it was sent, for one that is not JSON (a form).
+    pub raw: String,
 }
 
 #[derive(Clone)]
@@ -43,6 +45,12 @@ impl HttpFake {
         (s.uri.clone(), s.headers.clone(), s.body.clone())
     }
 
+    /// The body of the last request as it was sent.
+    pub fn last_raw(&self) -> String {
+        let seen = self.seen.lock().unwrap();
+        seen.last().expect("a request was made").raw.clone()
+    }
+
     pub fn count(&self) -> usize {
         self.seen.lock().unwrap().len()
     }
@@ -54,6 +62,7 @@ async fn handle(State(f): State<HttpFake>, uri: Uri, headers: HeaderMap, body: S
         uri: uri.to_string(),
         headers,
         body: parsed,
+        raw: body,
     });
     let reply = f.reply.lock().unwrap().clone();
     match reply {
