@@ -693,6 +693,14 @@ mod tests {
         serde_json::from_str(EMBEDDED).expect("json")
     }
 
+    /// The shipped config with Haiku first in lite and gpt-4o-mini as its backup, so the price
+    /// guard can be shown on round numbers.
+    fn haiku_lite() -> serde_json::Value {
+        let mut v = default_json();
+        v["tiers"]["lite"] = serde_json::json!({"models": ["claude-haiku-5-5", "gpt-4o-mini"]});
+        v
+    }
+
     fn check(v: &serde_json::Value) -> Result<(), RoutingConfigError> {
         RoutingConfig::parse(&v.to_string())?.validate(&registry())
     }
@@ -707,6 +715,37 @@ mod tests {
         let cfg = RoutingConfig::parse(EMBEDDED).expect("parses");
         for tier in Tier::ALL {
             assert!(cfg.primary(tier).is_some(), "{tier}");
+        }
+    }
+
+    #[test]
+    fn the_small_gemini_models_ship_at_their_vertex_list_prices() {
+        // Cloud Billing Catalog, Vertex AI, SKU global online, read 2026-12-11 (item 373).
+        let cfg = RoutingConfig::parse(EMBEDDED).expect("parses");
+        let price = |name: &str| {
+            let m = cfg.models.get(name).expect(name);
+            (
+                m.provider.as_str(),
+                m.input_usd_micro_per_mtok,
+                m.output_usd_micro_per_mtok,
+            )
+        };
+        assert_eq!(
+            price("gemini-3.5-flash-lite"),
+            ("gemini", 300_000, 2_500_000)
+        );
+        assert_eq!(price("gemini-3.8-flash"), ("gemini", 1_500_000, 7_500_000));
+        // Flash-Lite serves lite (`x-graphrt-pin-tier: lite`) as the hosted config does, Haiku
+        // backs it up; 3.8 Flash is called by name only.
+        let lite = &cfg.tiers.get(Tier::Lite).models;
+        assert_eq!(lite[..2], ["gemini-3.5-flash-lite", "claude-haiku-5-5"]);
+        for tier in Tier::ALL {
+            assert!(
+                !cfg.tiers
+                    .get(tier)
+                    .models
+                    .contains(&"gemini-3.8-flash".to_owned())
+            );
         }
     }
 
@@ -763,7 +802,7 @@ mod tests {
     fn a_backup_dearer_than_the_tier_sells_for_is_refused_with_a_clear_message() {
         // Haiku is 100,000 in. With the plan's shares it sells at 100,000 / 0.5859 = 170,677,
         // so a backup at 170,000 is fine and one at 171,000 is not.
-        let mut v = default_json();
+        let mut v = haiku_lite();
         v["models"]["gpt-4o-mini"]["input_usd_micro_per_mtok"] = serde_json::json!(170_000);
         check(&v).expect("under the sell price");
         v["models"]["gpt-4o-mini"]["input_usd_micro_per_mtok"] = serde_json::json!(171_000);
@@ -774,14 +813,14 @@ mod tests {
             "{text}"
         );
         // Output is checked on its own.
-        let mut v = default_json();
+        let mut v = haiku_lite();
         v["models"]["gpt-4o-mini"]["output_usd_micro_per_mtok"] = serde_json::json!(900_000);
         assert!(issue_of(&v).contains("output tokens"));
     }
 
     #[test]
     fn the_guard_follows_the_margin_it_is_given() {
-        let mut v = default_json();
+        let mut v = haiku_lite();
         v["models"]["gpt-4o-mini"]["input_usd_micro_per_mtok"] = serde_json::json!(171_000);
         // The plan's shares sell 100,000 at 170,677, so 171,000 is refused. With only a 50%
         // margin taken it sells at 200,000 and the same backup is fine.

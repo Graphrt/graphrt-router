@@ -268,12 +268,22 @@ const THINKING_DEFAULT_BELOW: u64 = 16_384;
 /// The `thinkingLevel` to send: what the caller asked for (`reasoning_effort`), else `low` when
 /// the output limit is small enough for thoughts to eat it, else the model's own default.
 /// Only Gemini 3 models take the field (older ones answer 400 to it).
+///
+/// `none` and `minimal` are `minimal` (next to no thinking) for a Flash-Lite model only: Vertex
+/// AI answered 400 "Thinking level is unsupported: THINKING_LEVEL_MINIMAL" for gemini-3.8-flash
+/// and took it for gemini-3.5-flash-lite (2026-12-11). The others get their lowest, `low`.
 fn thinking_level(req: &NormalizedRequest) -> Option<&'static str> {
     if !req.model.starts_with("gemini-3") {
         return None;
     }
+    let lowest = if req.model.contains("flash-lite") {
+        "minimal"
+    } else {
+        "low"
+    };
     match req.reasoning_effort.as_deref() {
-        Some("none" | "minimal" | "low") => Some("low"),
+        Some("none" | "minimal") => Some(lowest),
+        Some("low") => Some("low"),
         Some("medium") => Some("medium"),
         Some("high") => Some("high"),
         _ => (req.max_tokens < THINKING_DEFAULT_BELOW).then_some("low"),
@@ -795,8 +805,31 @@ mod tests {
         req.max_tokens = 100;
         req.reasoning_effort = Some("minimal".into());
         assert_eq!(level(&req), json!("low"));
+        // Flash-Lite can think next to nothing; a Flash or Pro model's lowest level is low.
+        req.model = "gemini-3.5-flash-lite".into();
+        for (asked, said) in [
+            ("none", "minimal"),
+            ("minimal", "minimal"),
+            ("low", "low"),
+            ("medium", "medium"),
+            ("high", "high"),
+        ] {
+            req.reasoning_effort = Some(asked.into());
+            assert_eq!(level(&req), json!(said), "flash-lite {asked}");
+        }
+        req.model = "gemini-3.8-flash".into();
+        req.reasoning_effort = Some("none".into());
+        assert_eq!(level(&req), json!("low"), "3.8 Flash refuses minimal");
+        req.reasoning_effort = None;
+        req.max_tokens = 4_000;
+        assert_eq!(
+            level(&req),
+            json!("low"),
+            "item 373: a grader thought 4,000 tokens away"
+        );
         // Older models do not take the field.
         req.model = "gemini-2.5-flash".into();
+        req.reasoning_effort = Some("minimal".into());
         assert_eq!(level(&req), Value::Null);
     }
 

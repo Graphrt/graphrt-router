@@ -223,3 +223,62 @@ async fn bedrock_is_not_sent_it_and_still_answers() {
     assert!(body.get("reasoning_effort").is_none(), "{body}");
     assert!(body.get("output_config").is_none(), "{body}");
 }
+
+/// The config that ships: `x-graphrt-pin-tier: lite` reaches Gemini 3.5 Flash-Lite, and
+/// `reasoning_effort: none` is its lowest thinking level, `minimal` (item 373).
+#[tokio::test]
+async fn the_shipped_lite_tier_is_flash_lite_and_none_thinks_minimal() {
+    let answer = json!({
+        "candidates": [{"content": {"parts": [{"text": "ok"}]}, "finishReason": "STOP"}],
+        "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 3}
+    });
+    let (url, fake) = start(Answer::Json(answer)).await;
+    let registry = Registry::new()
+        .with(Arc::new(
+            GeminiProvider::new(&url, Some("g".into())).unwrap(),
+        ))
+        .with(Arc::new(
+            AnthropicProvider::new("http://unused", None).unwrap(),
+        ))
+        .with(Arc::new(
+            OpenAiProvider::new("http://unused", None).unwrap(),
+        ));
+    let state = AppState::new(registry, TestMeter::new(), &config(&[]));
+    let shipped: Value =
+        serde_json::from_str(include_str!("../config/routing.default.json")).unwrap();
+    let path = write_routing(&temp_dir(), &shipped);
+    let store = Arc::new(RoutingStore::from_file(&path, state.registry()).expect("valid"));
+    let router = app(state.with_routing(Arc::new(Planner::new(store, None))));
+    let r = send(
+        &router,
+        post(
+            &auto_request(json!({"reasoning_effort": "none"})),
+            &[("x-graphrt-user", "alice"), ("x-graphrt-pin-tier", "lite")],
+        ),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(r.headers["x-graphrt-tier"], "lite");
+    assert_eq!(r.headers["x-graphrt-served-model"], "gemini-3.5-flash-lite");
+    let (path, _, body) = fake.last();
+    assert!(path.contains("gemini-3.5-flash-lite"), "{path}");
+    assert_eq!(
+        body["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        "minimal"
+    );
+
+    // Gemini 3.8 Flash by name: its lowest level is low (Vertex AI refuses minimal for it).
+    let r = send(
+        &router,
+        post(
+            &ask("gemini-3.8-flash", Some("none")),
+            &[("x-graphrt-user", "alice")],
+        ),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    assert_eq!(
+        fake.last().2["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+        "low"
+    );
+}
