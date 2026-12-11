@@ -1,11 +1,21 @@
 {
-  "version": 1,
+  "version": 2,
   "auto_model": "graphrt-auto",
   "models": {
     "claude-haiku-5-5": {
       "provider": "anthropic",
       "input_usd_micro_per_mtok": 100000,
       "output_usd_micro_per_mtok": 500000
+    },
+    "gemini-3.5-flash-lite": {
+      "provider": "gemini",
+      "input_usd_micro_per_mtok": 300000,
+      "output_usd_micro_per_mtok": 2500000
+    },
+    "gemini-3.8-flash": {
+      "provider": "gemini",
+      "input_usd_micro_per_mtok": 1500000,
+      "output_usd_micro_per_mtok": 7500000
     },
     "claude-sonnet-5-5": {
       "provider": "anthropic",
@@ -31,6 +41,7 @@
   "tiers": {
     "lite": {
       "models": [
+        "gemini-3.5-flash-lite",
         "claude-haiku-5-5",
         "gpt-4o-mini"
       ]

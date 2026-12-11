@@ -75,3 +75,42 @@ The condition names one role, so no other identity of the AWS account gets a tok
 - A model that is new on the Gemini API may come to Vertex AI later, or under `global` first.
   `GET https://aiplatform.googleapis.com/v1beta1/publishers/google/models` lists what the project
   can call.
+
+## Models and prices
+
+What the router knows of, at Vertex AI's list prices (Cloud Billing Catalog, service Vertex AI, SKU
+`global`, online; read 2026-12-11), in USD per million tokens:
+
+| Model | Tier (shipped and hosted config) | Input | Output | Cache read |
+|---|---|---|---|---|
+| `gemini-3.5-flash-lite` | `lite`, first (Haiku 5.5 behind it) | 0.30 | 2.50 | 0.03 |
+| `gemini-3.8-flash` | none: named by the client | 1.50 | 7.50 | 0.15 |
+| `gemini-3.1-pro-preview` | backup of `standard` | 2.00 | 12.00 | 0.20 |
+
+The routing config holds the input and output prices (`*_usd_micro_per_mtok`); the cache read price
+lives in billing's price book, which charges. Thinking tokens (`thoughtsTokenCount`) are reported as
+`reasoning`, apart from `output`, and billed as output.
+
+## Thinking
+
+`reasoning_effort` of the request becomes `generationConfig.thinkingConfig.thinkingLevel` (Gemini 3
+models only; an older model answers 400 to the field):
+
+| `reasoning_effort` | Flash-Lite | Flash, Pro |
+|---|---|---|
+| `none`, `minimal` | `minimal` | `low` (Vertex AI refuses `minimal` for gemini-3.8-flash) |
+| `low`, `medium`, `high` | the same word | the same word |
+| absent | `low` when `max_tokens` is under 16,384, else the model's default | the same |
+
+Gemini 3.8 Flash thinks by default, and a grader call with a 4,000 token limit was cut off by its
+own thoughts in item 373: send `reasoning_effort` for short structured answers.
+
+## Quota
+
+The project's quota for these models in `global` is the shared one (Cloud Console, IAM & Admin >
+Quotas, service Vertex AI; `serviceusage` `consumerQuotaMetrics`): input tokens per minute and per day
+per base model are unlimited (`-1`) for `gemini-3.5-flash-lite` and `gemini-3.8-flash`, with no request
+per minute cap of the project's own. A 429 there means Google's shared capacity is busy at that
+moment, and the next model of the tier answers. Gemini 4 and Claude on Vertex AI have a quota of 0 in
+the project (429 at every call); they need a quota request before they can be listed.
+

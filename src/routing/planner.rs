@@ -483,8 +483,11 @@ mod tests {
             .await
             .expect("plan");
         assert_eq!(plan.target.tier, Tier::Lite);
-        assert_eq!(plan.target.model, "claude-haiku-5-5");
-        assert_eq!(plan.target.fallbacks, vec!["gpt-4o-mini"]);
+        assert_eq!(plan.target.model, "gemini-3.5-flash-lite");
+        assert_eq!(
+            plan.target.fallbacks,
+            vec!["claude-haiku-5-5", "gpt-4o-mini"]
+        );
         assert_eq!(plan.escalate_to.map(|t| t.tier), Some(Tier::Standard));
         assert_eq!((plan.scored_by, plan.fallback_reason), ("rules", None));
         let plan = p
