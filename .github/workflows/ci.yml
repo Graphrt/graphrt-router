@@ -26,3 +26,7 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: test
         run: cargo test
+      - name: deploy script
+        run: |
+          shellcheck --severity=warning scripts/ci-deploy.sh scripts/test-ci-deploy.sh
+          scripts/test-ci-deploy.sh
