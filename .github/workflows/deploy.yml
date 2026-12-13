@@ -1,0 +1,117 @@
+name: Deploy
+
+# Deploys the hosted router (api.graphrt.com, ECS service graphrt-gateway-router in ap-southeast-1) from GitHub
+# Actions, never from a laptop (docs/deploy.md):
+# - every push to main that passed the `ci` workflow deploys it, when something that goes into the image changed;
+# - a manual run deploys any commit of main (a rollback is a run with an earlier commit).
+# It changes the router image of the CloudFormation stack graphrt-gateway-services and nothing else: billing, the
+# edge image, the stack's switches and the infrastructure keep what they run (scripts/ci-deploy.sh).
+# AWS access is the OIDC role gha-deploy-graphrt-router (Graphrt/graphrt-landing-page deploy/aws/ci), so there is
+# no AWS key in the repository or its secrets. The role trusts main only; a run from another ref fails at AWS.
+# Never runs for a pull request. The job runs on a GitHub hosted runner: the repository is public, and the shared
+# self-hosted runner (studio-ci) is not available to it.
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Commit (or tag) of main to deploy. Empty: the head of main. Rollback: an earlier commit."
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  id-token: write # OIDC token for the AWS role
+
+# One deploy at a time, and never cancel one halfway through a rollout.
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: ap-southeast-1
+  AWS_ROLE_ARN: arn:aws:iam::389831884942:role/gha-deploy-graphrt-router
+  CFN_ROLE_ARN: arn:aws:iam::389831884942:role/graphrt-router-cfn-exec
+
+jobs:
+  deploy:
+    if: >-
+      github.repository == 'Graphrt/graphrt-router' && (
+        github.event_name == 'workflow_dispatch' ||
+        (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # A push run deploys the commit its ci run checked; a manual run the one asked for (checked out below).
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Pick the commit
+        id: commit
+        env:
+          INPUT_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$INPUT_REF" ]]; then
+            commit="$(git rev-parse --verify --quiet "$INPUT_REF^{commit}")" || { echo "::error::'$INPUT_REF' is not a commit of this repository"; exit 1; }
+            git checkout --quiet --detach "$commit"
+          fi
+          # Only commits that are on main can be deployed, so an unmerged branch never goes live.
+          git merge-base --is-ancestor HEAD origin/main || { echo "::error::$(git rev-parse --short HEAD) is not on main"; exit 1; }
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: deploy-router-${{ github.run_id }}
+
+      - name: Docker buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Plan
+        id: plan
+        env:
+          COMMIT: ${{ steps.commit.outputs.commit }}
+          EVENT: ${{ github.event_name }}
+        run: scripts/ci-deploy.sh plan
+
+      - name: Build the images
+        id: build
+        if: steps.plan.outputs.deploy == 'true'
+        env:
+          COMMIT: ${{ steps.commit.outputs.commit }}
+          BASE_TAG: ${{ steps.plan.outputs.base_tag }}
+          HOSTED_TAG: ${{ steps.plan.outputs.hosted_tag }}
+          PREVIOUS_IMAGE: ${{ steps.plan.outputs.previous_image }}
+        run: scripts/ci-deploy.sh build
+
+      - name: Deploy
+        id: rollout
+        if: steps.plan.outputs.deploy == 'true'
+        env:
+          EXPECT_IMAGE: ${{ steps.build.outputs.image }}
+          PREVIOUS_IMAGE: ${{ steps.plan.outputs.previous_image }}
+        run: scripts/ci-deploy.sh deploy
+
+      - name: Check the router
+        id: verify
+        if: steps.plan.outputs.deploy == 'true'
+        env:
+          EXPECT_IMAGE: ${{ steps.build.outputs.image }}
+        run: scripts/ci-deploy.sh verify
+
+      # The update went through but the router is not healthy: go back to the version that ran before.
+      - name: Roll back
+        if: failure() && steps.rollout.outcome == 'success' && steps.verify.outcome == 'failure'
+        env:
+          PREVIOUS_IMAGE: ${{ steps.plan.outputs.previous_image }}
+        run: scripts/ci-deploy.sh rollback
