@@ -141,7 +141,7 @@ impl GeminiProvider {
                 .post(format!("{}/models/{}:{method}", vertex.base_url, req.model))
                 .bearer_auth(token),
         }
-        .json(&request_body(req));
+        .json(&request_body(req)?);
         if !stream {
             builder = builder.timeout(Duration::from_secs(300));
         }
@@ -192,23 +192,334 @@ fn signature_of(id: &str) -> Option<&str> {
         .filter(|s| !s.is_empty())
 }
 
-/// Gemini takes an OpenAPI subset of JSON schema. These keys make it answer 400.
-fn gemini_schema(schema: &Value) -> Value {
-    match schema {
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .filter(|(k, _)| {
-                    !matches!(
-                        k.as_str(),
-                        "$schema" | "$id" | "additionalProperties" | "strict"
-                    )
-                })
-                .map(|(k, v)| (k.clone(), gemini_schema(v)))
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(items.iter().map(gemini_schema).collect()),
-        other => other.clone(),
+/// A JSON Schema the router could not put in Gemini's shape. It reaches the caller as a 400
+/// that names the place (`path`) and the keyword, instead of going to Gemini as it is.
+#[derive(Debug, PartialEq, Eq)]
+struct SchemaError {
+    path: String,
+    reason: String,
+}
+
+impl SchemaError {
+    fn new(path: &str, reason: impl Into<String>) -> Self {
+        Self {
+            path: path.to_owned(),
+            reason: reason.into(),
+        }
     }
+}
+
+impl std::fmt::Display for SchemaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} (at {})", self.reason, self.path)
+    }
+}
+
+impl From<SchemaError> for ProviderError {
+    fn from(e: SchemaError) -> Self {
+        ProviderError::Rejected {
+            status: 400,
+            message: format!("the JSON schema cannot be sent to Gemini: {e}"),
+        }
+    }
+}
+
+/// Keys Gemini answers 400 to and that mean nothing for the answer: dropped.
+const DROPPED_KEYS: &[&str] = &["$schema", "$id", "additionalProperties", "strict"];
+
+/// Keywords with no Gemini form at all. Dropping them would loosen the schema without telling
+/// the caller, and sending them gets a 400 from Gemini, so the router refuses first.
+const UNSUPPORTED_KEYS: &[&str] = &[
+    "$ref",
+    "$defs",
+    "definitions",
+    "not",
+    "if",
+    "then",
+    "else",
+    "patternProperties",
+    "prefixItems",
+    "propertyNames",
+    "contains",
+    "dependentRequired",
+    "dependentSchemas",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+];
+
+/// Keys that describe a schema without constraining a value. A union of several types may carry
+/// these next to its `type` list.
+const ANNOTATION_KEYS: &[&str] = &["description", "title", "default", "example", "examples"];
+
+/// Gemini takes an OpenAPI subset of JSON schema (`Schema` of the Gemini API: one `type` name,
+/// `nullable`, `anyOf`, no `oneOf`, `const` or `$ref`). A JSON Schema that is valid but written
+/// another way is rewritten:
+///
+/// - `type: [x, "null"]` is `type: x` and `nullable: true`;
+/// - `type: [x, y]` is `anyOf` of `{type: x}` and `{type: y}` (`nullable` on each with null);
+/// - `anyOf` / `oneOf` with a `{type: "null"}` member loses that member and is `nullable`
+///   (a single member left is merged into the schema, several stay an `anyOf`);
+/// - `oneOf` is `anyOf`, `allOf` of one schema is that schema, a string `const` is a one value `enum`.
+///
+/// What cannot be written for Gemini (see `UNSUPPORTED_KEYS`, a `type` of only `null`, several
+/// schemas in `allOf`, a key in both the schema and the member merged into it) is an error.
+fn gemini_schema(schema: &Value) -> Result<Value, SchemaError> {
+    translate_schema(schema, "$")
+}
+
+fn translate_schema(schema: &Value, path: &str) -> Result<Value, SchemaError> {
+    let Value::Object(map) = schema else {
+        // `true` / `false` and the like are valid JSON Schema, but nothing Gemini can use.
+        return Err(SchemaError::new(path, "a schema must be an object"));
+    };
+    if let Some(key) = UNSUPPORTED_KEYS.iter().find(|k| map.contains_key(**k)) {
+        return Err(SchemaError::new(
+            path,
+            format!("`{key}` has no form in Gemini's schema"),
+        ));
+    }
+    let mut out = serde_json::Map::new();
+    for (key, value) in map {
+        let key = key.as_str();
+        if DROPPED_KEYS.contains(&key) {
+            continue;
+        }
+        match key {
+            // Handled below.
+            "type" | "anyOf" | "oneOf" | "allOf" | "const" => {}
+            "properties" => {
+                let props = value
+                    .as_object()
+                    .ok_or_else(|| SchemaError::new(path, "`properties` must be an object"))?;
+                let mut translated = serde_json::Map::new();
+                // The names are the caller's: only the schemas under them are translated.
+                for (name, sub) in props {
+                    let sub_path = format!("{path}.properties.{name}");
+                    translated.insert(name.clone(), translate_schema(sub, &sub_path)?);
+                }
+                out.insert(key.to_owned(), Value::Object(translated));
+            }
+            "items" => {
+                if value.is_array() {
+                    return Err(SchemaError::new(
+                        path,
+                        "`items` as a list (a tuple) has no form in Gemini's schema",
+                    ));
+                }
+                out.insert(
+                    key.to_owned(),
+                    translate_schema(value, &format!("{path}.items"))?,
+                );
+            }
+            _ => {
+                out.insert(key.to_owned(), value.clone());
+            }
+        }
+    }
+
+    let mut nullable = false;
+    if let Some(value) = map.get("type") {
+        nullable |= apply_type(value, map, &mut out, path)?;
+    }
+    if let Some(value) = map.get("const") {
+        let Value::String(_) = value else {
+            return Err(SchemaError::new(
+                path,
+                "`const` is only supported for a string (Gemini's enum holds strings)",
+            ));
+        };
+        if map.contains_key("enum") {
+            return Err(SchemaError::new(path, "`const` together with `enum`"));
+        }
+        out.insert("enum".into(), Value::Array(vec![value.clone()]));
+    }
+    if let Some(value) = map.get("allOf") {
+        let members = members(value, "allOf", path)?;
+        let [only] = members else {
+            return Err(SchemaError::new(
+                path,
+                "`allOf` of several schemas has no form in Gemini's schema",
+            ));
+        };
+        let merged = translate_schema(only, &format!("{path}.allOf[0]"))?;
+        merge_into(&mut out, merged, path)?;
+    }
+    let union_key = match (map.contains_key("anyOf"), map.contains_key("oneOf")) {
+        (true, true) => {
+            return Err(SchemaError::new(path, "both `anyOf` and `oneOf`"));
+        }
+        (true, false) => Some("anyOf"),
+        (false, true) => Some("oneOf"),
+        (false, false) => None,
+    };
+    if let Some(union_key) = union_key {
+        let value = map.get(union_key).unwrap_or(&Value::Null);
+        let mut kept = Vec::new();
+        for (i, member) in members(value, union_key, path)?.iter().enumerate() {
+            if is_null_schema(member) {
+                nullable = true;
+                continue;
+            }
+            kept.push(translate_schema(
+                member,
+                &format!("{path}.{union_key}[{i}]"),
+            )?);
+        }
+        match kept.len() {
+            0 => {
+                return Err(SchemaError::new(
+                    path,
+                    format!("`{union_key}` of only null"),
+                ));
+            }
+            1 => {
+                if let Some(only) = kept.pop() {
+                    merge_into(&mut out, only, path)?;
+                }
+            }
+            _ => {
+                if out.contains_key("anyOf") {
+                    return Err(SchemaError::new(path, "a union next to another union"));
+                }
+                out.insert("anyOf".into(), Value::Array(kept));
+            }
+        }
+    }
+    if nullable {
+        mark_nullable(&mut out);
+    }
+    Ok(Value::Object(out))
+}
+
+/// Writes the `type` of a schema into `out`. Returns whether null was one of the types.
+fn apply_type(
+    value: &Value,
+    map: &serde_json::Map<String, Value>,
+    out: &mut serde_json::Map<String, Value>,
+    path: &str,
+) -> Result<bool, SchemaError> {
+    let names: Vec<&str> = match value {
+        Value::String(s) => vec![s.as_str()],
+        Value::Array(list) => list
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| SchemaError::new(path, "`type` holds something but names"))
+            })
+            .collect::<Result<_, _>>()?,
+        _ => {
+            return Err(SchemaError::new(
+                path,
+                "`type` must be a name or a list of names",
+            ));
+        }
+    };
+    let has_null = names.contains(&"null");
+    let mut rest: Vec<&str> = Vec::new();
+    for name in names.iter().filter(|n| **n != "null") {
+        if !rest.contains(name) {
+            rest.push(name);
+        }
+    }
+    match rest.as_slice() {
+        [] => Err(SchemaError::new(
+            path,
+            "`type` of only null has no form in Gemini's schema",
+        )),
+        [one] => {
+            out.insert("type".into(), json!(one));
+            Ok(has_null)
+        }
+        several => {
+            // Which keyword belongs to which type is not known, so only a union that
+            // constrains nothing else is translated.
+            let constrained = out
+                .keys()
+                .find(|k| !ANNOTATION_KEYS.contains(&k.as_str()) && k.as_str() != "nullable");
+            if let Some(key) = constrained {
+                return Err(SchemaError::new(
+                    path,
+                    format!(
+                        "`type` of several types together with `{key}` has no form in Gemini's schema"
+                    ),
+                ));
+            }
+            if map.contains_key("anyOf") || map.contains_key("oneOf") {
+                return Err(SchemaError::new(path, "a `type` list next to a union"));
+            }
+            let branches: Vec<Value> = several
+                .iter()
+                .map(|t| {
+                    let mut branch = serde_json::Map::new();
+                    branch.insert("type".into(), json!(t));
+                    if has_null {
+                        branch.insert("nullable".into(), json!(true));
+                    }
+                    Value::Object(branch)
+                })
+                .collect();
+            out.insert("anyOf".into(), Value::Array(branches));
+            Ok(false)
+        }
+    }
+}
+
+fn members<'a>(value: &'a Value, key: &str, path: &str) -> Result<&'a [Value], SchemaError> {
+    value
+        .as_array()
+        .map(Vec::as_slice)
+        .filter(|m| !m.is_empty())
+        .ok_or_else(|| SchemaError::new(path, format!("`{key}` must be a list of schemas")))
+}
+
+/// `{type: "null"}`, or a `type` list of only null.
+fn is_null_schema(schema: &Value) -> bool {
+    match schema.get("type") {
+        Some(Value::String(s)) => s == "null",
+        Some(Value::Array(list)) => !list.is_empty() && list.iter().all(|t| t == "null"),
+        _ => false,
+    }
+}
+
+/// Nullable on the schema, and on each member of its `anyOf` (a union with null is each member
+/// or null, and Gemini has no null type to put in the list).
+fn mark_nullable(out: &mut serde_json::Map<String, Value>) {
+    out.insert("nullable".into(), json!(true));
+    if let Some(Value::Array(branches)) = out.get_mut("anyOf") {
+        for branch in branches {
+            if let Some(b) = branch.as_object_mut() {
+                b.insert("nullable".into(), json!(true));
+            }
+        }
+    }
+}
+
+/// Puts the keys of `member` into `out`. A key both have is a conflict, except an annotation,
+/// where the outer schema's own words stay.
+fn merge_into(
+    out: &mut serde_json::Map<String, Value>,
+    member: Value,
+    path: &str,
+) -> Result<(), SchemaError> {
+    let Value::Object(member) = member else {
+        return Ok(());
+    };
+    for (key, value) in member {
+        match out.get(&key) {
+            None => {
+                out.insert(key, value);
+            }
+            Some(existing) if *existing == value => {}
+            Some(_) if ANNOTATION_KEYS.contains(&key.as_str()) => {}
+            Some(_) => {
+                return Err(SchemaError::new(
+                    path,
+                    format!("`{key}` is in the schema and in the member merged into it"),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A function result must be a JSON object. A result that is one is used as it is, any other
@@ -290,7 +601,7 @@ fn thinking_level(req: &NormalizedRequest) -> Option<&'static str> {
     }
 }
 
-fn request_body(req: &NormalizedRequest) -> Value {
+fn request_body(req: &NormalizedRequest) -> Result<Value, ProviderError> {
     let contents: Vec<Value> = req.messages.iter().map(content_json).collect();
     let mut config = json!({ "maxOutputTokens": req.max_tokens });
     if let Some(obj) = config.as_object_mut() {
@@ -316,7 +627,7 @@ fn request_body(req: &NormalizedRequest) -> Value {
             }
             Some(ResponseFormat::JsonSchema { schema, .. }) => {
                 obj.insert("responseMimeType".into(), json!("application/json"));
-                obj.insert("responseSchema".into(), gemini_schema(schema));
+                obj.insert("responseSchema".into(), gemini_schema(schema)?);
             }
         }
     }
@@ -331,7 +642,7 @@ fn request_body(req: &NormalizedRequest) -> Value {
         let declarations: Vec<Value> = req
             .tools
             .iter()
-            .map(|t| {
+            .map(|t| -> Result<Value, ProviderError> {
                 let mut d = json!({ "name": t.name });
                 if let Some(o) = d.as_object_mut() {
                     if let Some(desc) = &t.description {
@@ -344,12 +655,12 @@ fn request_body(req: &NormalizedRequest) -> Value {
                         .and_then(Value::as_object)
                         .is_some_and(|p| !p.is_empty());
                     if takes_args {
-                        o.insert("parameters".into(), gemini_schema(&t.parameters));
+                        o.insert("parameters".into(), gemini_schema(&t.parameters)?);
                     }
                 }
-                d
+                Ok(d)
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         obj.insert(
             "tools".into(),
             json!([{ "functionDeclarations": declarations }]),
@@ -366,7 +677,7 @@ fn request_body(req: &NormalizedRequest) -> Value {
             obj.insert("toolConfig".into(), json!({ "functionCallingConfig": c }));
         }
     }
-    body
+    Ok(body)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -754,7 +1065,7 @@ mod tests {
             response_format: None,
             cache: Default::default(),
         };
-        let body = request_body(&req);
+        let body = request_body(&req).expect("body");
         assert_eq!(
             body["contents"][1],
             json!({"role": "model", "parts": [{"text": "b"}]})
@@ -787,7 +1098,8 @@ mod tests {
             cache: Default::default(),
         };
         let level = |r: &NormalizedRequest| {
-            request_body(r)["generationConfig"]["thinkingConfig"]["thinkingLevel"].clone()
+            request_body(r).expect("body")["generationConfig"]["thinkingConfig"]["thinkingLevel"]
+                .clone()
         };
         assert_eq!(
             level(&req),
@@ -854,5 +1166,239 @@ mod tests {
             err("INVALID_ARGUMENT"),
             Err(ProviderError::Rejected { .. })
         ));
+    }
+
+    fn translated(schema: Value) -> Value {
+        gemini_schema(&schema).expect("translates")
+    }
+
+    fn refused(schema: Value) -> String {
+        gemini_schema(&schema).expect_err("refused").to_string()
+    }
+
+    #[test]
+    fn a_type_list_with_null_is_the_type_and_nullable() {
+        // The builder's schema of round 20 (competitor prices): Gemini answered
+        // `Unknown name "type" at 'generation_config.response_schema.properties[0].value'`.
+        assert_eq!(
+            translated(json!({
+                "type": "object",
+                "properties": { "price": { "type": ["number", "null"] } },
+                "required": ["price"],
+                "additionalProperties": false
+            })),
+            json!({
+                "type": "object",
+                "properties": { "price": { "type": "number", "nullable": true } },
+                "required": ["price"]
+            })
+        );
+        assert_eq!(
+            translated(json!({"type": ["null", "string"], "description": "d"})),
+            json!({"type": "string", "nullable": true, "description": "d"})
+        );
+        assert_eq!(
+            translated(json!({"type": ["string"]})),
+            json!({"type": "string"})
+        );
+    }
+
+    #[test]
+    fn any_of_and_one_of_with_null_are_nullable() {
+        for key in ["anyOf", "oneOf"] {
+            assert_eq!(
+                translated(json!({ key: [{"type": "integer"}, {"type": "null"}] })),
+                json!({"type": "integer", "nullable": true})
+            );
+        }
+        // A member that is an object keeps its own shape, the null is only a flag.
+        assert_eq!(
+            translated(json!({
+                "description": "d",
+                "anyOf": [
+                    {"type": "object", "properties": {"a": {"type": "string"}}},
+                    {"type": "null"}
+                ]
+            })),
+            json!({
+                "description": "d", "type": "object", "nullable": true,
+                "properties": {"a": {"type": "string"}}
+            })
+        );
+    }
+
+    #[test]
+    fn a_union_of_several_types_stays_an_any_of() {
+        assert_eq!(
+            translated(json!({"oneOf": [{"type": "string"}, {"type": "number"}]})),
+            json!({"anyOf": [{"type": "string"}, {"type": "number"}]})
+        );
+        assert_eq!(
+            translated(
+                json!({"anyOf": [{"type": "string"}, {"type": "number"}, {"type": "null"}]})
+            ),
+            json!({"anyOf": [
+                {"type": "string", "nullable": true},
+                {"type": "number", "nullable": true}
+            ], "nullable": true})
+        );
+        assert_eq!(
+            translated(json!({"type": ["string", "number"], "description": "d"})),
+            json!({"anyOf": [{"type": "string"}, {"type": "number"}], "description": "d"})
+        );
+        assert_eq!(
+            translated(json!({"type": ["string", "number", "null"]})),
+            json!({"anyOf": [
+                {"type": "string", "nullable": true},
+                {"type": "number", "nullable": true}
+            ]})
+        );
+    }
+
+    #[test]
+    fn nested_schemas_are_translated_and_property_names_are_left_alone() {
+        assert_eq!(
+            translated(json!({
+                "$schema": "http://json-schema.org/draft-07/schema#",
+                "type": "object",
+                "properties": {
+                    // Names that are also keywords.
+                    "type": { "type": ["string", "null"] },
+                    "strict": { "type": "boolean" },
+                    "rows": {
+                        "type": ["array", "null"],
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "properties": { "n": { "anyOf": [{"type": "number"}, {"type": "null"}] } }
+                        }
+                    }
+                }
+            })),
+            json!({
+                "type": "object",
+                "properties": {
+                    "type": { "type": "string", "nullable": true },
+                    "strict": { "type": "boolean" },
+                    "rows": {
+                        "type": "array", "nullable": true,
+                        "items": {
+                            "type": "object",
+                            "properties": { "n": { "type": "number", "nullable": true } }
+                        }
+                    }
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn all_of_of_one_and_a_string_const_are_translated() {
+        assert_eq!(
+            translated(json!({"allOf": [{"type": "string"}], "description": "d"})),
+            json!({"type": "string", "description": "d"})
+        );
+        assert_eq!(
+            translated(json!({"type": "string", "const": "x"})),
+            json!({"type": "string", "enum": ["x"]})
+        );
+    }
+
+    #[test]
+    fn a_schema_that_is_already_gemini_shaped_is_not_changed() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "a": {"type": "string", "nullable": true, "enum": ["x", "y"]},
+                "b": {"type": "array", "items": {"type": "integer"}, "minItems": "1"}
+            },
+            "required": ["a"],
+            "propertyOrdering": ["a", "b"]
+        });
+        assert_eq!(translated(schema.clone()), schema);
+    }
+
+    #[test]
+    fn what_has_no_gemini_form_is_refused_with_its_place() {
+        for (schema, needle) in [
+            (json!({"$ref": "#/$defs/x"}), "`$ref`"),
+            (
+                json!({"type": "object", "properties": {"a": {"not": {}}}}),
+                "`not`",
+            ),
+            (json!({"type": "null"}), "only null"),
+            (json!({"type": ["null"]}), "only null"),
+            (json!({"anyOf": [{"type": "null"}]}), "only null"),
+            (json!({"type": []}), "only null"),
+            (
+                json!({"allOf": [{"type": "string"}, {"minLength": 1}]}),
+                "`allOf`",
+            ),
+            (json!({"const": 3}), "`const`"),
+            (
+                json!({"type": "array", "items": [{"type": "string"}]}),
+                "tuple",
+            ),
+            (
+                json!({"type": ["string", "number"], "minimum": 1}),
+                "`minimum`",
+            ),
+            (json!({"anyOf": [], "type": "string"}), "list of schemas"),
+            (
+                json!({"anyOf": [{"type": "string"}], "oneOf": [{"type": "string"}]}),
+                "both",
+            ),
+            (
+                json!({"type": "object", "properties": {"a": true}}),
+                "must be an object",
+            ),
+            (
+                json!({"type": "string", "anyOf": [{"type": "number"}, {"type": "null"}]}),
+                "`type`",
+            ),
+        ] {
+            let message = refused(schema);
+            assert!(message.contains(needle), "{needle} not in {message}");
+        }
+        let nested = refused(json!({"type": "object", "properties": {"a": {"$ref": "#/x"}}}));
+        assert!(nested.contains("$.properties.a"), "{nested}");
+    }
+
+    #[test]
+    fn a_schema_without_a_gemini_form_is_a_400_and_no_call() {
+        let mut req = NormalizedRequest {
+            model: "gemini-x".into(),
+            system: None,
+            messages: vec![NormMessage::text(Role::User, "a")],
+            max_tokens: 100,
+            temperature: None,
+            top_p: None,
+            stop: Vec::new(),
+            tools: Vec::new(),
+            tool_choice: None,
+            parallel_tool_calls: None,
+            seed: None,
+            reasoning_effort: None,
+            response_format: Some(ResponseFormat::JsonSchema {
+                name: "x".into(),
+                strict: false,
+                schema: json!({"type": "object", "properties": {"a": {"$ref": "#/x"}}}),
+            }),
+            cache: Default::default(),
+        };
+        assert!(matches!(
+            request_body(&req),
+            Err(ProviderError::Rejected { status: 400, .. })
+        ));
+        req.response_format = Some(ResponseFormat::JsonSchema {
+            name: "x".into(),
+            strict: false,
+            schema: json!({"type": "object", "properties": {"p": {"type": ["number", "null"]}}}),
+        });
+        let body = request_body(&req).expect("body");
+        assert_eq!(
+            body["generationConfig"]["responseSchema"]["properties"]["p"],
+            json!({"type": "number", "nullable": true})
+        );
     }
 }
