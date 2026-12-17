@@ -104,6 +104,8 @@ struct State_ {
     /// What `POST /v1/service/byok/usage` was sent, once per idempotency key.
     byok_usage: Vec<(String, Value)>,
     byok_hidden: bool,
+    /// A billing from before team keys: `team_id` is ignored on the key calls.
+    team_keys_unknown: bool,
 }
 
 /// provider, label, api key, endpoint, workspace id
@@ -120,7 +122,10 @@ struct FakeByok {
 #[derive(Debug, Clone)]
 struct FakeKey {
     id: String,
+    /// The owner: the account, or `team:<id>`.
     account: String,
+    /// The member who made a team key.
+    created_by: Option<String>,
     label: String,
     secret: String,
     revoked: bool,
@@ -331,6 +336,20 @@ impl FakeBilling {
     }
 
     /// Behave like a billing from before BYOK: the resolve call is unknown (404).
+    /// Behave like a billing that does not know team keys yet.
+    pub fn forget_team_keys(&self) {
+        self.inner.lock().unwrap().team_keys_unknown = true;
+    }
+
+    /// Every key billing holds, revoked or not: `(owner, created_by, revoked)`.
+    pub fn keys(&self) -> Vec<(String, Option<String>, bool)> {
+        let s = self.inner.lock().unwrap();
+        s.keys
+            .iter()
+            .map(|k| (k.account.clone(), k.created_by.clone(), k.revoked))
+            .collect()
+    }
+
     pub fn hide_byok(&self) {
         self.inner.lock().unwrap().byok_hidden = true;
     }
@@ -855,14 +874,27 @@ fn service_ok(headers: &HeaderMap) -> bool {
 }
 
 fn key_view(k: &FakeKey) -> Value {
-    json!({
+    let mut v = json!({
         "id": k.id,
         "account_id": k.account,
         "label": k.label,
         "prefix": k.secret.chars().take(12).collect::<String>(),
         "created_at": "2026-12-08T00:00:00Z",
         "revoked_at": if k.revoked { json!("2026-12-08T01:00:00Z") } else { Value::Null },
-    })
+    });
+    if let Some(maker) = &k.created_by {
+        v["created_by"] = json!(maker);
+    }
+    v
+}
+
+/// The owner of the keys a call is about, and the member for a team. A billing that does not
+/// know team keys reads the account only.
+fn key_owner(s: &State_, account: &str, team: Option<&str>) -> (String, Option<String>) {
+    match team.filter(|_| !s.team_keys_unknown) {
+        Some(t) => (format!("team:{t}"), Some(account.to_owned())),
+        None => (account.to_owned(), None),
+    }
 }
 
 async fn create_key(
@@ -874,10 +906,28 @@ async fn create_key(
         return respond(err(401, "unauthorized", json!({})));
     }
     let mut s = st.lock().unwrap();
+    if body["team_id"].is_string() {
+        log_proof(&mut s, "/v1/service/keys", &headers, &body);
+    }
+    let (account, created_by) = key_owner(
+        &s,
+        body["account_id"].as_str().unwrap_or(""),
+        body["team_id"].as_str(),
+    );
+    // Ten active keys per owner, as billing counts them.
+    if s.keys
+        .iter()
+        .filter(|k| !k.revoked && k.account == account)
+        .count()
+        >= 10
+    {
+        return respond(err(400, "invalid_request", json!({})));
+    }
     s.next_id += 1;
     let key = FakeKey {
         id: format!("00000000-0000-4000-8000-{:012}", s.next_id),
-        account: body["account_id"].as_str().unwrap_or("").to_owned(),
+        account,
+        created_by,
         label: body["label"].as_str().unwrap_or("").to_owned(),
         secret: format!("grt_{:064x}", s.next_id),
         revoked: false,
@@ -897,7 +947,11 @@ async fn list_keys(
         return respond(err(401, "unauthorized", json!({})));
     }
     let s = st.lock().unwrap();
-    let account = q.get("account_id").cloned().unwrap_or_default();
+    let (account, _) = key_owner(
+        &s,
+        q.get("account_id").map_or("", String::as_str),
+        q.get("team_id").map(String::as_str),
+    );
     let keys: Vec<Value> = s
         .keys
         .iter()
@@ -920,7 +974,14 @@ async fn verify_key(
     s.verify_calls += 1;
     let presented = body["key"].as_str().unwrap_or("");
     match s.keys.iter().find(|k| !k.revoked && k.secret == presented) {
-        Some(k) => respond((200, json!({ "account_id": k.account, "key_id": k.id }))),
+        Some(k) => {
+            let mut v = json!({ "account_id": k.account, "key_id": k.id });
+            if let (Some(team), Some(maker)) = (k.account.strip_prefix("team:"), &k.created_by) {
+                v["team_id"] = json!(team);
+                v["created_by"] = json!(maker);
+            }
+            respond((200, v))
+        }
         None => respond(err(404, "invalid_key", json!({}))),
     }
 }
@@ -935,7 +996,14 @@ async fn revoke_key(
         return respond(err(401, "unauthorized", json!({})));
     }
     let mut s = st.lock().unwrap();
-    let account = q.get("account_id").cloned().unwrap_or_default();
+    if q.contains_key("team_id") {
+        log_proof(&mut s, "/v1/service/keys/{id}", &headers, &json!(q));
+    }
+    let (account, _) = key_owner(
+        &s,
+        q.get("account_id").map_or("", String::as_str),
+        q.get("team_id").map(String::as_str),
+    );
     match s
         .keys
         .iter_mut()

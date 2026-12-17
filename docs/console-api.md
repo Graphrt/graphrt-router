@@ -8,8 +8,9 @@ shown to the sign in service like any account token. A service token or an API k
 |---|---|
 | `GET /v1/wallet` | Balance and trial status (also works with an API key) |
 | `POST /v1/keys` `{label}` | Make a key. `201` with `key` shown once |
-| `GET /v1/keys` | The keys of the account, no secrets |
+| `GET /v1/keys` | The keys of the account, no secrets, and `team_id`, `role`, `can_manage` |
 | `DELETE /v1/keys/{id}` | Revoke. `204` |
+| the three above with `x-graphrt-team` | The API keys of a team, see [API keys of a team](#api-keys-of-a-team) |
 | `GET /v1/usage?before=&limit=` | Requests of the personal wallet, newest first. `next_before` continues |
 | `GET /v1/usage/summary?days=` | Totals per day and per model, today and this month, the route fee and the free allowance left (the dashboard) |
 | `GET /v1/byok` | BYOK: mode, model pool, stored provider keys (last 4 characters only) and the models on offer |
@@ -25,9 +26,36 @@ like it comes from the router.
 
 ## API keys on model calls
 
-`Authorization: Bearer grt_...` works on `/v1/chat/completions` and `/v1/wallet`. The key is the
+`Authorization: Bearer grt_...` works on `/v1/chat/completions` and `/v1/wallet`. A personal key is the
 personal wallet of its account. It cannot use a team wallet (`x-graphrt-team` answers 404), manage
 keys, top up or claim the trial.
+
+### API keys of a team
+
+`POST`, `GET` and `DELETE /v1/keys` with `x-graphrt-team: ws_...` (or a token scoped to the team) are about
+the API keys of that team. Such a key **is the team's**: a request sent with it needs no header, is paid from
+the team wallet (with credit: the tokens; with the team's own provider keys: the team's free requests of the
+month, then the route fee) and is written in the team's usage with the member who made the key as the actor.
+
+| Who | May |
+|---|---|
+| owner, operator | make and revoke the team's keys (any of them, whoever made it), read the list |
+| viewer | read the list (`can_manage: false`). Making or revoking is `403 forbidden_role` |
+| not a member | `404`, like a team that does not exist |
+
+- The router refuses first; billing checks the role again from the person's own token, so the router is not
+  believed about roles. A `grt_` key (personal or of a team) and a service token manage no keys (`401`).
+- At most 10 active keys per team, apart from the personal keys of its members (`400` from billing).
+- `GET /v1/keys` of a team carries `created_by` on each key, with `created_by_name` and `created_by_email`
+  from collab (`null` when collab does not say), like the members of the usage summary.
+- A team key spends its own team and nothing else: `x-graphrt-team` naming another team is
+  `400 ambiguous_team`, `x-graphrt-user` is `400 ambiguous_owner`. `GET /v1/wallet` with it shows the team
+  wallet only, never the personal wallet of the member who made it. It acts as an operator: it calls models
+  and cannot top up.
+- It stays good until an operator or the owner revokes it, also after the member who made it left the team
+  or became a viewer. Revoke the keys of a member who leaves.
+- Against a billing that does not know team keys yet the answer is `503 team_keys_not_available`, never a
+  personal key in the team's place (deploy billing first).
 
 ## CORS
 
@@ -85,5 +113,6 @@ whoever in the team sent the request.
   `graphrt` provider) and `x-graphrt-actor` uses the team's keys and pool when the team is in `byok` mode, with no
   hold. The actor is recorded on the usage row. The token itself is the proof billing is shown (billing holds the
   same `team:` entries, `BILLING_TEAM_TOKENS`). A token that is bound to no team never uses a team's keys.
-- A member's own token with `x-graphrt-team` does the same for operators and owners. A personal `grt_` key has no team.
+- A member's own token with `x-graphrt-team` does the same for operators and owners. A personal `grt_` key has no team;
+  an API key of the team uses the team's keys and pool, and the key itself is the proof billing is shown.
 - The browser sends `x-graphrt-team` (allowed by CORS).

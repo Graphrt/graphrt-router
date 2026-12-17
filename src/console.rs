@@ -1,5 +1,5 @@
-//! The calls the Graphrt console makes for a signed in person: API keys, the usage list and the
-//! trial claim. The router keeps no state of its own here. It works out who is asking (the
+//! The calls the Graphrt console makes for a signed in person: API keys (their own, or those of
+//! a team they belong to), the usage list and the trial claim. The router keeps no state of its own here. It works out who is asking (the
 //! account comes from collab; an API key or a service token cannot manage keys, so a leaked
 //! key cannot mint more keys) and asks billing, which owns keys and usage.
 //!
@@ -18,9 +18,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::time::Instant;
 
-use crate::auth::{Caller, Identity};
+use crate::auth::{Caller, Identity, TeamRole};
 use crate::error::ApiError;
-use crate::meter::{ConsoleError, KeyOwner, Meter, TrialClaim};
+use crate::meter::{ByokWho, ConsoleError, KeyOwner, Meter, TrialClaim};
 
 /// How long a good answer about a key is remembered.
 pub const KEY_TTL: Duration = Duration::from_secs(15);
@@ -174,12 +174,67 @@ pub(crate) struct KeyBody {
     label: String,
 }
 
+/// Whose keys a console call is about, and whether the person may change them. Their own keys,
+/// or the keys of a team they belong to (`x-graphrt-team`, or the team a scoped token is bound
+/// to). A key of a team spends the team's credit, so an operator or the owner makes and revokes
+/// them; a viewer reads the list, like the team's provider keys. The role comes from collab, and
+/// billing checks it again from the person's own token before it does anything for a team.
+struct KeyScope<'a> {
+    who: ByokWho<'a>,
+    role: Option<TeamRole>,
+}
+
+impl KeyScope<'_> {
+    fn may_manage(&self) -> bool {
+        self.who.team_id.is_none() || self.role.is_some_and(|r| r >= TeamRole::Operator)
+    }
+
+    fn need_manage(&self) -> Result<(), ApiError> {
+        if self.may_manage() {
+            return Ok(());
+        }
+        Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "forbidden_role",
+            "only an operator or the owner of the team can make or revoke its API keys",
+        ))
+    }
+
+    /// The owner billing must name on every key of this scope.
+    fn owner(&self) -> String {
+        match self.who.team_id {
+            Some(team) => format!("team:{team}"),
+            None => self.who.account_id.to_owned(),
+        }
+    }
+}
+
+fn key_scope<'a>(caller: &'a Caller, headers: &'a HeaderMap) -> Result<KeyScope<'a>, ApiError> {
+    let crate::byok_console::Scope { who, role } = crate::byok_console::scope(caller, headers)?;
+    Ok(KeyScope { who, role })
+}
+
+/// A billing that does not know team keys ignores `team_id` and answers with the person's own
+/// keys. That must never pass for the team's: said as the feature being off.
+fn team_keys_unavailable() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "server_error",
+        "team_keys_not_available",
+        "API keys of a team are not available on this router yet",
+    )
+    .with_retry_after(Some(60))
+}
+
 pub(crate) async fn create_key(
     meter: &dyn Meter,
     caller: &Caller,
+    headers: &HeaderMap,
     body: KeyBody,
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
-    let who = person(caller)?;
+    let scope = key_scope(caller, headers)?;
+    scope.need_manage()?;
     let label = body.label.trim();
     if label.is_empty() || label.chars().count() > MAX_LABEL_CHARS {
         return Err(ApiError::invalid_request(
@@ -188,35 +243,91 @@ pub(crate) async fn create_key(
         ));
     }
     let made = meter
-        .create_key(&who.account_id, label)
+        .create_key(&scope.who, label)
         .await
         .map_err(|e| console_error(&e))?;
+    if scope.who.team_id.is_some() && made["account_id"].as_str() != Some(&scope.owner()) {
+        // The key that was made is a personal one: take it back before anybody sees it.
+        let own = ByokWho::personal(scope.who.account_id, "");
+        if let Some(id) = made["id"].as_str()
+            && let Err(err) = meter.revoke_key(&own, id).await
+        {
+            tracing::error!(error = %err, "a key made by a billing without team keys was not revoked");
+        }
+        return Err(team_keys_unavailable());
+    }
     Ok((StatusCode::CREATED, Json(made)))
 }
 
-pub(crate) async fn list_keys(meter: &dyn Meter, caller: &Caller) -> Result<Json<Value>, ApiError> {
-    let who = person(caller)?;
-    Ok(Json(
-        meter
-            .list_keys(&who.account_id)
-            .await
-            .map_err(|e| console_error(&e))?,
-    ))
+/// `GET /v1/keys`: the keys, and who is looking (`team_id`, `role`, `can_manage`), so the
+/// console knows whether to offer the buttons.
+pub(crate) async fn list_keys(
+    meter: &dyn Meter,
+    caller: &Caller,
+    headers: &HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let scope = key_scope(caller, headers)?;
+    let mut list = meter
+        .list_keys(&scope.who)
+        .await
+        .map_err(|e| console_error(&e))?;
+    if scope.who.team_id.is_some() {
+        let owner = scope.owner();
+        let all_of_team = list["keys"].as_array().is_some_and(|keys| {
+            keys.iter()
+                .all(|k| k["account_id"].as_str() == Some(&owner))
+        });
+        if !all_of_team {
+            return Err(team_keys_unavailable());
+        }
+    }
+    if let Some(obj) = list.as_object_mut() {
+        obj.insert("team_id".into(), json!(scope.who.team_id));
+        obj.insert("role".into(), json!(scope.role.map(TeamRole::as_str)));
+        obj.insert("can_manage".into(), json!(scope.may_manage()));
+    }
+    Ok(Json(list))
+}
+
+/// Puts what collab says of the member who made each team key (`created_by_name`,
+/// `created_by_email`) on the list. Labels only: a member collab does not tell about gets `null`.
+pub(crate) fn label_makers(list: &mut Value, labels: &HashMap<String, crate::auth::MemberLabel>) {
+    let Some(keys) = list.get_mut("keys").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for key in keys {
+        let label = key
+            .get("created_by")
+            .and_then(Value::as_str)
+            .and_then(|maker| labels.get(maker));
+        if let Some(row) = key.as_object_mut() {
+            row.insert(
+                "created_by_name".into(),
+                json!(label.and_then(|l| l.name.as_deref())),
+            );
+            row.insert(
+                "created_by_email".into(),
+                json!(label.and_then(|l| l.email.as_deref())),
+            );
+        }
+    }
 }
 
 pub(crate) async fn revoke_key(
     meter: &dyn Meter,
     cache: &KeyCache,
     caller: &Caller,
+    headers: &HeaderMap,
     key_id: &str,
 ) -> Result<StatusCode, ApiError> {
-    let who = person(caller)?;
+    let scope = key_scope(caller, headers)?;
+    scope.need_manage()?;
     // An id that is not a UUID cannot be a key of ours; billing would only say 404.
     if uuid::Uuid::parse_str(key_id).is_err() {
         return Err(console_error(&ConsoleError::NotFound));
     }
     meter
-        .revoke_key(&who.account_id, key_id)
+        .revoke_key(&scope.who, key_id)
         .await
         .map_err(|e| console_error(&e))?;
     // This process stops accepting the key at once; others within `KEY_TTL`.
