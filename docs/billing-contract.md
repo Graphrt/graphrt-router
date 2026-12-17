@@ -139,6 +139,16 @@ confirmed the account with the sign in service.
 - `POST /v1/service/keys/verify` `{key}`: `200 {account_id, key_id}`, or `404 invalid_key` for an unknown or
   revoked key. The router remembers an answer for 15 seconds (5 for a refusal), so a revoked key stops
   working within 15 seconds, at once on the router that handled the revoke.
+- **Keys of a team.** The three calls above take `team_id` (`ws_...`, in the body of the `POST`, in the query of
+  the others) and are then about the keys of that team wallet. The router sends the person's own sign in token
+  in `X-Graphrt-Proof` and billing checks the role with the sign in service itself: an operator or the owner
+  makes and revokes (`403 forbidden_role` for a viewer), every member reads the list, and somebody outside the
+  team gets `404 team_not_found`. A team key has `account_id: "team:<ws id>"` and `created_by` (the member who
+  made it); the limit of 10 active keys is per team. `verify` of a team key answers
+  `{account_id: "team:<ws id>", key_id, team_id, created_by}`: the router charges the team wallet
+  (`owner_kind: team`) with `created_by` as the actor, and shows the key itself as the proof of
+  `byok/resolve` for that team. A key stays good until an operator or the owner revokes it, also after the
+  member who made it left the team. A personal key has no `team_id` and no `created_by`, as before.
 - `GET /v1/service/usage?account_id=&before=&limit=`: `{usage: [...], next_before}` for the personal wallet,
   newest first, `limit` 1 to 200. A row has the request id, provider, model, `route_tier`, the five token
   counts, `charged_micro`, `collected_micro`, `outcome` and `created_at`. It never carries what the request

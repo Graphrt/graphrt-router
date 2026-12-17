@@ -6,7 +6,8 @@
 //! - an **account** caller always gets its own personal wallet. A team wallet is added when
 //!   the token is scoped to a workspace (`ws` claim) or the request names one with
 //!   `x-graphrt-team`, and only if the account is a member of it. A viewer sees the team balance
-//!   (but cannot call models: `can_use` is false);
+//!   (but cannot call models: `can_use` is false). An API key of a team gets the team wallet
+//!   only, never the personal wallet of the member who made it;
 //! - a **service** caller gets what it names in `x-graphrt-user` and `x-graphrt-team`. It is
 //!   trusted to name them, as for a model call, and it has no role to report.
 
@@ -106,9 +107,12 @@ pub(crate) async fn wallet(
                     )
                 })?),
             };
+            // A key of a team is the team's: it does not read the personal wallet of the member
+            // who made it.
+            let team_key = matches!(caller, Caller::Key(k) if k.team_scope.is_some());
             (
                 Some(who.account_id.clone()),
-                Some(who.account_id.clone()),
+                (!team_key).then(|| who.account_id.clone()),
                 team.map(str::to_owned),
                 role,
             )

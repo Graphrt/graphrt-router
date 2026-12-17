@@ -423,15 +423,28 @@ async fn guard(
                     "the API key is not valid or was revoked",
                 )
             })?;
-        state
-            .account_limit
-            .check(&format!("acct:{}", owner.account_id))
-            .map_err(rate_limited)?;
+        // A key of a team is limited as the team, like its service token; a personal key as
+        // the account.
+        match &owner.team_id {
+            Some(team) => state.team_limit.check(&format!("team:{team}")),
+            None => state
+                .account_limit
+                .check(&format!("acct:{}", owner.account_id)),
+        }
+        .map_err(rate_limited)?;
+        // A key of a team spends that team's wallet and no other: it is scoped to the team, as
+        // an operator (it calls models, it tops nothing up), and its requests name the member
+        // who made it. Billing checked the key; the team is not taken from any header.
+        let roles = owner
+            .team_id
+            .iter()
+            .map(|team| (team.clone(), TeamRole::Operator))
+            .collect();
         let identity = crate::auth::Identity {
             account_id: owner.account_id,
-            roles: std::collections::HashMap::new(),
+            roles,
             expires_at: i64::MAX,
-            team_scope: None,
+            team_scope: owner.team_id,
         };
         req.extensions_mut().insert(Caller::Key(identity));
         return Ok(next.run(req).await);
@@ -1210,26 +1223,47 @@ async fn topup_status(
 async fn create_key(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     ApiJson(body): ApiJson<crate::console::KeyBody>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
-    crate::console::create_key(state.meter.as_ref(), &caller, body).await
+    crate::console::create_key(state.meter.as_ref(), &caller, &headers, body).await
 }
 
-/// `GET /v1/keys`: the keys of the account, never their secrets.
+/// `GET /v1/keys`: the keys of the account (or of the team named), never their secrets.
 async fn list_keys(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    crate::console::list_keys(state.meter.as_ref(), &caller).await
+    let Json(mut list) = crate::console::list_keys(state.meter.as_ref(), &caller, &headers).await?;
+    // A team's keys say who made them. The names come from collab, with the person's own
+    // token, and are only labels: without them the list is the same, with nulls.
+    if let (Some(team), Some(verifier), Some(token)) = (
+        list["team_id"].as_str().map(str::to_owned),
+        &state.verifier,
+        bearer_token(&headers),
+    ) {
+        let labels = verifier.workspace_members(token, &team).await;
+        crate::console::label_makers(&mut list, &labels);
+    }
+    Ok(Json(list))
 }
 
-/// `DELETE /v1/keys/{id}`: revoke a key of the account.
+/// `DELETE /v1/keys/{id}`: revoke a key of the account (or of the team named).
 async fn revoke_key(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    crate::console::revoke_key(state.meter.as_ref(), &state.key_cache, &caller, &id).await
+    crate::console::revoke_key(
+        state.meter.as_ref(),
+        &state.key_cache,
+        &caller,
+        &headers,
+        &id,
+    )
+    .await
 }
 
 /// How long the price book is remembered before billing is asked again.
@@ -2001,7 +2035,7 @@ fn byok_candidates(
 
 /// What billing says about the BYOK setup behind the request, when it may use it:
 /// - a person (or their API key) on their own wallet, not bringing a key in the header;
-/// - a team, for a member who is operator or owner (the role is checked here first, so a viewer
+/// - a team, for one of its own API keys, for a member who is operator or owner (the role is checked here first, so a viewer
 ///   keeps their usual refusal), or for a service holding the token bound to that team (Studio).
 ///   A service token that is bound to no team never uses a team's keys.
 ///
@@ -2044,12 +2078,20 @@ async fn hosted_byok(
             }
             None => (who.account_id.clone(), None),
         },
-        Caller::Key(who) => {
-            if header_str(headers, HEADER_TEAM).is_some() {
-                return Ok(None);
+        Caller::Key(who) => match who.team_scope.as_deref() {
+            // A key of a team uses the team's setup; the key itself is the proof billing checks.
+            // Naming another team with it is refused here, as for any model call.
+            Some(team) => {
+                account_principal(headers, who, true)?;
+                (who.account_id.clone(), Some(team.to_owned()))
             }
-            (who.account_id.clone(), None)
-        }
+            None => {
+                if header_str(headers, HEADER_TEAM).is_some() {
+                    return Ok(None);
+                }
+                (who.account_id.clone(), None)
+            }
+        },
     };
     // Naming somebody else's wallet is refused later, by the owner check. Nothing is asked of
     // billing for such a request.

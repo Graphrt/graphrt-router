@@ -304,11 +304,14 @@ pub enum ConsoleError {
     Rejected(String),
 }
 
-/// Who a presented API key belongs to.
+/// Who a presented API key speaks for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyOwner {
+    /// The person: the owner of a personal key, the member who made a team key.
     pub account_id: String,
     pub key_id: String,
+    /// The team whose wallet the key spends. `None` for a personal key.
+    pub team_id: Option<String>,
 }
 
 #[async_trait]
@@ -347,16 +350,19 @@ pub trait Meter: Send + Sync {
         Err(ConsoleError::NotConfigured)
     }
 
-    /// Make a key. The answer holds the secret once (`key`).
-    async fn create_key(&self, _account_id: &str, _label: &str) -> Result<Value, ConsoleError> {
+    /// Make a key of the account, or of the team in `who` (then `who.account_id` is the member
+    /// who makes it and `who.proof` their own token, which billing checks the role with). The
+    /// answer holds the secret once (`key`).
+    async fn create_key(&self, _who: &ByokWho<'_>, _label: &str) -> Result<Value, ConsoleError> {
         Err(ConsoleError::NotConfigured)
     }
 
-    async fn list_keys(&self, _account_id: &str) -> Result<Value, ConsoleError> {
+    /// The keys of the account, or of the team in `who`.
+    async fn list_keys(&self, _who: &ByokWho<'_>) -> Result<Value, ConsoleError> {
         Err(ConsoleError::NotConfigured)
     }
 
-    async fn revoke_key(&self, _account_id: &str, _key_id: &str) -> Result<(), ConsoleError> {
+    async fn revoke_key(&self, _who: &ByokWho<'_>, _key_id: &str) -> Result<(), ConsoleError> {
         Err(ConsoleError::NotConfigured)
     }
 

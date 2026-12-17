@@ -1183,3 +1183,393 @@ async fn a_browser_may_send_the_team_header() {
         .unwrap_or_default();
     assert!(allowed.contains("x-graphrt-team"), "{allowed}");
 }
+
+// ---------------------------------------------------------------- API keys of a team
+
+/// A member makes an API key of the team (`x-graphrt-team`). Returns the secret and the id.
+async fn team_api_key(r: &Rig, who: &str, label: &str) -> (String, String) {
+    let made = call(
+        r,
+        "POST",
+        "/v1/keys",
+        who,
+        &team(&[]),
+        Some(json!({ "label": label })),
+    )
+    .await;
+    assert_eq!(made.status, 201, "{}", made.text);
+    assert_eq!(made.body["account_id"], format!("team:{TEAM}"));
+    (
+        made.body["key"].as_str().unwrap().to_owned(),
+        made.body["id"].as_str().unwrap().to_owned(),
+    )
+}
+
+fn holds(r: &Rig) -> Vec<Value> {
+    r.billing
+        .calls()
+        .into_iter()
+        .filter(|c| c.path == "/v1/holds")
+        .map(|c| c.body)
+        .collect()
+}
+
+#[tokio::test]
+async fn owner_and_operator_manage_the_teams_api_keys_a_viewer_reads_a_stranger_sees_no_team() {
+    let r = rig().await;
+    let (olga_secret, olga_key) = team_api_key(&r, "olga", "ci").await;
+    let (_, omar_key) = team_api_key(&r, "omar", "server").await;
+    // Billing was shown each person's own token, so it can check the role itself.
+    let proofs: Vec<String> = r
+        .billing
+        .calls()
+        .into_iter()
+        .filter(|c| c.path == "/v1/service/keys")
+        .map(|c| c.key)
+        .collect();
+    assert_eq!(proofs, ["olga", "omar"]);
+    assert_eq!(
+        r.billing.keys(),
+        [
+            (format!("team:{TEAM}"), Some("acct_olga".to_owned()), false),
+            (format!("team:{TEAM}"), Some("acct_omar".to_owned()), false),
+        ]
+    );
+
+    // A viewer makes and revokes nothing; the router refuses before billing hears of it.
+    let before = r.billing.calls().len();
+    let made = call(
+        &r,
+        "POST",
+        "/v1/keys",
+        "vera",
+        &team(&[]),
+        Some(json!({ "label": "mine" })),
+    )
+    .await;
+    assert_eq!(made.status, 403, "{}", made.text);
+    assert_eq!(made.body["error"]["code"], "forbidden_role");
+    let revoked = call(
+        &r,
+        "DELETE",
+        &format!("/v1/keys/{olga_key}"),
+        "vera",
+        &team(&[]),
+        None,
+    )
+    .await;
+    assert_eq!(revoked.status, 403);
+    assert_eq!(revoked.body["error"]["code"], "forbidden_role");
+    assert_eq!(r.billing.calls().len(), before);
+    assert_eq!(r.billing.keys().len(), 2);
+
+    // But a viewer reads the list: no secret, and told it is read only.
+    let seen = call(&r, "GET", "/v1/keys", "vera", &team(&[]), None).await;
+    assert_eq!(seen.status, 200, "{}", seen.text);
+    assert_eq!(seen.body["team_id"], TEAM);
+    assert_eq!(seen.body["role"], "viewer");
+    assert_eq!(seen.body["can_manage"], false);
+    let keys = seen.body["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 2);
+    assert!(!seen.text.contains(&olga_secret));
+    // Who made each key, with the name collab has (Olga) or nulls (Omar, whom it does not tell about).
+    let by = |maker: &str| {
+        keys.iter()
+            .find(|k| k["created_by"] == maker)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(by("acct_olga")["created_by_name"], "Olga Putri");
+    assert_eq!(by("acct_olga")["created_by_email"], "olga@acme.test");
+    assert!(by("acct_omar")["created_by_name"].is_null());
+    for who in ["olga", "omar"] {
+        let page = call(&r, "GET", "/v1/keys", who, &team(&[]), None).await;
+        assert_eq!(page.body["can_manage"], true, "{who}");
+    }
+
+    // Outside the team there is no team: a stranger, the owner of another team, and nobody's
+    // API key manages anything.
+    for who in ["sam", "otto"] {
+        for (method, uri, body) in [
+            ("GET", "/v1/keys".to_owned(), None),
+            ("POST", "/v1/keys".to_owned(), Some(json!({ "label": "x" }))),
+            ("DELETE", format!("/v1/keys/{olga_key}"), None),
+        ] {
+            let res = call(&r, method, &uri, who, &team(&[]), body).await;
+            assert_eq!(res.status, 404, "{who} {method}: {}", res.text);
+        }
+    }
+    let with_key = call(&r, "GET", "/v1/keys", &olga_secret, &team(&[]), None).await;
+    assert_eq!(with_key.status, 401);
+    assert_eq!(r.billing.keys().len(), 2);
+
+    // The keys are the team's: the operator revokes the one the owner made.
+    let gone = call(
+        &r,
+        "DELETE",
+        &format!("/v1/keys/{olga_key}"),
+        "omar",
+        &team(&[]),
+        None,
+    )
+    .await;
+    assert_eq!(gone.status, 204, "{}", gone.text);
+    assert!(r.billing.keys()[0].2, "revoked");
+
+    // A person's own list is their own: no team key in it, and it stays theirs to manage.
+    let mine = call(&r, "GET", "/v1/keys", "omar", &[], None).await;
+    assert_eq!(mine.status, 200);
+    assert_eq!(mine.body["keys"], json!([]));
+    assert!(mine.body["team_id"].is_null());
+    assert_eq!(mine.body["can_manage"], true);
+    // And a team key cannot be revoked as a personal one.
+    let as_own = call(
+        &r,
+        "DELETE",
+        &format!("/v1/keys/{omar_key}"),
+        "omar",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(as_own.status, 404);
+    assert!(!r.billing.keys()[1].2);
+}
+
+#[tokio::test]
+async fn a_team_key_spends_the_team_wallet_and_names_the_member_who_made_it() {
+    let r = rig().await;
+    let (key, id) = team_api_key(&r, "omar", "server").await;
+    let team_before = r.billing.available("team", TEAM);
+
+    // No header at all: the key says which wallet.
+    let res = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        &key,
+        &[],
+        Some(hi("claude-haiku-5-5")),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.text);
+    let held = holds(&r);
+    assert_eq!(held.len(), 1);
+    assert_eq!(held[0]["owner_kind"], "team");
+    assert_eq!(held[0]["owner_ref"], TEAM);
+    assert_eq!(held[0]["actor_account_id"], "acct_omar");
+    assert!(
+        r.billing.available("team", TEAM) < team_before,
+        "the team paid"
+    );
+    assert_eq!(
+        r.billing.balance("user", "acct_omar"),
+        0,
+        "the member who made the key paid nothing"
+    );
+
+    // Naming its own team is fine; another team, or a person, is refused before billing.
+    let same = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        &key,
+        &team(&[]),
+        Some(hi("claude-haiku-5-5")),
+    )
+    .await;
+    assert_eq!(same.status, 200, "{}", same.text);
+    for (header, code) in [
+        (("x-graphrt-team", "ws_other"), "ambiguous_team"),
+        (("x-graphrt-user", "acct_omar"), "ambiguous_owner"),
+    ] {
+        let no = call(
+            &r,
+            "POST",
+            "/v1/chat/completions",
+            &key,
+            &[header],
+            Some(hi("claude-haiku-5-5")),
+        )
+        .await;
+        assert_eq!(no.status, 400, "{}", no.text);
+        assert_eq!(no.body["error"]["code"], code);
+    }
+    assert_eq!(holds(&r).len(), 2);
+
+    // The key reads the team wallet, never the personal wallet of its maker.
+    let wallet = call(&r, "GET", "/v1/wallet", &key, &[], None).await;
+    assert_eq!(wallet.status, 200, "{}", wallet.text);
+    assert!(wallet.body["personal"].is_null());
+    assert_eq!(wallet.body["team"]["team_id"], TEAM);
+    assert_eq!(wallet.body["team"]["can_top_up"], false);
+    // It manages nothing and reads nobody's pages: no keys, no provider keys, no usage list.
+    for (method, uri) in [
+        ("GET", "/v1/keys"),
+        ("POST", "/v1/keys"),
+        ("GET", "/v1/byok"),
+        ("GET", "/v1/usage"),
+    ] {
+        let no = call(&r, method, uri, &key, &[], Some(json!({ "label": "x" }))).await;
+        assert_eq!(no.status, 401, "{method} {uri}: {}", no.text);
+    }
+
+    // Revoked by the owner, it stops at once on this router.
+    let gone = call(
+        &r,
+        "DELETE",
+        &format!("/v1/keys/{id}"),
+        "olga",
+        &team(&[]),
+        None,
+    )
+    .await;
+    assert_eq!(gone.status, 204);
+    let after = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        &key,
+        &[],
+        Some(hi("claude-haiku-5-5")),
+    )
+    .await;
+    assert_eq!(after.status, 401);
+    assert_eq!(after.body["error"]["code"], "invalid_api_key");
+}
+
+#[tokio::test]
+async fn a_team_key_uses_the_teams_provider_keys_and_the_route_fee_is_the_teams() {
+    let r = rig().await;
+    team_byok(&r).await;
+    let (key, _) = team_api_key(&r, "omar", "server").await;
+    let res = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        &key,
+        &[("x-graphrt-task", "extract")],
+        Some(hi("graphrt-auto")),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.text);
+    assert_eq!(res.headers["x-graphrt-byok"], "true");
+    assert_eq!(sent_keys(&r), [TEAM_KEY], "the team's provider key");
+    assert_eq!(hold_calls(&r), 0, "no hold: the route fee only");
+    // The route fee (the team's free requests first) is reported for the team, with the maker
+    // of the key as the member.
+    let used = r.billing.wait_for_byok_usage(1).await;
+    assert_eq!(used[0].1["team_id"], TEAM);
+    assert_eq!(used[0].1["account_id"], "acct_omar");
+    // The proof billing was shown is the team key itself.
+    let resolves: Vec<_> = r
+        .billing
+        .calls()
+        .into_iter()
+        .filter(|c| c.path == "/v1/service/byok/resolve")
+        .collect();
+    assert_eq!(resolves.len(), 1);
+    assert_eq!(resolves[0].key, key);
+    assert_eq!(resolves[0].body["team_id"], TEAM);
+    assert_eq!(resolves[0].body["account_id"], "acct_omar");
+    assert!(!res.text.contains("TEAMS-OWN-KEY"));
+}
+
+#[tokio::test]
+async fn a_personal_key_is_what_it_was() {
+    let r = rig().await;
+    team_api_key(&r, "olga", "team").await;
+    let made = call(
+        &r,
+        "POST",
+        "/v1/keys",
+        "olga",
+        &[],
+        Some(json!({ "label": "laptop" })),
+    )
+    .await;
+    assert_eq!(made.status, 201, "{}", made.text);
+    assert_eq!(made.body["account_id"], "acct_olga");
+    let key = made.body["key"].as_str().unwrap().to_owned();
+    let res = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        &key,
+        &[],
+        Some(hi("claude-haiku-5-5")),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.text);
+    let held = holds(&r);
+    assert_eq!(held[0]["owner_kind"], "user");
+    assert_eq!(held[0]["owner_ref"], "acct_olga");
+    // Even the owner's personal key has no team: the team wallet is not its to spend.
+    let no = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        &key,
+        &team(&[]),
+        Some(hi("claude-haiku-5-5")),
+    )
+    .await;
+    assert_eq!(no.status, 404, "{}", no.text);
+    assert_eq!(holds(&r).len(), 1);
+    let wallet = call(&r, "GET", "/v1/wallet", &key, &[], None).await;
+    assert!(wallet.body["personal"].is_object());
+    assert!(wallet.body["team"].is_null());
+}
+
+#[tokio::test]
+async fn the_teams_limit_of_ten_keys_is_billings_and_is_relayed() {
+    let r = rig().await;
+    for n in 0..10 {
+        let who = if n % 2 == 0 { "olga" } else { "omar" };
+        team_api_key(&r, who, &format!("k{n}")).await;
+    }
+    let over = call(
+        &r,
+        "POST",
+        "/v1/keys",
+        "olga",
+        &team(&[]),
+        Some(json!({ "label": "eleven" })),
+    )
+    .await;
+    assert_eq!(over.status, 400, "{}", over.text);
+    // Olga's own keys are counted apart.
+    let own = call(
+        &r,
+        "POST",
+        "/v1/keys",
+        "olga",
+        &[],
+        Some(json!({ "label": "laptop" })),
+    )
+    .await;
+    assert_eq!(own.status, 201, "{}", own.text);
+}
+
+#[tokio::test]
+async fn a_billing_without_team_keys_never_passes_a_personal_key_for_the_teams() {
+    let r = rig().await;
+    r.billing.forget_team_keys();
+    let made = call(
+        &r,
+        "POST",
+        "/v1/keys",
+        "olga",
+        &team(&[]),
+        Some(json!({ "label": "ci" })),
+    )
+    .await;
+    assert_eq!(made.status, 503, "{}", made.text);
+    assert_eq!(made.body["error"]["code"], "team_keys_not_available");
+    assert!(!made.text.contains("grt_"), "the secret is not handed out");
+    // What that billing made was a personal key of Olga: it is revoked again.
+    assert_eq!(r.billing.keys(), [("acct_olga".to_owned(), None, true)]);
+    // And her own keys are not shown as the team's.
+    let list = call(&r, "GET", "/v1/keys", "olga", &team(&[]), None).await;
+    assert_eq!(list.status, 503, "{}", list.text);
+}

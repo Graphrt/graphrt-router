@@ -261,6 +261,19 @@ impl BillingMeter {
         who: &ByokWho<'_>,
         body: Option<Value>,
     ) -> Result<Value, ConsoleError> {
+        self.owner_json(method, path, who, body, true).await
+    }
+
+    /// A console call about an account or a team (see [`Self::byok_json`]). `retry` false for a
+    /// call that must not happen twice.
+    async fn owner_json(
+        &self,
+        method: Method,
+        path: String,
+        who: &ByokWho<'_>,
+        body: Option<Value>,
+        retry: bool,
+    ) -> Result<Value, ConsoleError> {
         let token = self.settings.service_token.clone();
         let headers: Vec<(&str, &str)> = if who.team_id.is_some() {
             vec![("x-graphrt-proof", who.proof)]
@@ -268,7 +281,7 @@ impl BillingMeter {
             Vec::new()
         };
         let x = self
-            .console_exchange(method, &path, &token, &headers, body.as_ref(), true)
+            .console_exchange(method, &path, &token, &headers, body.as_ref(), retry)
             .await?;
         if x.status.is_success() {
             Ok(x.body)
@@ -359,6 +372,29 @@ fn topup_info(v: &Value) -> Result<TopupInfo, TopupError> {
         owner_kind,
         owner_ref: text("owner_ref").ok_or_else(bad)?,
     })
+}
+
+/// Who a key speaks for, from the answer of `keys/verify`. For a key of a team billing names
+/// the team (`team_id`) and the member who made it (`created_by`), and puts the team wallet in
+/// `account_id`. Anything else that is not a plain account is no owner at all.
+fn key_owner(v: &Value) -> Option<KeyOwner> {
+    let text = |f: &str| v[f].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
+    let key_id = text("key_id")?;
+    match text("team_id") {
+        Some(team) => Some(KeyOwner {
+            account_id: text("created_by")?,
+            key_id,
+            team_id: Some(team),
+        }),
+        None => {
+            let account_id = text("account_id")?;
+            (!account_id.starts_with("team:")).then_some(KeyOwner {
+                account_id,
+                key_id,
+                team_id: None,
+            })
+        }
+    }
 }
 
 enum Refusal {
@@ -626,46 +662,42 @@ impl Meter for BillingMeter {
             )
             .await
         {
-            Ok(v) => {
-                let text = |f: &str| v[f].as_str().map(str::to_owned);
-                match (text("account_id"), text("key_id")) {
-                    (Some(account_id), Some(key_id)) => Ok(Some(KeyOwner { account_id, key_id })),
-                    _ => Err(ConsoleError::Rejected("unreadable key owner".into())),
-                }
-            }
+            Ok(v) => key_owner(&v)
+                .map(Some)
+                .ok_or_else(|| ConsoleError::Rejected("unreadable key owner".into())),
             Err(ConsoleError::NotFound) => Ok(None),
             Err(other) => Err(other),
         }
     }
 
-    async fn create_key(&self, account_id: &str, label: &str) -> Result<Value, ConsoleError> {
-        self.service_json(
+    async fn create_key(&self, who: &ByokWho<'_>, label: &str) -> Result<Value, ConsoleError> {
+        // Tried once: a lost answer must not make a second key.
+        self.owner_json(
             Method::POST,
-            "/v1/service/keys",
-            Some(&json!({ "account_id": account_id, "label": label })),
+            "/v1/service/keys".to_owned(),
+            who,
+            Some(owner_body(who, json!({ "label": label }))),
             false,
         )
         .await
     }
 
-    async fn list_keys(&self, account_id: &str) -> Result<Value, ConsoleError> {
-        self.service_json(
+    async fn list_keys(&self, who: &ByokWho<'_>) -> Result<Value, ConsoleError> {
+        self.owner_json(
             Method::GET,
-            &format!("/v1/service/keys?account_id={}", encode(account_id)),
+            format!("/v1/service/keys?{}", owner_query(who)),
+            who,
             None,
             true,
         )
         .await
     }
 
-    async fn revoke_key(&self, account_id: &str, key_id: &str) -> Result<(), ConsoleError> {
-        self.service_json(
+    async fn revoke_key(&self, who: &ByokWho<'_>, key_id: &str) -> Result<(), ConsoleError> {
+        self.owner_json(
             Method::DELETE,
-            &format!(
-                "/v1/service/keys/{}?account_id={}",
-                encode(key_id),
-                encode(account_id)
-            ),
+            format!("/v1/service/keys/{}?{}", encode(key_id), owner_query(who)),
+            who,
             None,
             true,
         )
