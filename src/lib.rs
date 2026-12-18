@@ -1,6 +1,7 @@
 //! graphrt-router: an OpenAI compatible chat completions endpoint in front of model
 //! providers, with usage metering behind the `Meter` trait.
 
+pub mod admin;
 pub mod app;
 pub mod auth;
 pub mod build_info;

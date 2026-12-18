@@ -10,7 +10,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tokio::time::Instant;
 
@@ -51,6 +51,43 @@ pub struct CircuitBreaker {
     name: &'static str,
     settings: BreakerSettings,
     phase: Mutex<Phase>,
+    record: Mutex<Record>,
+}
+
+/// What happened to a provider, by the wall clock, for a person to read (the admin API). The
+/// breaker's decisions never look at it.
+#[derive(Debug, Clone, Copy, Default)]
+struct Record {
+    failures_total: u64,
+    last_failure_at: Option<SystemTime>,
+    opened_at: Option<SystemTime>,
+}
+
+/// How a provider's breaker stands right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BreakerStatus {
+    pub state: BreakerState,
+    /// Failures in the current streak (closed), inside the window.
+    pub recent_failures: u32,
+    /// Failures since the process started.
+    pub failures_total: u64,
+    pub last_failure_at: Option<SystemTime>,
+    /// When the breaker last opened.
+    pub opened_at: Option<SystemTime>,
+    /// While open: how long until a probe is let through.
+    pub retry_after: Option<Duration>,
+}
+
+impl BreakerStatus {
+    /// A provider no call has gone to yet.
+    pub const UNUSED: Self = Self {
+        state: BreakerState::Closed,
+        recent_failures: 0,
+        failures_total: 0,
+        last_failure_at: None,
+        opened_at: None,
+        retry_after: None,
+    };
 }
 
 /// The call is not made: the breaker is open, or a probe is already out.
@@ -84,7 +121,41 @@ impl CircuitBreaker {
             phase: Mutex::new(Phase::Closed {
                 failures: VecDeque::new(),
             }),
+            record: Mutex::new(Record::default()),
         })
+    }
+
+    fn record(&self) -> std::sync::MutexGuard<'_, Record> {
+        self.record.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The state, the streak and the times of the last failure and opening.
+    pub fn status(&self) -> BreakerStatus {
+        let now = Instant::now();
+        let (state, recent_failures, retry_after) = match &*self.lock() {
+            Phase::Closed { failures } => {
+                let recent = failures
+                    .iter()
+                    .filter(|t| now.duration_since(**t) <= self.settings.window)
+                    .count();
+                (
+                    BreakerState::Closed,
+                    u32::try_from(recent).unwrap_or(u32::MAX),
+                    None,
+                )
+            }
+            Phase::Open { until } if now < *until => (BreakerState::Open, 0, Some(*until - now)),
+            Phase::Open { .. } | Phase::HalfOpen { .. } => (BreakerState::HalfOpen, 0, None),
+        };
+        let record = *self.record();
+        BreakerStatus {
+            state,
+            recent_failures,
+            failures_total: record.failures_total,
+            last_failure_at: record.last_failure_at,
+            opened_at: record.opened_at,
+            retry_after,
+        }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Phase> {
@@ -159,8 +230,14 @@ impl CircuitBreaker {
 
     fn on_failure(&self) {
         let now = Instant::now();
+        let wall = SystemTime::now();
+        {
+            let mut record = self.record();
+            record.failures_total = record.failures_total.saturating_add(1);
+            record.last_failure_at = Some(wall);
+        }
         let mut phase = self.lock();
-        match &mut *phase {
+        let opened = match &mut *phase {
             Phase::Closed { failures } => {
                 failures.push_back(now);
                 while failures
@@ -180,6 +257,9 @@ impl CircuitBreaker {
                     *phase = Phase::Open {
                         until: now + self.settings.open_for,
                     };
+                    true
+                } else {
+                    false
                 }
             }
             Phase::HalfOpen { .. } => {
@@ -187,8 +267,13 @@ impl CircuitBreaker {
                 *phase = Phase::Open {
                     until: now + self.settings.open_for,
                 };
+                true
             }
-            Phase::Open { .. } => {}
+            Phase::Open { .. } => false,
+        };
+        drop(phase);
+        if opened {
+            self.record().opened_at = Some(wall);
         }
     }
 
@@ -317,6 +402,18 @@ impl Health {
         Some(skip_for)
     }
 
+    /// How the breaker of `provider` stands, without making one: a provider no call has gone to
+    /// yet is [`BreakerStatus::UNUSED`].
+    pub fn status(&self, provider: &str) -> BreakerStatus {
+        let breaker = self
+            .breakers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(provider)
+            .cloned();
+        breaker.map_or(BreakerStatus::UNUSED, |b| b.status())
+    }
+
     pub fn breaker(&self, provider: &'static str) -> Arc<CircuitBreaker> {
         let mut map = self.breakers.lock().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(
@@ -431,6 +528,47 @@ mod tests {
         b.note_failure();
         b.note_failure();
         assert_eq!(b.state(), BreakerState::Open);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_status_tells_the_streak_the_opening_and_the_wait() {
+        let b = breaker(3);
+        assert_eq!(b.status(), BreakerStatus::UNUSED);
+        fail(&b);
+        fail(&b);
+        let two = b.status();
+        assert_eq!(two.state, BreakerState::Closed);
+        assert_eq!(two.recent_failures, 2);
+        assert_eq!(two.failures_total, 2);
+        assert!(two.last_failure_at.is_some());
+        assert_eq!(two.opened_at, None);
+        fail(&b);
+        let open = b.status();
+        assert_eq!(open.state, BreakerState::Open);
+        assert_eq!(open.failures_total, 3);
+        assert!(open.opened_at.is_some());
+        assert_eq!(open.retry_after, Some(Duration::from_secs(20)));
+        tokio::time::advance(Duration::from_secs(21)).await;
+        let half = b.status();
+        assert_eq!(half.state, BreakerState::HalfOpen);
+        assert_eq!(half.retry_after, None);
+        b.try_acquire().expect("the probe").success();
+        let closed = b.status();
+        assert_eq!(closed.state, BreakerState::Closed);
+        assert_eq!(closed.recent_failures, 0);
+        assert_eq!(closed.failures_total, 3, "the total is kept");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_status_of_a_provider_never_called_makes_no_breaker() {
+        let h = Health::default();
+        assert_eq!(h.status("never"), BreakerStatus::UNUSED);
+        assert!(
+            h.breakers
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty()
+        );
     }
 
     #[tokio::test(start_paused = true)]

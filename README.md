@@ -89,6 +89,7 @@ off (never use it on a public address).
 | Variable | Default | Meaning |
 |---|---|---|
 | `ROUTER_BIND` | `127.0.0.1:8080` | Listen address |
+| `ROUTER_ADMIN_KEY`, `ROUTER_ADMIN_BIND`, `ROUTER_ADMIN_CLIENT` | none, `127.0.0.1:8090`, `hq` | The signed, read only admin API for the operator's dashboard (provider health, build). No key: no admin port. See [docs/admin-api.md](docs/admin-api.md) |
 | `ROUTER_SERVICE_TOKENS` | none | Static bearer tokens of services (a Studio server) that may call `/v1` and name the owner and actor in headers. An entry `team:<ws_id>=<token>` is bound to one team (see "Who may name an owner"); a plain `<token>` is not, and may name any owner. The router refuses to start with no way to authenticate (this, `ROUTER_COLLAB_URL`) unless `ROUTER_INSECURE_NO_AUTH=1` |
 | `ROUTER_COLLAB_URL` | none | Collab base URL. Turns on **account tokens**: the router has a person's collab access token confirmed by `GET /v1/me` (cached, never past the token's expiry; fail closed). See "Accounts and limits" |
 | `ROUTER_COLLAB_TIMEOUT_MS`, `ROUTER_COLLAB_CACHE_SECS`, `ROUTER_COLLAB_MAX_TOKEN_SECS` | 2000, 60, 900 | Wait for collab, how long a confirmed token is remembered, longest token lifetime accepted |
