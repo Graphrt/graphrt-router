@@ -441,3 +441,50 @@ async fn without_billing_keys_are_unavailable_and_a_key_is_not_a_pass() {
         StatusCode::UNAUTHORIZED
     );
 }
+
+// --- source: which product a request came from, told to billing on the hold -------------------
+
+/// The `source` of the last hold billing was asked for.
+fn last_hold_source(r: &Rig) -> Value {
+    r.billing
+        .calls()
+        .iter()
+        .rev()
+        .find(|c| c.path.ends_with("/v1/holds"))
+        .map(|c| c.body.get("source").cloned().unwrap_or(Value::Null))
+        .expect("a hold was asked for")
+}
+
+#[tokio::test]
+async fn every_hold_says_which_product_the_request_came_from() {
+    let r = rig().await;
+
+    // A person's sign in without a browser: the Desktop app.
+    assert_eq!(send(&r.router, chat("alice")).await.status, StatusCode::OK);
+    assert_eq!(last_hold_source(&r), "desktop");
+
+    // The same sign in from a browser (an Origin header): the console.
+    let mut from_browser = chat("alice");
+    from_browser
+        .headers_mut()
+        .insert("origin", ORIGIN.parse().unwrap());
+    assert_eq!(send(&r.router, from_browser).await.status, StatusCode::OK);
+    assert_eq!(last_hold_source(&r), "console");
+
+    // An API key.
+    let secret = make_key(&r, "alice", "script").await.body["key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(send(&r.router, chat(&secret)).await.status, StatusCode::OK);
+    assert_eq!(last_hold_source(&r), "api_key");
+
+    // A service token naming the user: a Studio server.
+    let mut service = chat(TOKEN);
+    service
+        .headers_mut()
+        .insert("x-graphrt-user", "acct_alice".parse().unwrap());
+    let res = send(&r.router, service).await;
+    assert_eq!(res.status, StatusCode::OK, "{}", res.body);
+    assert_eq!(last_hold_source(&r), "studio");
+}

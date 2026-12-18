@@ -498,6 +498,9 @@ impl Meter for BillingMeter {
             if let Some(run) = &req.run_id {
                 obj.insert("run_id".into(), json!(run));
             }
+            if let Some(source) = req.source {
+                obj.insert("source".into(), json!(source.as_str()));
+            }
         }
         let key = match req.attempt {
             0 => format!("hold:{}", req.request_id),

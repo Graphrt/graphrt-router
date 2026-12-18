@@ -34,7 +34,7 @@ use crate::fit::{self, OutputFit, Probe};
 use crate::log::{RequestLog, RouteInfo};
 use crate::meter::{
     ByokWho, CommitRequest, Meter, MeterError, OwnerKind, Principal, Reservation, ReserveRequest,
-    ServedBy, Settlement,
+    ServedBy, Settlement, UsageSource,
 };
 use crate::normalize::normalize;
 use crate::openai::{
@@ -581,6 +581,18 @@ fn account_principal(
     }
 }
 
+/// Which product a request came from: a service token is a Studio server, a `grt_` key is an API
+/// key, and a person's sign in is the console when a browser sent it (an `Origin` header, which a
+/// browser always sets on a cross origin call) and the Desktop app otherwise.
+fn usage_source(caller: &Caller, headers: &HeaderMap) -> UsageSource {
+    match caller {
+        Caller::Service => UsageSource::Studio,
+        Caller::Key(_) => UsageSource::ApiKey,
+        Caller::Account(_) if headers.contains_key(header::ORIGIN) => UsageSource::Console,
+        Caller::Account(_) => UsageSource::Desktop,
+    }
+}
+
 fn service_principal(
     headers: &HeaderMap,
     meter_charges: bool,
@@ -936,6 +948,8 @@ struct Ctx {
     first_token: Option<(fallback::FirstToken, Duration)>,
     /// `reasoning_effort` as the caller sent it (checked to be one of the five words).
     reasoning_effort: Option<String>,
+    /// Which product the request came from, told to billing (`usage_source`).
+    source: Option<UsageSource>,
 }
 
 /// What a client may be told about how a routed request was served.
@@ -1642,6 +1656,7 @@ async fn chat_completions(
         fit: None,
         first_token: None,
         reasoning_effort: None,
+        source: Some(usage_source(&caller, &headers)),
     };
 
     if planner.is_some() && own_key {
@@ -1952,6 +1967,7 @@ impl ByokReport {
             "tokens_cache_write": usage.cache_write,
             "tokens_reasoning": usage.reasoning,
             "outcome": outcome,
+            "source": ctx.source.map(UsageSource::as_str),
         });
         let key = byok_key(&ctx.request_id);
         let meter = Arc::clone(&self.meter);
@@ -2180,6 +2196,7 @@ async fn reserve_attempt(
             input_tokens: estimate::hold_input_tokens(norm),
             max_output_tokens: norm.max_tokens,
             attempt,
+            source: ctx.source,
         })
         .await
         .inspect_err(|e| {

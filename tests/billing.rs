@@ -107,6 +107,8 @@ async fn hold_then_provider_then_commit_and_balance_drops_by_usage() {
     assert_eq!(hold["estimate"]["model"], "mock-small");
     assert_eq!(hold["estimate"]["max_output_tokens"], 100);
     assert!(hold.get("amount").is_none());
+    // A service token without a team: a Studio server.
+    assert_eq!(hold["source"], "studio");
     assert!(calls[0].key.starts_with("hold:req_"));
     assert!(calls[1].key.starts_with("commit:req_"));
     let tokens = &calls[1].body["primary"]["tokens"];
@@ -471,8 +473,11 @@ async fn a_spent_hold_is_refused_before_the_provider_is_called() {
         input_tokens: 10,
         max_output_tokens: 100,
         attempt: 0,
+        source: None,
     };
     let reservation = meter.reserve(&req).await.expect("first reserve");
+    // No source: the field is left out, as for a billing that does not know it.
+    assert!(billing.calls()[0].body.get("source").is_none());
     // Still open: a lost answer can be asked for again.
     assert!(meter.reserve(&req).await.is_ok());
     meter
