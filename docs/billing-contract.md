@@ -73,6 +73,22 @@ A request routed by tier (`docs/routing.md`) uses the same three calls:
 - A hold may carry `run_id` (the client's `x-graphrt-run-id`). Billing only records it; the
   router decides what a run is confirmed for (`docs/errors.md`, "Confirming once per run").
 
+### Which product a request came from (`source`)
+
+A hold carries `source`, so the operator can see usage per product:
+
+| `source` | The caller |
+|---|---|
+| `studio` | A service token (a Studio server) |
+| `desktop` | A person's sign in without a browser `Origin` header (the Desktop app) |
+| `api_key` | A `grt_` API key |
+| `console` | A person's sign in from a browser (an `Origin` header): the web console |
+
+It is optional in the contract: a billing that does not know it ignores it, and a router that
+does not send it is still served (the usage record has no source). Billing refuses a value
+outside the list with a `400`. A commit may carry `source` too; billing keeps the hold's when both
+have one. The BYOK usage report carries it the same way.
+
 ### Fallback between providers
 
 When the first provider of a tier is down and a backup answers, the commit still names the
@@ -173,7 +189,7 @@ A billing service that stores provider keys answers these calls (service token).
   end user presented>` (collab access token or `grt_` key): billing checks it belongs to `account_id` and answers 403
   `proof_required` or `proof_mismatch` otherwise, so the service token alone cannot read stored keys.
 - `POST /v1/service/byok/usage` with `Idempotency-Key` (`byok:<request_id>`): `{account_id, request_id, provider,
-  model, route_tier, tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, tokens_reasoning, outcome}`,
+  model, route_tier, tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, tokens_reasoning, outcome, source}`,
   sent after an answered request. Billing records it and charges the route fee, `{fee_micro, collected_micro,
   free_requests_left}`. It never refuses an answered request. The router sends token counts, never amounts.
 - `GET /v1/service/usage/summary?account_id=&days=`: `{days, models, today, month, free_requests_left, route_fee_micro, free_requests_per_month}` for the

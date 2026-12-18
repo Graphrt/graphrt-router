@@ -338,6 +338,8 @@ async fn a_routed_request_uses_the_persons_key_and_takes_no_credit() {
         (Some("claude-haiku-5-5"), Some("lite"), Some(25), Some(9))
     );
     assert_eq!(u["outcome"], "ok");
+    // A person's sign in without a browser `Origin`: the Desktop app.
+    assert_eq!(u["source"], "desktop");
     assert!(!u.to_string().contains("USERS-OWN-KEY"));
 }
 

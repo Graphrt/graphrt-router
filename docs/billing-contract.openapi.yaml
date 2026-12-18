@@ -463,6 +463,12 @@ components:
             with the request id suffixed ":esc" (and idempotency key hold:<id>:esc).
         run_id: { type: string }
         ttl_seconds: { type: integer, format: int64 }
+        source:
+          type: string
+          enum: [studio, desktop, api_key, console]
+          description: >
+            Optional. Which product the request came from (a service token, the Desktop app, an API
+            key, the web console). Kept on the usage record; a value outside the list is a 400.
         estimate:
           type: object
           required: [provider, model, input_tokens, max_output_tokens]
@@ -531,6 +537,10 @@ components:
         outcome:
           type: string
           description: ok, partial, client_disconnected. The router adds +estimated when it counted the tokens itself.
+        source:
+          type: string
+          enum: [studio, desktop, api_key, console]
+          description: Optional. Used only when the hold had no source; the hold's is kept otherwise.
         price_book_version: { type: integer, format: int64 }
     Committed:
       type: object

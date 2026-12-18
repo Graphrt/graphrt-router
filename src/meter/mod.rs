@@ -74,6 +74,30 @@ pub struct Principal {
     pub actor: String,
 }
 
+/// Which product a request came from, for usage per product (`source` in the billing contract).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UsageSource {
+    /// A service token: a Studio server.
+    Studio,
+    /// A person's sign in, from the Desktop app (no browser `Origin`).
+    Desktop,
+    /// A caller's own API key (`grt_...`).
+    ApiKey,
+    /// A person's sign in, from the web console (a browser, so an `Origin` header).
+    Console,
+}
+
+impl UsageSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Studio => "studio",
+            Self::Desktop => "desktop",
+            Self::ApiKey => "api_key",
+            Self::Console => "console",
+        }
+    }
+}
+
 /// Worst case of a request in tokens. The meter turns it into an amount, the router never
 /// knows a price.
 #[derive(Debug, Clone)]
@@ -89,6 +113,8 @@ pub struct ReserveRequest {
     /// (see `fit.rs`) counts up, so it has an idempotency key of its own: the same key with another
     /// body would be a conflict.
     pub attempt: u8,
+    /// Which product the request came from. Sent as `source`; `None` sends nothing.
+    pub source: Option<UsageSource>,
 }
 
 /// A reservation. With `NoopMeter` there is no `hold_id` and nothing to settle.
