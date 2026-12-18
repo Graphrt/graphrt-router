@@ -476,4 +476,16 @@ impl Registry {
     pub fn resolve(&self, model: &str) -> Option<std::sync::Arc<dyn Provider>> {
         self.providers.iter().find(|p| p.supports(model)).cloned()
     }
+
+    /// Every provider once, in the order they were added: its id and whether the router has a
+    /// key of its own for it.
+    pub fn providers(&self) -> Vec<(&'static str, bool)> {
+        let mut out: Vec<(&'static str, bool)> = Vec::with_capacity(self.providers.len());
+        for p in &self.providers {
+            if !out.iter().any(|(id, _)| *id == p.id()) {
+                out.push((p.id(), p.configured()));
+            }
+        }
+        out
+    }
 }

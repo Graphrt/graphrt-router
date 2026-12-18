@@ -207,6 +207,11 @@ impl AppState {
         Arc::clone(&self.registry)
     }
 
+    /// The breakers of the providers, as the fallback sees them.
+    pub fn health(&self) -> Arc<Health> {
+        Arc::clone(&self.health)
+    }
+
     pub fn routing_store(&self) -> Option<&Arc<crate::routing::RoutingStore>> {
         self.planner.as_ref().map(|p| p.store())
     }

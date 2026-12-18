@@ -209,6 +209,9 @@ pub struct Config {
     /// Browser origins allowed to call the API (`ROUTER_CORS_ORIGINS`, comma separated, exact
     /// `https://host` values). Empty: no CORS headers, as before.
     pub cors_origins: Vec<String>,
+    /// The admin API for the operator's internal dashboard (`ROUTER_ADMIN_KEY`,
+    /// `ROUTER_ADMIN_BIND`, `ROUTER_ADMIN_CLIENT`). `None`: no key, no listener.
+    pub admin: Option<crate::admin::AdminConfig>,
 }
 
 /// Vertex AI as the environment describes it.
@@ -537,6 +540,7 @@ impl std::fmt::Debug for Config {
             .field("collab", &self.collab)
             .field("rate", &self.rate)
             .field("jev", &self.routing.jev.as_ref().map(|j| &j.base_url))
+            .field("admin", &self.admin)
             .finish()
     }
 }
@@ -812,6 +816,7 @@ impl Config {
                         .collect()
                 })
                 .unwrap_or_default(),
+            admin: crate::admin::AdminConfig::from_lookup(&get, bind)?,
         })
     }
 }

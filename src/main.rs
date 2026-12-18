@@ -23,12 +23,22 @@ async fn main() -> anyhow::Result<()> {
     let state = graphrt_router::build_state(&config)?;
     graphrt_router::start_routing_reload(&state, &config);
     let drain = state.drain();
+    // The admin API, on a port of its own, only when a key is set (`docs/admin-api.md`).
+    let admin = match &config.admin {
+        None => None,
+        Some(admin) => {
+            let listener = graphrt_router::admin::bind(admin).await?;
+            tracing::info!(bind = %admin.bind, "admin API listening");
+            let app = graphrt_router::admin::admin_app(state.clone(), admin);
+            Some(tokio::spawn(graphrt_router::admin::serve(listener, app)))
+        }
+    };
     let app = graphrt_router::app::app(state);
     let listener = TcpListener::bind(config.bind)
         .await
         .with_context(|| format!("could not listen on {}", config.bind))?;
     tracing::info!(bind = %config.bind, git_sha = graphrt_router::build_info::GIT_SHA, "router listening");
-    graphrt_router::shutdown::serve_until(
+    let served = graphrt_router::shutdown::serve_until(
         listener,
         app,
         drain,
@@ -39,5 +49,9 @@ async fn main() -> anyhow::Result<()> {
         },
         std::time::Duration::from_secs(config.drain_secs),
     )
-    .await
+    .await;
+    if let Some(admin) = admin {
+        admin.abort();
+    }
+    served
 }
