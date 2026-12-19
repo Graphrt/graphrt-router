@@ -22,6 +22,7 @@ async fn main() -> anyhow::Result<()> {
     let config = Config::from_lookup(|k| std::env::var(k).ok())?;
     let state = graphrt_router::build_state(&config)?;
     graphrt_router::start_routing_reload(&state, &config);
+    let platform_keys = graphrt_router::start_platform_keys(&state, &config)?;
     let drain = state.drain();
     // The admin API, on a port of its own, only when a key is set (`docs/admin-api.md`).
     let admin = match &config.admin {
@@ -52,6 +53,9 @@ async fn main() -> anyhow::Result<()> {
     .await;
     if let Some(admin) = admin {
         admin.abort();
+    }
+    if let Some(task) = platform_keys {
+        task.abort();
     }
     served
 }

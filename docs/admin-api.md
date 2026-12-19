@@ -86,6 +86,12 @@ All under `/admin/v1`, all `GET`.
     "providers_paused": 1,
     "providers_without_key": 3,
     "provider_failures": 42
+  },
+  "platform_keys": {
+    "revision": "4be1f0c2a9d37e15",
+    "last_ok_at_ms": 1797499980000,
+    "last_error": null,
+    "last_error_at_ms": null
   }
 }
 ```
@@ -95,6 +101,11 @@ All under `/admin/v1`, all `GET`.
 - `providers_without_key`: providers the router has no key of its own for (only a caller who
   brings a key is served by them).
 - `provider_failures`: failed calls to providers since the process started.
+- `platform_keys`: how the last asks of billing for the platform keys went (see
+  [`fallback.md`](fallback.md), "Many keys per provider"): `revision` of the list in use (`null`
+  before the first good answer), `last_ok_at_ms`, and `last_error` / `last_error_at_ms` while
+  billing is not answering (`unreachable`, `unauthorized`, `forbidden`, `not_found`,
+  `not_configured`, `unavailable`, `refused`, `unreadable`; `null` once it answers again).
 
 Times are milliseconds since 1970. The numbers live in memory: they start again from zero when the
 process restarts (`started_at_ms`), and with more than one router process each answers for
@@ -108,6 +119,20 @@ itself.
     {
       "id": "anthropic",
       "has_key": true,
+      "key_source": "billing",
+      "keys": [
+        {
+          "id": "0f8e3c1a-7f2b-4d55-9a51-3b8a3f0c2d11",
+          "label": "anthropic-prod-2",
+          "weight": 100,
+          "last4": "w9Xz",
+          "state": "open",
+          "last_reason": "rate_limited",
+          "failures_total": 3,
+          "last_failure_at_ms": 1797499990000,
+          "retry_after_secs": 14
+        }
+      ],
       "state": "open",
       "recent_failures": 0,
       "failures_total": 7,
@@ -124,6 +149,13 @@ itself.
   `half_open` (one trial call decides).
 - `recent_failures`: failures of the current streak while closed.
 - `last_failure_at_ms`, `opened_at_ms`: `null` when it never happened since the process started.
+- `has_key`: the router has a key of its own for the provider, in its environment or from billing.
+- `key_source`: where that key comes from now: `billing` (platform keys), `env` (the environment
+  variable, or none) or `cloud` (Gemini on Vertex AI: billing's Gemini keys are not used).
+- `keys`: the platform keys of the provider, empty unless `key_source` is `billing`. `state` is
+  the key's own breaker (same words as above), `last_reason` why it was last paused (`auth`,
+  `rate_limited`, `billing`). `last4` is the last four characters of the value, as HQ shows them;
+  the value itself is never here.
 
 The list is short, so it is one page: `next_cursor` is always `null`. Any other resource kind is a
 404 `unknown_resource`.

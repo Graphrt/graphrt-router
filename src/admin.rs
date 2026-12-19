@@ -424,12 +424,37 @@ fn state_name(state: BreakerState) -> &'static str {
     }
 }
 
+/// Every provider: its id, whether the router has a key of its own for it (in its environment
+/// or from billing), and its breaker.
 fn provider_statuses(app: &AppState) -> Vec<(&'static str, bool, BreakerStatus)> {
     let health = app.health();
     app.registry()
         .providers()
         .into_iter()
-        .map(|(id, has_key)| (id, has_key, health.status(id)))
+        .map(|(id, has_key)| (id, has_key || health.keys().has_keys(id), health.status(id)))
+        .collect()
+}
+
+/// The platform keys of a provider. Id, label, weight, the last four characters and the state
+/// of its breaker; never the value.
+fn key_items(app: &AppState, provider: &str) -> Vec<Value> {
+    app.health()
+        .keys()
+        .statuses(provider)
+        .into_iter()
+        .map(|k| {
+            json!({
+                "id": k.id,
+                "label": k.label,
+                "weight": k.weight,
+                "last4": k.last4,
+                "state": k.state,
+                "last_reason": k.last_reason,
+                "failures_total": k.failures_total,
+                "last_failure_at_ms": k.last_failure_at.map(unix_ms),
+                "retry_after_secs": k.retry_after.map(|d| d.as_secs().max(1)),
+            })
+        })
         .collect()
 }
 
@@ -440,6 +465,7 @@ async fn summary(State(state): State<AdminState>) -> Json<Value> {
         statuses.iter().filter(|s| keep(s)).count()
     };
     let failures: u64 = statuses.iter().map(|(_, _, s)| s.failures_total).sum();
+    let source = state.app.health().keys().source_status();
     Json(json!({
         "as_of_ms": unix_ms(SystemTime::now()),
         "started_at_ms": unix_ms(state.started),
@@ -448,6 +474,12 @@ async fn summary(State(state): State<AdminState>) -> Json<Value> {
             "providers_paused": count(&|(_, _, s)| s.state != BreakerState::Closed),
             "providers_without_key": count(&|(_, has_key, _)| !has_key),
             "provider_failures": failures,
+        },
+        "platform_keys": {
+            "revision": source.revision,
+            "last_ok_at_ms": source.last_ok_at.map(unix_ms),
+            "last_error": source.last_error,
+            "last_error_at_ms": source.last_error_at.map(unix_ms),
         },
     }))
 }
@@ -467,6 +499,8 @@ async fn resources(State(state): State<AdminState>, Path(kind): Path<String>) ->
             json!({
                 "id": id,
                 "has_key": has_key,
+                "key_source": state.app.health().keys().source_of(id).as_str(),
+                "keys": key_items(&state.app, id),
                 "state": state_name(s.state),
                 "recent_failures": s.recent_failures,
                 "failures_total": s.failures_total,

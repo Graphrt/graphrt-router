@@ -507,6 +507,9 @@ pub struct BillingConfig {
     pub url: String,
     pub service_token: String,
     pub hold_ttl_secs: i64,
+    /// How often the platform keys are read from billing (`ROUTER_PLATFORM_KEYS_REFRESH_SECS`,
+    /// default 60). 0 turns platform keys off: every provider uses its environment key.
+    pub platform_keys_refresh_secs: u64,
 }
 
 impl std::fmt::Debug for Config {
@@ -696,10 +699,19 @@ impl Config {
                         reason: "must be longer than ROUTER_MAX_STREAM_SECS".into(),
                     });
                 }
+                let platform_keys_refresh_secs =
+                    number(&get, "ROUTER_PLATFORM_KEYS_REFRESH_SECS", 60_u64)?;
+                if platform_keys_refresh_secs != 0 && platform_keys_refresh_secs < 5 {
+                    return Err(ConfigError::Invalid {
+                        name: "ROUTER_PLATFORM_KEYS_REFRESH_SECS",
+                        reason: "must be 0 (off) or at least 5".into(),
+                    });
+                }
                 Some(BillingConfig {
                     url,
                     service_token,
                     hold_ttl_secs,
+                    platform_keys_refresh_secs,
                 })
             }
         };
@@ -914,6 +926,33 @@ mod tests {
         // The token is never printed.
         let shown = format!("{:?}", cfg.service_tokens);
         assert!(!shown.contains("s3cr"), "{shown}");
+    }
+
+    #[test]
+    fn platform_keys_are_read_every_minute_unless_turned_off() {
+        let base = [
+            ("ROUTER_SERVICE_TOKENS", "a"),
+            ("BILLING_URL", "http://b"),
+            ("BILLING_SERVICE_TOKEN", "svc"),
+        ];
+        let every = |extra: Option<&'static str>| {
+            let mut env = base.to_vec();
+            if let Some(v) = extra {
+                env.push(("ROUTER_PLATFORM_KEYS_REFRESH_SECS", v));
+            }
+            Config::from_lookup(lookup(&env))
+                .map(|c| c.billing.map(|b| b.platform_keys_refresh_secs))
+        };
+        assert_eq!(every(None).expect("parses"), Some(60));
+        assert_eq!(every(Some("0")).expect("parses"), Some(0));
+        assert_eq!(every(Some("300")).expect("parses"), Some(300));
+        assert!(matches!(
+            every(Some("3")),
+            Err(ConfigError::Invalid {
+                name: "ROUTER_PLATFORM_KEYS_REFRESH_SECS",
+                ..
+            })
+        ));
     }
 
     #[test]

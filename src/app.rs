@@ -955,6 +955,8 @@ struct Ctx {
     reasoning_effort: Option<String>,
     /// Which product the request came from, told to billing (`usage_source`).
     source: Option<UsageSource>,
+    /// The id of the platform key that served the request, when one did.
+    platform_key: Option<String>,
 }
 
 /// What a client may be told about how a routed request was served.
@@ -1055,6 +1057,7 @@ impl Ctx {
                 .first_token
                 .map(|(_, waited)| u64::try_from(waited.as_millis()).unwrap_or(u64::MAX)),
             route: self.route.as_ref(),
+            platform_key: self.platform_key.as_deref(),
         }
         .emit();
     }
@@ -1069,6 +1072,7 @@ impl Ctx {
 fn note_served(ctx: &mut Ctx, served: &Served, priced_model: &str) {
     ctx.provider_id = served.provider;
     ctx.model.clone_from(&served.model);
+    ctx.platform_key.clone_from(&served.key_id);
     // A stream comes back from the fallback with its first token in hand, so now is when the
     // caller stops waiting for it.
     ctx.first_token = served.first_token.map(|t| (t, ctx.started.elapsed()));
@@ -1641,6 +1645,7 @@ async fn chat_completions(
                     thinking_started_ms: None,
                     request_first_token_ms: None,
                     route: None,
+                    platform_key: None,
                 }
                 .emit();
                 return Err(e);
@@ -1662,6 +1667,7 @@ async fn chat_completions(
         first_token: None,
         reasoning_effort: None,
         source: Some(usage_source(&caller, &headers)),
+        platform_key: None,
     };
 
     if planner.is_some() && own_key {
@@ -1671,11 +1677,13 @@ async fn chat_completions(
         )));
     }
 
-    // A vendor the router holds no key for serves a caller's own key only. Said here, before any
-    // hold is asked of billing, so such a model can never be sold as hosted by accident.
+    // A vendor the router holds no key for (neither in its environment nor from billing) serves a
+    // caller's own key only. Said here, before any hold is asked of billing, so such a model can
+    // never be sold as hosted by accident.
     if !byok
         && let Some(only) = &named
         && !only.provider.configured()
+        && !state.health.keys().has_keys(only.provider.id())
         && crate::provider::compat::vendor(only.provider.id()).is_some()
     {
         return Err(ctx.fail(ApiError::invalid_request(
