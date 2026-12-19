@@ -18,6 +18,7 @@ pub mod log;
 pub mod meter;
 pub mod normalize;
 pub mod openai;
+pub mod platform_keys;
 pub mod provider;
 pub mod ratelimit;
 pub mod routing;
@@ -147,6 +148,11 @@ pub fn build_state(config: &Config) -> anyhow::Result<app::AppState> {
             },
         )
         .with_skip_slow_model(std::time::Duration::from_secs(r.skip_slow_model_secs));
+    // The router's own Gemini calls go to Vertex AI with cloud credentials, so a Gemini platform
+    // key from billing would move them to the Gemini API: it is not used.
+    if config.vertex.is_some() {
+        state.health().keys().set_cloud("gemini");
+    }
     let registry = state.registry();
     let store = match &config.routing.config_path {
         Some(path) => RoutingStore::from_file(path, registry)
@@ -191,6 +197,35 @@ fn vertex(v: &config::VertexEnv) -> provider::gemini::Vertex {
         )),
     };
     provider::gemini::Vertex::new(&v.project, &v.location, v.base_url.as_deref(), tokens)
+}
+
+/// Start the task that reads the platform keys from billing (`platform_keys.rs`), when billing is
+/// set and the refresh is not turned off. Needs a running runtime.
+pub fn start_platform_keys(
+    state: &app::AppState,
+    config: &Config,
+) -> anyhow::Result<Option<tokio::task::JoinHandle<()>>> {
+    let Some(billing) = &config.billing else {
+        return Ok(None);
+    };
+    if billing.platform_keys_refresh_secs == 0 {
+        tracing::info!(
+            target: "graphrt_router::platform_keys",
+            "platform keys are off, every provider uses its environment key"
+        );
+        return Ok(None);
+    }
+    let source = platform_keys::BillingKeys::new(
+        &billing.url,
+        billing.service_token.clone(),
+        std::time::Duration::from_secs(10),
+    )
+    .context("could not build the platform keys client")?;
+    Ok(Some(platform_keys::spawn_refresh(
+        Arc::clone(state.health().keys()),
+        source,
+        std::time::Duration::from_secs(billing.platform_keys_refresh_secs),
+    )))
 }
 
 /// Start the task that reads the routing file again when it changes. Needs a running runtime,

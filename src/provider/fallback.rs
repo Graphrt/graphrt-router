@@ -19,6 +19,12 @@
 //!
 //! A provider whose account with us is out of credit (`Unavailable("billing")`) is down like any
 //! other, whatever status it used to say so.
+//!
+//! A provider with platform keys from billing (`platform_keys.rs`) gets one of them for each try,
+//! picked by weight. A key that is refused, rate limited or out of credit is paused by its own
+//! breaker and the next key of the same provider is tried at once, without counting against the
+//! provider's breaker. Only when no key of the provider is left does the request go to the next
+//! provider of the list. A call with the caller's own key never takes a platform key.
 
 use std::borrow::Cow;
 use std::future::Future;
@@ -33,6 +39,7 @@ use super::{
     StreamEvent,
 };
 use crate::estimate;
+use crate::platform_keys::{KeyLease, KeyPick, KeyRing, is_key_failure};
 
 /// One place a request can go: a model and the provider that serves it.
 #[derive(Clone)]
@@ -96,6 +103,8 @@ pub struct Served {
     pub skipped: Vec<Skipped>,
     /// The breaker of the provider that answered, when breakers are in use.
     pub breaker: Option<Arc<CircuitBreaker>>,
+    /// The id of the platform key the answer came with, when it came with one.
+    pub key_id: Option<String>,
     /// How long the provider that answered took to its first token. Set for every stream,
     /// `None` for a normal call.
     pub first_token: Option<FirstToken>,
@@ -239,16 +248,21 @@ fn request_for<'a>(norm: &'a NormalizedRequest, model: &str) -> Cow<'a, Normaliz
 /// of the line for a while (`Health::note_slow`), so the next calls of the conversation go to the
 /// backup at once instead of waiting for the same timeout again. It is still tried when everything
 /// before it failed, so it is never the reason a request has no answer.
+///
+/// `keys` are the platform keys, `None` for a call with the caller's own key. `attempt` gets the
+/// credentials of the platform key it is to use, or `None` for the usual ones.
+#[allow(clippy::too_many_arguments)]
 async fn run<T, F, Fut>(
     candidates: &[Candidate],
     health: Option<&Health>,
+    keys: Option<&KeyRing>,
     scope: Option<&str>,
     settings: &FallbackSettings,
     input_tokens: u64,
     attempt: F,
 ) -> Result<(T, Served), ProviderError>
 where
-    F: Fn(usize) -> Fut,
+    F: Fn(usize, Option<Credentials>) -> Fut,
     Fut: Future<Output = Result<T, ProviderError>>,
 {
     let mut worst: Option<ProviderError> = None;
@@ -316,6 +330,10 @@ where
             }
         }
         let breaker = health.map(|h| h.breaker(cand.provider.id()));
+        // A candidate with the caller's stored key (hosted BYOK) keeps it.
+        let ring = keys.filter(|_| cand.creds.is_none());
+        // Platform keys of this provider that failed for this request.
+        let mut failed_keys: Vec<String> = Vec::new();
         let mut retried = false;
         loop {
             let permit = match breaker.as_ref().map(CircuitBreaker::try_acquire) {
@@ -338,12 +356,41 @@ where
                 Some(Ok(p)) => Some(p),
                 None => None,
             };
+            let lease: Option<KeyLease<'_>> =
+                match ring.map(|r| r.pick(cand.provider.id(), &failed_keys)) {
+                    None | Some(KeyPick::Env) => None,
+                    Some(KeyPick::Key(lease)) => Some(lease),
+                    Some(KeyPick::Exhausted { retry_after }) => {
+                        // Every key of the provider is paused: no call, like an open breaker.
+                        drop(permit);
+                        passed_over.push("circuit_open");
+                        skipped.push(Skipped {
+                            model: cand.model.clone(),
+                            provider: cand.provider.id(),
+                            reason: "circuit_open",
+                            detail: "keys_paused",
+                        });
+                        let err = ProviderError::CircuitOpen {
+                            retry_after_secs: retry_after.as_secs().max(1),
+                        };
+                        if worst.as_ref().is_none_or(|w| rank(&err) > rank(w)) {
+                            worst = Some(err);
+                        }
+                        break;
+                    }
+                };
+            let key_creds = lease.as_ref().map(KeyLease::credentials);
             let started = std::time::Instant::now();
-            match attempt(index).await {
+            match attempt(index, key_creds).await {
                 Ok(value) => {
                     if let Some(p) = permit {
                         p.success();
                     }
+                    let key_id = lease.map(|l| {
+                        let id = l.key().id.clone();
+                        l.success();
+                        id
+                    });
                     return Ok((
                         value,
                         Served {
@@ -353,18 +400,40 @@ where
                             passed_over,
                             skipped,
                             breaker,
+                            key_id,
                             first_token: None,
                         },
                     ));
                 }
                 Err(err) => {
                     let class = class(&err);
+                    // The key was refused, rate limited or has no credit: that says nothing
+                    // about the provider, so its breaker is not told.
+                    let key_failed = lease.is_some() && is_key_failure(&err);
+                    if let Some(l) = lease {
+                        if key_failed {
+                            failed_keys.push(l.key().id.clone());
+                            l.failure(&err);
+                        } else if class == Class::Alive {
+                            l.success();
+                        }
+                    }
                     if let Some(p) = permit {
                         match class {
+                            _ if key_failed => drop(p),
                             Class::Alive => p.success(),
                             Class::Down => p.failure(),
                             Class::Skip => drop(p),
                         }
+                    }
+                    // Another key of the same provider, at once and without a wait.
+                    if key_failed
+                        && ring.is_some_and(|r| r.has_another(cand.provider.id(), &failed_keys))
+                    {
+                        if worst.as_ref().is_none_or(|w| rank(&err) > rank(w)) {
+                            worst = Some(err);
+                        }
+                        continue;
                     }
                     if class == Class::Down {
                         provider_failed = true;
@@ -374,7 +443,8 @@ where
                     if matches!(err, ProviderError::Rejected { .. }) && !provider_failed {
                         return Err(err);
                     }
-                    let retry = !retried && retryable(&err);
+                    // With platform keys every key had its turn already.
+                    let retry = !retried && retryable(&err) && !key_failed;
                     let why = reason(&err);
                     let why_detail = detail(&err);
                     // Too slow (no first token, or no answer in time): leave this model alone for
@@ -434,6 +504,14 @@ where
     Err(worst.unwrap_or(ProviderError::NotConfigured))
 }
 
+/// The platform keys a call may take: none with the caller's own key (`health` is `None` then,
+/// and `creds` holds their key).
+fn platform_keys<'a>(health: Option<&'a Health>, creds: &Credentials) -> Option<&'a KeyRing> {
+    health
+        .filter(|_| creds.api_key.is_none())
+        .map(|h| h.keys().as_ref())
+}
+
 /// A normal (not streamed) call.
 pub async fn chat(
     candidates: &[Candidate],
@@ -457,16 +535,17 @@ pub async fn chat_in(
     run(
         candidates,
         health,
+        platform_keys(health, creds),
         scope,
         settings,
         estimate::input_tokens(norm),
-        |i| async move {
+        |i, key: Option<Credentials>| async move {
             let c = &candidates[i];
             tokio::time::timeout(
                 settings.attempt_timeout,
                 c.provider.chat(
                     &request_for(norm, &c.model),
-                    c.creds.as_ref().unwrap_or(creds),
+                    c.creds.as_ref().or(key.as_ref()).unwrap_or(creds),
                 ),
             )
             .await
@@ -500,17 +579,18 @@ pub async fn chat_stream_in(
     let ((stream, first_token), mut served) = run(
         candidates,
         health,
+        platform_keys(health, creds),
         scope,
         settings,
         estimate::input_tokens(norm),
-        |i| async move {
+        |i, key: Option<Credentials>| async move {
             let c = &candidates[i];
             let asked = tokio::time::Instant::now();
             let stream = c
                 .provider
                 .chat_stream(
                     &request_for(norm, &c.model),
-                    c.creds.as_ref().unwrap_or(creds),
+                    c.creds.as_ref().or(key.as_ref()).unwrap_or(creds),
                 )
                 .await?;
             let budget =

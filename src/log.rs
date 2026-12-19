@@ -74,6 +74,9 @@ pub struct RequestLog<'a> {
     /// were passed over first are in this one, so it is what the caller waited.
     pub request_first_token_ms: Option<u64>,
     pub route: Option<&'a RouteInfo>,
+    /// The id of the platform key the provider was called with (`platform_keys.rs`). Never the
+    /// key itself.
+    pub platform_key: Option<&'a str>,
 }
 
 impl RequestLog<'_> {
@@ -117,6 +120,7 @@ impl RequestLog<'_> {
             fallback_hops = self.route.map(|r| r.fallback_hops),
             passed_over = self.route.and_then(|r| r.passed_over.as_deref()),
             sticky = self.route.and_then(|r| r.sticky),
+            platform_key_id = self.platform_key,
             "request done"
         );
     }

@@ -14,6 +14,8 @@ use std::time::{Duration, SystemTime};
 
 use tokio::time::Instant;
 
+use crate::platform_keys::KeyRing;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BreakerSettings {
     /// Failures in a row that open the breaker.
@@ -330,6 +332,8 @@ pub struct Health {
     skip_for_ms: AtomicU64,
     /// (conversation, model) -> until when the model is left alone.
     slow: Mutex<HashMap<(String, String), Instant>>,
+    /// The platform keys from billing and the breaker of each one (`platform_keys.rs`).
+    keys: Arc<KeyRing>,
 }
 
 /// Five minutes: long enough to cover the slow stretch of a provider (round 17: Opus was slow
@@ -345,7 +349,19 @@ impl Health {
                 u64::try_from(DEFAULT_SKIP_SLOW_MODEL.as_millis()).unwrap_or(u64::MAX),
             ),
             slow: Mutex::new(HashMap::new()),
+            keys: {
+                // A rate limited key is left alone as long as a paused provider is.
+                let keys = KeyRing::new();
+                keys.set_rate_limit_pause(settings.open_for);
+                Arc::new(keys)
+            },
         }
+    }
+
+    /// The platform keys of the providers. A call with the router's own key takes one from here
+    /// when its provider has any.
+    pub fn keys(&self) -> &Arc<KeyRing> {
+        &self.keys
     }
 
     /// How long a model that missed its first token is left alone for the conversation. Zero: never.

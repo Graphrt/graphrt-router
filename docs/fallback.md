@@ -222,6 +222,49 @@ each earlier provider was skipped: `unavailable`, `rate_limited`, `circuit_open`
 `protocol`, `not_configured`). Breaker changes are logged at `info` and `warn` with the provider
 name.
 
+## Many keys per provider (platform keys)
+
+Billing can hold more than one key of the platform for a provider, each with a label and a weight
+(1 to 1000), managed from Catalyst Labs HQ (contract: `docs/platform-keys.md` of graphrt-billing).
+The router reads the active ones from `GET /v1/service/platform-keys` with its billing token, at
+start and then every `ROUTER_PLATFORM_KEYS_REFRESH_SECS` (60), with `If-None-Match`, so an
+unchanged list is a cheap 304. The list lives in memory only.
+
+- **Per provider.** A provider with at least one key in the list uses those keys and not its
+  environment variable (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, ...). A provider with none uses the
+  environment variable as before. An empty list is a real answer: every provider is back on its
+  environment key.
+- **Billing not answering** (not reachable, 5xx, 403, 404, `503 not_configured`, an unreadable
+  answer) changes nothing: the last good list stays, and before the first good answer the
+  environment keys are used. A billing outage never leaves a provider without a key. The failure
+  is logged once when it starts (`platform keys could not be read from billing`), and once when
+  billing answers again.
+- **Pick.** Each try takes one key at random by weight, among the keys of the provider that are
+  not paused. A key with weight 300 gets three times the calls of one with weight 100.
+- **A breaker per key.** A key the provider refuses (401/403), rate limits (429) or says is out of
+  credit is paused at once and the same request goes to another key of the same provider, without
+  a wait and without the usual retry. Only when no key of the provider is left does the request
+  go to the next provider of its list. A key failing does not count against the provider's
+  breaker; a timeout, a 5xx or an unreadable answer still does, whichever key it came with.
+  A refused or out of credit key is paused for 5 minutes, a rate limited one for
+  `ROUTER_BREAKER_OPEN_SECS` (20), or longer when `Retry-After` asks for it (at most 5 minutes).
+  When the pause is over one call probes the key; a success puts it back.
+- **Every key paused:** the provider is skipped like an open breaker (`passed_over:
+  circuit_open`, detail `keys_paused`); a request that names its model gets `503
+  provider_unavailable`.
+- Anthropic counts rate limits per organization (and per workspace when one has its own), not per
+  key: keys of the same organization share one limit, so more keys there are a spare when a key is
+  revoked rather than more room.
+- Gemini with `VERTEX_PROJECT` set: the router's own calls go to Vertex AI with cloud
+  credentials, so Gemini keys from billing are not used (`key_source: "cloud"` in the admin API).
+- Azure keys carry the address of their resource; the `azure` provider is there only when
+  `AZURE_OPENAI_ENDPOINT` is set.
+- A request with the caller's own key (`x-graphrt-provider-key`, or BYOK stored in the console)
+  never takes a platform key.
+- The value of a key is never logged and never in the admin API. The request log names the key
+  that served it by its id (`platform_key_id`); the admin API lists each key's id, label,
+  weight, last four characters and breaker state.
+
 ## Not here yet
 
-Breakers per model (they are per provider).
+Breakers per model (they are per provider; platform keys have one per key).

@@ -1,6 +1,6 @@
 //! A scriptable provider for tests and local runs. It never leaves the process.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -105,6 +105,10 @@ struct Inner {
     last_key: Mutex<Option<String>>,
     last_request: Mutex<Option<NormalizedRequest>>,
     down: Mutex<Option<MockFailure>>,
+    /// Calls with one of these keys fail so, before any script is used.
+    key_failures: Mutex<HashMap<String, MockFailure>>,
+    /// The key of every call, in order (`None`: the provider's own).
+    keys: Mutex<Vec<Option<String>>>,
 }
 
 impl Default for MockProvider {
@@ -131,6 +135,8 @@ impl MockProvider {
                 last_key: Mutex::new(None),
                 last_request: Mutex::new(None),
                 down: Mutex::new(None),
+                key_failures: Mutex::new(HashMap::new()),
+                keys: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -149,6 +155,30 @@ impl MockProvider {
         if let Ok(mut d) = self.inner.down.lock() {
             *d = failure;
         }
+    }
+
+    /// Make every call with this api key fail with this (a refused or rate limited key), until
+    /// set back to `None`. Calls with other keys go on as scripted.
+    pub fn fail_key(&self, key: &str, failure: Option<MockFailure>) {
+        if let Ok(mut map) = self.inner.key_failures.lock() {
+            match failure {
+                Some(f) => {
+                    map.insert(key.to_owned(), f);
+                }
+                None => {
+                    map.remove(key);
+                }
+            }
+        }
+    }
+
+    /// The api key of every call so far, in order. `None` for a call with the provider's own key.
+    pub fn keys(&self) -> Vec<Option<String>> {
+        self.inner
+            .keys
+            .lock()
+            .map(|k| k.clone())
+            .unwrap_or_default()
     }
 
     pub fn calls(&self) -> usize {
@@ -193,11 +223,21 @@ impl MockProvider {
         })
     }
 
-    fn record(&self, creds: &Credentials) {
+    /// Count the call and remember its key. A key set to fail says how.
+    fn record(&self, creds: &Credentials) -> Option<MockFailure> {
         self.inner.calls.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut k) = self.inner.last_key.lock() {
             k.clone_from(&creds.api_key);
         }
+        if let Ok(mut keys) = self.inner.keys.lock() {
+            keys.push(creds.api_key.clone());
+        }
+        let key = creds.api_key.as_deref()?;
+        self.inner
+            .key_failures
+            .lock()
+            .ok()
+            .and_then(|map| map.get(key).copied())
     }
 }
 
@@ -247,7 +287,9 @@ impl Provider for MockProvider {
         req: &NormalizedRequest,
         creds: &Credentials,
     ) -> Result<NormalizedResponse, ProviderError> {
-        self.record(creds);
+        if let Some(failure) = self.record(creds) {
+            return Err(failure.error());
+        }
         match self.next_script(req) {
             Script::Reply {
                 pieces,
@@ -308,7 +350,9 @@ impl Provider for MockProvider {
         req: &NormalizedRequest,
         creds: &Credentials,
     ) -> Result<EventStream, ProviderError> {
-        self.record(creds);
+        if let Some(failure) = self.record(creds) {
+            return Err(failure.error());
+        }
         let script = self.next_script(req);
         let inner = Arc::clone(&self.inner);
         let items: Vec<Result<StreamEvent, ProviderError>>;
