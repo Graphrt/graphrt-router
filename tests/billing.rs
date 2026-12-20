@@ -491,6 +491,7 @@ async fn a_spent_hold_is_refused_before_the_provider_is_called() {
                 served_by: None,
                 outcome: "ok",
                 usage_estimated: false,
+                platform_key_id: None,
             },
         )
         .await

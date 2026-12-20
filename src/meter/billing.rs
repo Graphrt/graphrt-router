@@ -422,6 +422,15 @@ fn error_code(body: &Value) -> &str {
     body["error"]["code"].as_str().unwrap_or("unknown")
 }
 
+/// A platform key id as the commit takes it (billing's `docs/platform-key-usage.md`): a UUID,
+/// sent in its usual form. Billing refuses anything else with `invalid_body` and does not apply
+/// the commit, so an id that is not one (it did not come from billing) is left out instead.
+fn key_id(id: &str) -> Option<String> {
+    uuid::Uuid::parse_str(id)
+        .ok()
+        .map(|u| u.hyphenated().to_string())
+}
+
 fn line(provider: &str, model: &str, u: Usage) -> Value {
     json!({
         "provider": provider,
@@ -551,6 +560,9 @@ impl Meter for BillingMeter {
                     "served_by".into(),
                     json!({ "provider": by.provider, "model": by.model }),
                 );
+            }
+            if let Some(id) = commit.platform_key_id.as_deref().and_then(key_id) {
+                obj.insert("platform_key_id".into(), json!(id));
             }
         }
         let path = format!("/v1/holds/{hold_id}/commit");

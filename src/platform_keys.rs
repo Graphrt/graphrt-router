@@ -224,14 +224,15 @@ impl KeySet {
 }
 
 /// Whether an error says something about the key rather than the provider: refused, rate
-/// limited, or out of credit. Another key of the same provider may well work.
+/// limited, out of credit, or set up wrong (an Anthropic workspace the key does not belong to).
+/// Another key of the same provider may well work.
 #[must_use]
 pub fn is_key_failure(err: &ProviderError) -> bool {
     matches!(
         err,
         ProviderError::Auth
             | ProviderError::RateLimited { .. }
-            | ProviderError::Unavailable("billing")
+            | ProviderError::Unavailable("billing" | "key_config")
     )
 }
 
@@ -607,6 +608,7 @@ impl KeyRing {
                 ("rate_limited", base.max(asked).min(MAX_RATE_LIMIT_PAUSE))
             }
             ProviderError::Unavailable("billing") => ("billing", REFUSED_PAUSE),
+            ProviderError::Unavailable("key_config") => ("key_config", REFUSED_PAUSE),
             _ => ("auth", REFUSED_PAUSE),
         };
         {

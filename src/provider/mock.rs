@@ -69,6 +69,8 @@ pub enum MockFailure {
     RateLimited,
     Rejected,
     Auth,
+    /// The key is set up wrong (an Anthropic workspace it does not belong to).
+    KeyConfig,
     NotConfigured,
 }
 
@@ -86,6 +88,7 @@ impl MockFailure {
                 message: "mock rejected the request".into(),
             },
             MockFailure::Auth => ProviderError::Auth,
+            MockFailure::KeyConfig => ProviderError::Unavailable("key_config"),
             MockFailure::NotConfigured => ProviderError::NotConfigured,
         }
     }

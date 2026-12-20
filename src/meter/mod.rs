@@ -174,6 +174,10 @@ pub struct CommitRequest {
     pub outcome: &'static str,
     /// True when the numbers are the router's own count, not the provider's.
     pub usage_estimated: bool,
+    /// The id (from billing's `GET /v1/service/platform-keys`) of the platform key the call that
+    /// answered used. `None` for an environment key, cloud credentials, the caller's own key, or
+    /// when nothing was called. Never the key's value.
+    pub platform_key_id: Option<String>,
 }
 
 /// What a wallet looks like to its owner. All amounts are micro credits.

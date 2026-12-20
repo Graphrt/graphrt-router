@@ -213,6 +213,8 @@ fn retryable(err: &ProviderError) -> bool {
         ProviderError::Unavailable(d) if d.ends_with("timeout") => false,
         // An account that is out of credit is still out of credit 150 ms later.
         ProviderError::Unavailable("billing") => false,
+        // Nor is a key that is set up wrong set up right 150 ms later.
+        ProviderError::Unavailable("key_config") => false,
         ProviderError::Unavailable(_) => true,
         // A long Retry-After is the provider asking for time we do not have.
         ProviderError::RateLimited { retry_after_secs } => retry_after_secs.is_none_or(|s| s <= 1),
@@ -380,17 +382,17 @@ where
                     }
                 };
             let key_creds = lease.as_ref().map(KeyLease::credentials);
+            // For the log of a failed call: the key's id, never its value.
+            let key_id = lease.as_ref().map(|l| l.key().id.clone());
             let started = std::time::Instant::now();
             match attempt(index, key_creds).await {
                 Ok(value) => {
                     if let Some(p) = permit {
                         p.success();
                     }
-                    let key_id = lease.map(|l| {
-                        let id = l.key().id.clone();
+                    if let Some(l) = lease {
                         l.success();
-                        id
-                    });
+                    }
                     return Ok((
                         value,
                         Served {
@@ -477,6 +479,7 @@ where
                         first_token_timeout_secs = first_token_budget(settings.first_token_timeout, input_tokens).as_secs(),
                         attempt_timeout_secs = settings.attempt_timeout.as_secs(),
                         status = status_of(&err),
+                        platform_key_id = key_id.as_deref(),
                         "provider did not answer"
                     );
                     // Kept now, so that if the retry is turned away by the breaker the client

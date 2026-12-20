@@ -637,6 +637,13 @@ fn commit_logic(s: &mut State_, key: &str, id: &str, body: &Value) -> (u16, Valu
     if hold.status != HoldStatus::Open {
         return err(409, "hold_not_open", json!({}));
     }
+    // Like the real billing (`platform-key-usage.md`): a key id that is not a UUID refuses the
+    // commit, null or no field is "no key".
+    match &body["platform_key_id"] {
+        Value::Null => {}
+        Value::String(id) if uuid::Uuid::parse_str(id).is_ok() => {}
+        _ => return err(400, "invalid_body", json!({})),
+    }
     // A helper line for a model with no price refuses the whole commit, like the real billing.
     if let Some(aux) = body["auxiliary"].as_array()
         && aux.iter().any(|l| l["model"] == "jev-unpriced")

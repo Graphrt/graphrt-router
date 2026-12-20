@@ -241,12 +241,17 @@ unchanged list is a cheap 304. The list lives in memory only.
   billing answers again.
 - **Pick.** Each try takes one key at random by weight, among the keys of the provider that are
   not paused. A key with weight 300 gets three times the calls of one with weight 100.
-- **A breaker per key.** A key the provider refuses (401/403), rate limits (429) or says is out of
-  credit is paused at once and the same request goes to another key of the same provider, without
+- **A breaker per key.** A key the provider refuses (401/403), rate limits (429), says is out of
+  credit, or says is set up wrong is paused at once and the same request goes to another key of the same provider, without
   a wait and without the usual retry. Only when no key of the provider is left does the request
   go to the next provider of its list. A key failing does not count against the provider's
   breaker; a timeout, a 5xx or an unreadable answer still does, whichever key it came with.
-  A refused or out of credit key is paused for 5 minutes, a rate limited one for
+  "Set up wrong" is an Anthropic 400, 403 or 404 that speaks of the workspace (an
+  `anthropic-workspace-id` the key does not belong to, or one that does not exist): reason
+  `key_config`. A 400 about the request itself (a bad field, too many tokens) never names the
+  workspace; it stays the caller's error and is not failed over. With the caller's own key the
+  same answer is theirs to fix: 400 `provider_key_misconfigured`.
+  A refused, out of credit or wrongly set up key is paused for 5 minutes, a rate limited one for
   `ROUTER_BREAKER_OPEN_SECS` (20), or longer when `Retry-After` asks for it (at most 5 minutes).
   When the pause is over one call probes the key; a success puts it back.
 - **Every key paused:** the provider is skipped like an open breaker (`passed_over:
@@ -262,8 +267,16 @@ unchanged list is a cheap 304. The list lives in memory only.
 - A request with the caller's own key (`x-graphrt-provider-key`, or BYOK stored in the console)
   never takes a platform key.
 - The value of a key is never logged and never in the admin API. The request log names the key
-  that served it by its id (`platform_key_id`); the admin API lists each key's id, label,
-  weight, last four characters and breaker state.
+  that served it by its id (`platform_key_id`), and so do the lines of a call that failed
+  (`platform key paused` with its `reason`, `provider did not answer` with `reason` and
+  `detail`); the admin API lists each key's id, label, weight, last four characters and breaker
+  state.
+- **Usage per key.** The commit of a hold (`POST /v1/holds/{id}/commit`) names the key that
+  answered: `platform_key_id`, its id from billing (a UUID), only when the key came from billing.
+  After a failover between keys it is the key that answered, after a fallback the backup
+  provider's. Left out for an environment key, cloud credentials, the caller's own key, and an id
+  that is not a UUID. Billing keeps it per usage row (billing's `docs/platform-key-usage.md`); an
+  older billing ignores the field.
 
 ## Not here yet
 
