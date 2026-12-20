@@ -185,7 +185,7 @@ Errors use the OpenAI envelope `{"error": {"message", "type", "code", ...}}`.
 | 400 | `owner_required`, `actor_required`, `ambiguous_owner`, `invalid_body`, `invalid_messages`, `unsupported_feature`, `max_tokens_too_large`, `routing_needs_credit`, ... | Bad request. `routing_needs_credit`: `graphrt-auto` with `x-graphrt-provider-key` |
 | 402 | `insufficient_credit` | Not enough credit. Has `resumable: true` (top up, then send the same step again), `requested_micro`, `available_micro` |
 | 402 | `trial_hold_limit_exceeded` | Too big for the free credit. `resumable: false`, `limit_micro` |
-| 402 | `confirm_required` | Expensive request, see below. `estimate_micro`, `balance_micro` |
+| 402 | `confirm_required` | Expensive request, see below. `estimate_micro`, `balance_micro`, and in whole credits / rupiah `estimate_credits_max`, `balance_credits` (the message says them too) |
 | 404 | `model_not_found` / `model_not_available` | Unknown model, or no price for it |
 | 429 | `provider_rate_limited` | With `Retry-After` |
 | 502 | `provider_unavailable`, `provider_auth_failed`, `provider_protocol_error`, `billing_error` | Upstream trouble |

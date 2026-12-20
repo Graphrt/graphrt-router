@@ -2753,10 +2753,11 @@ fn needs_confirmation(
     let token = c.confirmer.issue(&who, &c.fingerprint);
     // The token is also the end of the message: a client that only keeps `error.message`
     // (the graphrt-llm client) still gets it. Format in docs/errors.md.
-    let prose = "this request could use a large part of your balance; send the same request again with x-graphrt-confirm set to the confirm_token to go ahead";
+    let amounts = crate::confirm::Amounts::new(r.held_micro, balance);
+    let prose = amounts.prose();
     let message = match &token {
-        Some(t) => crate::confirm::message_with_token(prose, t),
-        None => prose.to_owned(),
+        Some(t) => crate::confirm::message_with_token(&prose, t),
+        None => prose,
     };
     let mut err = ApiError::new(
         StatusCode::PAYMENT_REQUIRED,
@@ -2766,7 +2767,12 @@ fn needs_confirmation(
     )
     .with_extra("estimate_micro", json!(r.held_micro))
     .with_extra("balance_micro", json!(balance))
-    .with_extra("threshold_pct", json!(limits.confirm_threshold_pct));
+    .with_extra("threshold_pct", json!(limits.confirm_threshold_pct))
+    // Whole credits and rupiah for a person (1 credit = Rp 1). Optional for old clients.
+    .with_extra("estimate_credits_max", json!(amounts.estimate_credits_max))
+    .with_extra("estimate_idr_max", json!(amounts.estimate_credits_max))
+    .with_extra("balance_credits", json!(amounts.balance_credits))
+    .with_extra("balance_idr", json!(amounts.balance_credits));
     if let Some(token) = token {
         err = err.with_extra("confirm_token", json!(token)).with_extra(
             "confirm_expires_in_secs",
