@@ -255,6 +255,11 @@ unchanged list is a cheap 304. The list lives in memory only.
   A refused, out of credit or wrongly set up key is paused for 5 minutes, a rate limited one for
   `ROUTER_BREAKER_OPEN_SECS` (20), or longer when `Retry-After` asks for it (at most 5 minutes).
   When the pause is over one call probes the key; a success puts it back.
+  A paused key is only probed when no key of the provider is free, so a key that was paused
+  because of its settings is not tried again while another key works. When a new list from billing
+  changes a key's value, endpoint or Anthropic workspace (an edit in HQ), that key starts closed
+  again (log `platform key changed, its breaker starts closed again`, with the names of the
+  changed fields, never their values). A new weight or label keeps the breaker as it is.
 - **The environment key as the last try.** When every platform key of a provider failed for this
   request or is paused, and the router has the provider's environment key (`ANTHROPIC_API_KEY`,
   ... from Parameter Store), that key is tried once, at once, before the next provider of the
