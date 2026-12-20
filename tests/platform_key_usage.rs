@@ -34,6 +34,12 @@ struct Rig {
 }
 
 async fn rig() -> Rig {
+    rig_with(true).await
+}
+
+/// `alpha_env`: whether the router has alpha's environment key, the last try after its platform
+/// keys.
+async fn rig_with(alpha_env: bool) -> Rig {
     let billing = FakeBilling::start().await;
     billing.set_balance("user", "alice", 100_000_000);
     let mut settings = BillingSettings::new(&billing.url, SERVICE_TOKEN);
@@ -41,7 +47,10 @@ async fn rig() -> Rig {
     settings.timeout = Duration::from_secs(2);
     let meter = BillingMeter::new(settings).expect("client builds");
 
-    let alpha = MockProvider::with_identity("alpha", "alpha-");
+    let mut alpha = MockProvider::with_identity("alpha", "alpha-");
+    if !alpha_env {
+        alpha = alpha.without_env_key();
+    }
     let beta = MockProvider::with_identity("beta", "beta-");
     let registry = Registry::new()
         .with(Arc::new(alpha.clone()))
@@ -202,7 +211,7 @@ async fn a_stream_commits_the_key_that_answered() {
 
 #[tokio::test]
 async fn after_a_fallback_the_backup_providers_key_is_committed() {
-    let r = rig().await;
+    let r = rig_with(false).await;
     install(&r.ring, vec![key(A1, "alpha", 1), key(B1, "beta", 1)]);
     r.alpha.fail_key(&value_of(A1), Some(MockFailure::Billing));
     let res = routed(&r, false).await;
@@ -216,8 +225,9 @@ async fn after_a_fallback_the_backup_providers_key_is_committed() {
 
 #[tokio::test]
 async fn a_backup_on_its_environment_key_commits_no_key() {
-    let r = rig().await;
-    // Only alpha has platform keys; its key is out, beta answers with its environment key.
+    let r = rig_with(false).await;
+    // Only alpha has platform keys and no environment key; its key is out, beta answers with its
+    // environment key.
     install(&r.ring, vec![key(A1, "alpha", 1)]);
     r.alpha.fail_key(&value_of(A1), Some(MockFailure::Auth));
     let res = routed(&r, false).await;
@@ -279,4 +289,23 @@ async fn an_id_in_another_form_is_sent_in_the_usual_one() {
     routed(&r, false).await;
     let calls = commits(&r.billing, 1).await;
     assert_eq!(calls[0].body["platform_key_id"], A2, "{}", calls[0].body);
+}
+
+#[tokio::test]
+async fn the_providers_environment_key_after_its_platform_keys_commits_no_key() {
+    let r = rig().await;
+    install(&r.ring, vec![key(A1, "alpha", 1)]);
+    r.alpha.fail_key(&value_of(A1), Some(MockFailure::Auth));
+    let res = routed(&r, false).await;
+    assert_eq!(
+        res.json()["model"],
+        "alpha-lite",
+        "alpha's environment key answered"
+    );
+    assert_eq!(r.alpha.keys(), [Some(value_of(A1)), None]);
+    assert_eq!(r.beta.calls(), 0);
+    let calls = commits(&r.billing, 1).await;
+    let body = &calls[0].body;
+    assert!(body.get("served_by").is_none(), "{body}");
+    assert!(body.get("platform_key_id").is_none(), "{body}");
 }

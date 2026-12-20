@@ -242,9 +242,10 @@ unchanged list is a cheap 304. The list lives in memory only.
 - **Pick.** Each try takes one key at random by weight, among the keys of the provider that are
   not paused. A key with weight 300 gets three times the calls of one with weight 100.
 - **A breaker per key.** A key the provider refuses (401/403), rate limits (429), says is out of
-  credit, or says is set up wrong is paused at once and the same request goes to another key of the same provider, without
-  a wait and without the usual retry. Only when no key of the provider is left does the request
-  go to the next provider of its list. A key failing does not count against the provider's
+  credit, or says is set up wrong is paused at once and the same request goes to another key of
+  the same provider, without a wait and without the usual retry. When no key of the provider is
+  left, the provider's environment key is the last try (see below), and only then does the
+  request go to the next provider of its list. A key failing does not count against the provider's
   breaker; a timeout, a 5xx or an unreadable answer still does, whichever key it came with.
   "Set up wrong" is an Anthropic 400, 403 or 404 that speaks of the workspace (an
   `anthropic-workspace-id` the key does not belong to, or one that does not exist): reason
@@ -254,8 +255,17 @@ unchanged list is a cheap 304. The list lives in memory only.
   A refused, out of credit or wrongly set up key is paused for 5 minutes, a rate limited one for
   `ROUTER_BREAKER_OPEN_SECS` (20), or longer when `Retry-After` asks for it (at most 5 minutes).
   When the pause is over one call probes the key; a success puts it back.
-- **Every key paused:** the provider is skipped like an open breaker (`passed_over:
-  circuit_open`, detail `keys_paused`); a request that names its model gets `503
+- **The environment key as the last try.** When every platform key of a provider failed for this
+  request or is paused, and the router has the provider's environment key (`ANTHROPIC_API_KEY`,
+  ... from Parameter Store), that key is tried once, at once, before the next provider of the
+  list. It is never used while a platform key of the provider is healthy. The switch is logged
+  once per request and provider (`no platform key of the provider can serve, its environment key
+  is used`, with `provider`, `source: "env"` and `reason`: `keys_failed` or `keys_paused`), never
+  a key's value. A call with the environment key commits no `platform_key_id`. If it fails too it
+  is handled like any call of the provider (its breaker counts it, a refusal of the request goes
+  back to the caller), and the next provider gets its turn.
+- **Every key paused and no environment key:** the provider is skipped like an open breaker
+  (`passed_over: circuit_open`, detail `keys_paused`); a request that names its model gets `503
   provider_unavailable`.
 - Anthropic counts rate limits per organization (and per workspace when one has its own), not per
   key: keys of the same organization share one limit, so more keys there are a spare when a key is

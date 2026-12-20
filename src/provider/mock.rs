@@ -112,6 +112,8 @@ struct Inner {
     key_failures: Mutex<HashMap<String, MockFailure>>,
     /// The key of every call, in order (`None`: the provider's own).
     keys: Mutex<Vec<Option<String>>>,
+    /// The router has no key of its own for this mock (no environment key).
+    no_env_key: AtomicBool,
 }
 
 impl Default for MockProvider {
@@ -140,6 +142,7 @@ impl MockProvider {
                 down: Mutex::new(None),
                 key_failures: Mutex::new(HashMap::new()),
                 keys: Mutex::new(Vec::new()),
+                no_env_key: AtomicBool::new(false),
             }),
         }
     }
@@ -226,6 +229,13 @@ impl MockProvider {
         })
     }
 
+    /// Act as a provider the router has no environment key for: `configured()` is false, and a
+    /// call without a key (platform or the caller's) fails with `NotConfigured`.
+    pub fn without_env_key(self) -> Self {
+        self.inner.no_env_key.store(true, Ordering::SeqCst);
+        self
+    }
+
     /// Count the call and remember its key. A key set to fail says how.
     fn record(&self, creds: &Credentials) -> Option<MockFailure> {
         self.inner.calls.fetch_add(1, Ordering::SeqCst);
@@ -235,7 +245,13 @@ impl MockProvider {
         if let Ok(mut keys) = self.inner.keys.lock() {
             keys.push(creds.api_key.clone());
         }
-        let key = creds.api_key.as_deref()?;
+        let Some(key) = creds.api_key.as_deref() else {
+            return self
+                .inner
+                .no_env_key
+                .load(Ordering::SeqCst)
+                .then_some(MockFailure::NotConfigured);
+        };
         self.inner
             .key_failures
             .lock()
@@ -271,6 +287,10 @@ impl Provider for MockProvider {
 
     fn supports(&self, model: &str) -> bool {
         model.starts_with(self.prefix)
+    }
+
+    fn configured(&self) -> bool {
+        !self.inner.no_env_key.load(Ordering::SeqCst)
     }
 
     /// Every mock model reads pictures, except one whose name has `novision` and one whose name

@@ -639,6 +639,10 @@ impl Provider for AnthropicProvider {
         model.starts_with("claude-")
     }
 
+    fn configured(&self) -> bool {
+        self.api_key.is_some()
+    }
+
     fn images(&self, model: &str) -> ImageSupport {
         // Every Claude 3 and later model reads pictures; Claude 1, 2 and Instant do not.
         let old = ["claude-1", "claude-2", "claude-instant"];

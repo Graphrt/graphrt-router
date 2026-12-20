@@ -1,4 +1,4 @@
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
 //! The value of a platform key never reaches the log: not when the list is read, not when a key
 //! is paused, not on the request line, which names the key by its id. Own test binary on purpose:
 //! the capturing subscriber is thread local.
@@ -94,7 +94,30 @@ async fn a_key_value_never_reaches_the_log() {
         assert_eq!(res.status, 200, "{}", res.body);
     }
 
+    // Now the other key is refused too: the environment key answers, and the log says so.
+    alpha.fail_key(SECRET_B, Some(MockFailure::Auth));
+    let res = send(
+        &router,
+        post(
+            &chat_request(json!({"model": "alpha-lite"})),
+            &[("x-graphrt-user", "alice")],
+        ),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.body);
+    assert_eq!(alpha.last_key(), None, "the environment key");
+
     let log = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    let env_line = log
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|l| {
+            l["fields"]["message"]
+                == "no platform key of the provider can serve, its environment key is used"
+        })
+        .unwrap_or_else(|| panic!("the switch to the environment key is logged: {log}"));
+    assert_eq!(env_line["fields"]["source"], "env");
+    assert_eq!(env_line["fields"]["provider"], "alpha");
     assert!(log.contains("platform keys in use"), "{log}");
     assert!(
         log.contains("\"key_id\":\"kc\""),

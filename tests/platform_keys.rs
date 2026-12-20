@@ -142,7 +142,16 @@ struct Rig {
 }
 
 fn rig() -> Rig {
-    let alpha = MockProvider::with_identity("alpha", "alpha-");
+    rig_with(true)
+}
+
+/// `alpha_env`: whether the router has alpha's environment key, the last try after its platform
+/// keys.
+fn rig_with(alpha_env: bool) -> Rig {
+    let mut alpha = MockProvider::with_identity("alpha", "alpha-");
+    if !alpha_env {
+        alpha = alpha.without_env_key();
+    }
     let beta = MockProvider::with_identity("beta", "beta-");
     let registry = Registry::new()
         .with(Arc::new(alpha.clone()))
@@ -334,8 +343,8 @@ async fn a_refused_key_gives_way_to_another_key_of_the_same_provider_before_the_
 }
 
 #[tokio::test]
-async fn when_every_key_of_a_provider_is_out_the_next_provider_answers() {
-    let r = rig();
+async fn without_an_environment_key_the_next_provider_answers_when_every_key_is_out() {
+    let r = rig_with(false);
     let billing = FakeKeys::start(Mode::Keys(
         "rev1".into(),
         vec![key("a1", "alpha", 1), key("a2", "alpha", 1)],
@@ -478,4 +487,84 @@ async fn the_callers_own_key_never_takes_a_platform_key() {
     .await;
     assert_eq!(res.status, 200, "{}", res.body);
     assert_eq!(used(&r.alpha), [Some("sk-callers-own".to_owned())]);
+}
+
+#[tokio::test]
+async fn when_every_key_is_out_the_providers_environment_key_answers_before_the_backup() {
+    let r = rig();
+    let billing = FakeKeys::start(Mode::Keys(
+        "rev1".into(),
+        vec![key("a1", "alpha", 1), key("a2", "alpha", 1)],
+    ))
+    .await;
+    platform_keys::refresh(&r.ring, &billing.client()).await;
+    r.alpha.fail_key(&value_of("a1"), Some(MockFailure::Auth));
+    r.alpha
+        .fail_key(&value_of("a2"), Some(MockFailure::KeyConfig));
+    let res = routed(&r).await;
+    assert_eq!(res.status, 200, "{}", res.body);
+    assert_eq!(
+        res.json()["model"],
+        "alpha-lite",
+        "alpha answered, with its own key"
+    );
+    let keys = used(&r.alpha);
+    assert_eq!(
+        keys.len(),
+        3,
+        "each key once, then the environment key: {keys:?}"
+    );
+    assert_eq!(keys[2], None);
+    assert_eq!(r.beta.calls(), 0, "the backup provider was not needed");
+
+    // Both keys paused: the next request goes to the environment key at once.
+    let res = named(&r).await;
+    assert_eq!(res.status, 200, "{}", res.body);
+    assert_eq!(used(&r.alpha)[3..], [None]);
+    let (alpha, _) = admin_provider(&r, "alpha").await;
+    assert_eq!(alpha["state"], "closed");
+    let reasons: Vec<&str> = alpha["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| k["last_reason"].as_str().unwrap())
+        .collect();
+    assert_eq!(reasons, ["auth", "key_config"]);
+}
+
+#[tokio::test]
+async fn the_environment_key_is_not_used_while_a_platform_key_is_healthy() {
+    let r = rig();
+    let billing = FakeKeys::start(Mode::Keys(
+        "rev1".into(),
+        vec![key("a1", "alpha", 1), key("a2", "alpha", 1)],
+    ))
+    .await;
+    platform_keys::refresh(&r.ring, &billing.client()).await;
+    r.alpha
+        .fail_key(&value_of("a1"), Some(MockFailure::RateLimited));
+    for _ in 0..10 {
+        let res = named(&r).await;
+        assert_eq!(res.status, 200, "{}", res.body);
+    }
+    let keys = used(&r.alpha);
+    assert!(
+        keys.iter().all(Option::is_some),
+        "never the environment key: {keys:?}"
+    );
+    assert!(keys.contains(&Some(value_of("a2"))));
+}
+
+#[tokio::test]
+async fn an_environment_key_that_fails_too_leaves_it_to_the_backup() {
+    let r = rig();
+    let billing = FakeKeys::start(Mode::Keys("rev1".into(), vec![key("a1", "alpha", 1)])).await;
+    platform_keys::refresh(&r.ring, &billing.client()).await;
+    r.alpha
+        .fail_key(&value_of("a1"), Some(MockFailure::Billing));
+    r.alpha.set_down(Some(MockFailure::Billing));
+    let res = routed(&r).await;
+    assert_eq!(res.status, 200, "{}", res.body);
+    assert_eq!(res.json()["model"], "beta-lite");
+    assert_eq!(used(&r.alpha), [Some(value_of("a1")), None]);
 }
