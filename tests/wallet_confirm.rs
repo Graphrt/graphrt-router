@@ -1109,3 +1109,71 @@ async fn an_account_token_is_never_taken_for_a_service_token_and_the_reverse_nee
     .await;
     assert_eq!(nobody.status, StatusCode::UNAUTHORIZED);
 }
+
+// ------------------------------------------------------------- the numbers of the confirmation
+
+#[tokio::test]
+async fn the_confirmation_says_the_estimate_and_the_balance_in_credits_and_rupiah() {
+    // Hold 60 credits, 40 left after it: the balance was 100 credits.
+    let meter = TestMeter::with(60_000_000, 40_000_000);
+    let rig = rig_with(meter, FakeBilling::unstarted(), &[]);
+    let r = send(&rig.router, chat(TOKEN, &team("alice"), &big())).await;
+    assert_eq!(r.status, StatusCode::PAYMENT_REQUIRED, "{}", r.body);
+    let e = &r.json()["error"];
+    assert_eq!(e["code"], "confirm_required");
+    assert_eq!(e["estimate_credits_max"], 60);
+    assert_eq!(e["estimate_idr_max"], 60);
+    assert_eq!(e["balance_credits"], 100);
+    assert_eq!(e["balance_idr"], 100);
+    // There is no lower figure: the router does not know prices.
+    assert!(e.get("estimate_credits_min").is_none());
+    let message = e["message"].as_str().unwrap();
+    assert!(
+        message.contains("up to 60 credits (about Rp 60)"),
+        "{message}"
+    );
+    assert!(message.contains("balance of 100 credits"), "{message}");
+    // The token is still the end of the message.
+    let token = e["confirm_token"].as_str().unwrap();
+    assert_eq!(token_in_message(message), Some(token));
+}
+
+#[tokio::test]
+async fn the_old_fields_and_the_prefix_of_the_confirmation_stay() {
+    let meter = TestMeter::with(60_000_000, 40_000_000);
+    let rig = rig_with(meter, FakeBilling::unstarted(), &[]);
+    let r = send(&rig.router, chat(TOKEN, &team("alice"), &big())).await;
+    let e = &r.json()["error"];
+    assert_eq!(e["estimate_micro"], 60_000_000);
+    assert_eq!(e["balance_micro"], 100_000_000);
+    assert_eq!(e["threshold_pct"], 25);
+    assert_eq!(e["type"], "billing_error");
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("confirm_required: ")
+    );
+}
+
+#[tokio::test]
+async fn the_numbers_are_the_callers_own_wallet_and_hold_only() {
+    // Two teams, two different wallets: each only ever sees its own numbers.
+    for (held, after, est, bal) in [
+        (60_000_000, 40_000_000, 60, 100),
+        (9_000_000, 11_000_000, 9, 20),
+    ] {
+        let rig = rig_with(TestMeter::with(held, after), FakeBilling::unstarted(), &[]);
+        let r = send(&rig.router, chat(TOKEN, &team("alice"), &big())).await;
+        let e = &r.json()["error"];
+        assert_eq!(e["estimate_credits_max"], est);
+        assert_eq!(e["balance_credits"], bal);
+        let text = r.body.to_string();
+        let other = if est == 60 {
+            "balance of 20 credits"
+        } else {
+            "balance of 100 credits"
+        };
+        assert!(!text.contains(other), "{text}");
+    }
+}

@@ -77,6 +77,60 @@ pub fn token_in_message(message: &str) -> Option<&str> {
     (!token.is_empty() && !token.contains(char::is_whitespace)).then_some(token)
 }
 
+const MICRO_PER_CREDIT: i64 = 1_000_000;
+
+/// The numbers a `confirm_required` shows a person, in whole credits. One credit is one rupiah
+/// (a top up of Rp N brings N credits), so the rupiah fields repeat the credit ones.
+///
+/// Only the caller's own wallet and own hold go in: nothing here comes from another wallet.
+/// The router does not know prices (billing turns tokens into the hold), so there is only an
+/// upper figure: the hold is the worst case of the request (input plus the whole `max_tokens`),
+/// and a call usually costs less. There is no lower figure until billing sends one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Amounts {
+    /// The hold, rounded up: what the request could use at most.
+    pub estimate_credits_max: i64,
+    /// The balance the request started with, rounded down.
+    pub balance_credits: i64,
+}
+
+impl Amounts {
+    pub fn new(held_micro: i64, balance_micro: i64) -> Self {
+        let held = held_micro.max(0);
+        Self {
+            estimate_credits_max: held / MICRO_PER_CREDIT + i64::from(held % MICRO_PER_CREDIT > 0),
+            balance_credits: balance_micro.max(0) / MICRO_PER_CREDIT,
+        }
+    }
+
+    /// The sentence of the 402 (without the token): says the numbers, in credits and rupiah.
+    pub fn prose(&self) -> String {
+        let (est, bal) = (
+            with_thousands(self.estimate_credits_max),
+            with_thousands(self.balance_credits),
+        );
+        format!(
+            "this request could use up to {est} credits (about Rp {est}) of your balance of {bal} credits (Rp {bal}), a large part of your balance; the call usually costs less; send the same request again with x-graphrt-confirm set to the confirm_token to go ahead"
+        )
+    }
+}
+
+/// `1234567` as `1,234,567`.
+fn with_thousands(n: i64) -> String {
+    let digits = n.to_string();
+    let (sign, digits) = digits
+        .strip_prefix('-')
+        .map_or(("", digits.as_str()), |d| ("-", d));
+    let mut out = String::from(sign);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Why a confirmation was not accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rejected {
@@ -450,6 +504,40 @@ pub fn fingerprint(req: &NormalizedRequest) -> String {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
+    #[test]
+    fn amounts_round_the_estimate_up_and_the_balance_down() {
+        let a = Amounts::new(1_000_001, 2_999_999);
+        assert_eq!(a.estimate_credits_max, 2);
+        assert_eq!(a.balance_credits, 2);
+        let a = Amounts::new(25_000_000_000, 80_000_000_000);
+        assert_eq!(
+            (a.estimate_credits_max, a.balance_credits),
+            (25_000, 80_000)
+        );
+        // A negative or zero figure never shows as a negative number.
+        let a = Amounts::new(-5, -5);
+        assert_eq!((a.estimate_credits_max, a.balance_credits), (0, 0));
+        // The largest number does not overflow.
+        let a = Amounts::new(i64::MAX, i64::MAX);
+        assert!(a.estimate_credits_max > 0);
+    }
+
+    #[test]
+    fn the_prose_has_the_numbers_with_thousands_and_keeps_the_token_contract() {
+        let a = Amounts::new(12_000_000_000, 1_234_567_000_000);
+        let prose = a.prose();
+        assert!(
+            prose.contains("up to 12,000 credits (about Rp 12,000)"),
+            "{prose}"
+        );
+        assert!(prose.contains("balance of 1,234,567 credits"), "{prose}");
+        let m = message_with_token(&prose, "gcf1.a.b");
+        assert_eq!(token_in_message(&m), Some("gcf1.a.b"));
+        assert_eq!(with_thousands(0), "0");
+        assert_eq!(with_thousands(999), "999");
+        assert_eq!(with_thousands(1_000), "1,000");
+    }
+
     use super::*;
     use crate::meter::OwnerKind;
 
