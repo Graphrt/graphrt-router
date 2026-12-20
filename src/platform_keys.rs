@@ -81,6 +81,22 @@ impl PlatformKey {
         }
     }
 
+    /// The names of the fields that make this key call differently from `before`: its value, its
+    /// endpoint or its Anthropic workspace. Only names, never a value, so the list can be logged.
+    fn changed_since(&self, before: &PlatformKey) -> Vec<&'static str> {
+        let mut changed = Vec::new();
+        if self.api_key != before.api_key {
+            changed.push("api_key");
+        }
+        if self.endpoint != before.endpoint {
+            changed.push("endpoint");
+        }
+        if self.workspace_id != before.workspace_id {
+            changed.push("workspace_id");
+        }
+        changed
+    }
+
     /// The last four characters of the value, as billing shows them to HQ.
     #[must_use]
     pub fn last4(&self) -> String {
@@ -447,7 +463,32 @@ impl KeyRing {
     /// keys that stay keep their state.
     pub fn install(&self, set: KeySet) {
         let ids: HashSet<&str> = set.keys.iter().map(|k| k.id.as_str()).collect();
-        self.health().retain(|id, _| ids.contains(id.as_str()));
+        let before = self.current();
+        {
+            let mut health = self.health();
+            health.retain(|id, _| ids.contains(id.as_str()));
+            // A key whose value, endpoint or workspace was edited is another way of calling: its
+            // pause was earned by the old settings, so it starts closed again. A key that did not
+            // change keeps its breaker.
+            if let Some(before) = before.as_deref() {
+                for key in &set.keys {
+                    let Some(old) = before.keys.iter().find(|k| k.id == key.id) else {
+                        continue;
+                    };
+                    let changed = key.changed_since(old);
+                    if !changed.is_empty() && health.remove(&key.id).is_some() {
+                        tracing::info!(
+                            target: "graphrt_router::platform_keys",
+                            provider = %key.provider,
+                            key_id = %key.id,
+                            label = %key.label,
+                            changed = %changed.join(","),
+                            "platform key changed, its breaker starts closed again"
+                        );
+                    }
+                }
+            }
+        }
         let mut per_provider: Vec<String> = Vec::new();
         for provider in set.providers() {
             per_provider.push(format!("{provider}:{}", set.of(provider).count()));
@@ -1044,6 +1085,100 @@ mod tests {
         assert_eq!(statuses[1].id, "c");
         assert_eq!(statuses[1].state, "closed");
         assert!(!ring.health().contains_key("a"));
+    }
+
+    fn install(ring: &KeyRing, revision: &str, keys: Vec<Value>) {
+        ring.install(KeySet::from_json(&json!({"revision": revision, "keys": keys})).unwrap());
+    }
+
+    fn with_workspace(mut key: Value, workspace: &str) -> Value {
+        key["workspace_id"] = json!(workspace);
+        key
+    }
+
+    fn state_of(ring: &KeyRing, id: &str) -> String {
+        ring.statuses("anthropic")
+            .into_iter()
+            .find(|s| s.id == id)
+            .map(|s| s.state.to_owned())
+            .unwrap()
+    }
+
+    #[test]
+    fn an_edited_workspace_closes_the_breaker_of_that_key_only() {
+        let ring = ring(vec![
+            with_workspace(key("a", "anthropic", 1), "wrkspc_01"),
+            key("b", "anthropic", 1),
+        ]);
+        for id in ["a", "b"] {
+            let other = if id == "a" { "b" } else { "a" };
+            let KeyPick::Key(lease) = ring.pick_with("anthropic", &[other.to_owned()], 0) else {
+                panic!("a key");
+            };
+            lease.failure(&ProviderError::Auth);
+        }
+        assert_eq!(state_of(&ring, "a"), "open");
+        assert_eq!(state_of(&ring, "b"), "open");
+
+        install(
+            &ring,
+            "r2",
+            vec![
+                with_workspace(key("a", "anthropic", 1), "wrkspc_02"),
+                key("b", "anthropic", 1),
+            ],
+        );
+        assert_eq!(state_of(&ring, "a"), "closed");
+        assert_eq!(state_of(&ring, "b"), "open");
+        assert_eq!(picked(&ring, "anthropic", &[], 0).as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn a_half_open_key_with_a_new_workspace_or_value_is_closed_again() {
+        let ring = ring(vec![
+            with_workspace(key("a", "anthropic", 1), "wrkspc_01"),
+            key("b", "anthropic", 1),
+            key("c", "anthropic", 1),
+        ]);
+        for id in ["a", "b", "c"] {
+            ring.health().insert(
+                id.to_owned(),
+                KeyHealth {
+                    phase: Phase::HalfOpen { probing: false },
+                    failures_total: 1,
+                    ..KeyHealth::default()
+                },
+            );
+        }
+        let mut new_value = key("b", "anthropic", 1);
+        new_value["api_key"] = json!("sk-another-test-value-of-b");
+        install(
+            &ring,
+            "r2",
+            vec![
+                key("a", "anthropic", 1),
+                new_value,
+                key("c", "anthropic", 1),
+            ],
+        );
+        let statuses = ring.statuses("anthropic");
+        let a = statuses.iter().find(|s| s.id == "a").unwrap();
+        assert_eq!((a.state, a.failures_total), ("closed", 0));
+        assert_eq!(state_of(&ring, "b"), "closed");
+        assert_eq!(state_of(&ring, "c"), "half_open");
+    }
+
+    #[test]
+    fn a_new_weight_or_label_keeps_the_breaker() {
+        let ring = ring(vec![key("a", "anthropic", 1), key("b", "anthropic", 1)]);
+        let KeyPick::Key(lease) = ring.pick_with("anthropic", &["b".to_owned()], 0) else {
+            panic!("a key");
+        };
+        lease.failure(&ProviderError::Auth);
+        let mut relabelled = key("a", "anthropic", 50);
+        relabelled["label"] = json!("renamed");
+        install(&ring, "r2", vec![relabelled, key("b", "anthropic", 1)]);
+        assert_eq!(state_of(&ring, "a"), "open");
     }
 
     #[test]
