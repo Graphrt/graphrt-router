@@ -540,6 +540,9 @@ async fn error_from_response(res: reqwest::Response) -> ProviderError {
     if is_out_of_credit(status, &message) {
         return ProviderError::Unavailable("billing");
     }
+    if is_key_setup_error(status, &message) {
+        return ProviderError::Unavailable("key_config");
+    }
     match status {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => ProviderError::Auth,
         StatusCode::TOO_MANY_REQUESTS => ProviderError::RateLimited {
@@ -551,6 +554,16 @@ async fn error_from_response(res: reqwest::Response) -> ProviderError {
             message,
         },
     }
+}
+
+/// Whether Anthropic refused the call because of how the key is set up rather than what the
+/// request asks: a wrong or unknown `anthropic-workspace-id`, or a key that does not belong to
+/// that workspace (a 400, 403 or 404 that speaks of the workspace). That is the key's fault, not
+/// the caller's: another key, or the next provider, can answer the same request. A request the
+/// caller got wrong (a bad field, too many tokens) never names the workspace, so it stays a
+/// rejection that goes back to the caller.
+fn is_key_setup_error(status: StatusCode, message: &str) -> bool {
+    matches!(status.as_u16(), 400 | 403 | 404) && message.to_ascii_lowercase().contains("workspace")
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -624,6 +637,10 @@ impl Provider for AnthropicProvider {
 
     fn supports(&self, model: &str) -> bool {
         model.starts_with("claude-")
+    }
+
+    fn configured(&self) -> bool {
+        self.api_key.is_some()
     }
 
     fn images(&self, model: &str) -> ImageSupport {
@@ -925,10 +942,40 @@ fn translate(
 mod tests {
     use serde_json::json;
 
-    use super::{ProviderError, StreamEvent, ToolIndexer, translate};
+    use super::{ProviderError, StreamEvent, ToolIndexer, is_key_setup_error, translate};
 
     fn events(kind: &str, data: &serde_json::Value) -> Result<Vec<StreamEvent>, ProviderError> {
         translate(Some(kind), &data.to_string(), &mut ToolIndexer::default())
+    }
+
+    #[test]
+    fn a_workspace_the_key_does_not_fit_is_the_keys_fault_not_the_callers() {
+        use reqwest::StatusCode;
+        for (status, message) in [
+            (400, "Workspace wrkspc_01 not found"),
+            (
+                400,
+                "The API key does not belong to the workspace given in anthropic-workspace-id",
+            ),
+            (403, "This key has no access to the workspace"),
+            (404, "workspace not found"),
+        ] {
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
+            assert!(is_key_setup_error(status, message), "{status} {message}");
+        }
+        for (status, message) in [
+            (
+                400,
+                "max_tokens: 900000 > 64000, which is the maximum allowed for this model",
+            ),
+            (400, "messages.0.content: Input should be a valid list"),
+            (400, "prompt is too long: 250000 tokens > 200000 maximum"),
+            (429, "workspace rate limit exceeded"),
+            (500, "workspace service error"),
+        ] {
+            let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
+            assert!(!is_key_setup_error(status, message), "{status} {message}");
+        }
     }
 
     #[test]

@@ -153,7 +153,7 @@ itself.
 - `key_source`: where that key comes from now: `billing` (platform keys), `env` (the environment
   variable, or none) or `cloud` (Gemini on Vertex AI: billing's Gemini keys are not used).
 - `keys`: the platform keys of the provider, empty unless `key_source` is `billing`. `state` is
-  the key's own breaker (same words as above), `last_reason` why it was last paused (`auth`,
+  the key's own breaker (same words as above), `last_reason` why it was last paused (`auth`, `key_config`,
   `rate_limited`, `billing`). `last4` is the last four characters of the value, as HQ shows them;
   the value itself is never here.
 

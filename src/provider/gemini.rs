@@ -816,6 +816,10 @@ impl Provider for GeminiProvider {
         model.starts_with("gemini-")
     }
 
+    fn configured(&self) -> bool {
+        self.vertex.is_some() || self.api_key.is_some()
+    }
+
     fn images(&self, model: &str) -> ImageSupport {
         // Inline pictures only: the Gemini API documents public https addresses, but they fail
         // in practice for some models (403, 429), and the router does not download pictures.

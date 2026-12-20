@@ -23,8 +23,10 @@
 //! A provider with platform keys from billing (`platform_keys.rs`) gets one of them for each try,
 //! picked by weight. A key that is refused, rate limited or out of credit is paused by its own
 //! breaker and the next key of the same provider is tried at once, without counting against the
-//! provider's breaker. Only when no key of the provider is left does the request go to the next
-//! provider of the list. A call with the caller's own key never takes a platform key.
+//! provider's breaker. When no key of the provider is left (every one failed for this request or
+//! is paused) the provider's environment key is tried, when the router has one, and only then does
+//! the request go to the next provider of the list. A call with the caller's own key never takes
+//! a platform key.
 
 use std::borrow::Cow;
 use std::future::Future;
@@ -213,6 +215,8 @@ fn retryable(err: &ProviderError) -> bool {
         ProviderError::Unavailable(d) if d.ends_with("timeout") => false,
         // An account that is out of credit is still out of credit 150 ms later.
         ProviderError::Unavailable("billing") => false,
+        // Nor is a key that is set up wrong set up right 150 ms later.
+        ProviderError::Unavailable("key_config") => false,
         ProviderError::Unavailable(_) => true,
         // A long Retry-After is the provider asking for time we do not have.
         ProviderError::RateLimited { retry_after_secs } => retry_after_secs.is_none_or(|s| s <= 1),
@@ -334,6 +338,10 @@ where
         let ring = keys.filter(|_| cand.creds.is_none());
         // Platform keys of this provider that failed for this request.
         let mut failed_keys: Vec<String> = Vec::new();
+        // Every platform key of the provider failed or is paused, and the router has the
+        // provider's environment key: that one is the last try before the next provider.
+        let has_env_key = cand.provider.configured();
+        let mut on_env = false;
         let mut retried = false;
         loop {
             let permit = match breaker.as_ref().map(CircuitBreaker::try_acquire) {
@@ -356,41 +364,48 @@ where
                 Some(Ok(p)) => Some(p),
                 None => None,
             };
-            let lease: Option<KeyLease<'_>> =
-                match ring.map(|r| r.pick(cand.provider.id(), &failed_keys)) {
-                    None | Some(KeyPick::Env) => None,
-                    Some(KeyPick::Key(lease)) => Some(lease),
-                    Some(KeyPick::Exhausted { retry_after }) => {
-                        // Every key of the provider is paused: no call, like an open breaker.
-                        drop(permit);
-                        passed_over.push("circuit_open");
-                        skipped.push(Skipped {
-                            model: cand.model.clone(),
-                            provider: cand.provider.id(),
-                            reason: "circuit_open",
-                            detail: "keys_paused",
-                        });
-                        let err = ProviderError::CircuitOpen {
-                            retry_after_secs: retry_after.as_secs().max(1),
-                        };
-                        if worst.as_ref().is_none_or(|w| rank(&err) > rank(w)) {
-                            worst = Some(err);
-                        }
-                        break;
+            let pick = ring
+                .filter(|_| !on_env)
+                .map(|r| r.pick(cand.provider.id(), &failed_keys));
+            let lease: Option<KeyLease<'_>> = match pick {
+                None | Some(KeyPick::Env) => None,
+                Some(KeyPick::Key(lease)) => Some(lease),
+                Some(KeyPick::Exhausted { .. }) if has_env_key => {
+                    on_env = true;
+                    note_env_key(cand.provider.id(), "keys_paused");
+                    None
+                }
+                Some(KeyPick::Exhausted { retry_after }) => {
+                    // Every key of the provider is paused: no call, like an open breaker.
+                    drop(permit);
+                    passed_over.push("circuit_open");
+                    skipped.push(Skipped {
+                        model: cand.model.clone(),
+                        provider: cand.provider.id(),
+                        reason: "circuit_open",
+                        detail: "keys_paused",
+                    });
+                    let err = ProviderError::CircuitOpen {
+                        retry_after_secs: retry_after.as_secs().max(1),
+                    };
+                    if worst.as_ref().is_none_or(|w| rank(&err) > rank(w)) {
+                        worst = Some(err);
                     }
-                };
+                    break;
+                }
+            };
             let key_creds = lease.as_ref().map(KeyLease::credentials);
+            // For the log of a failed call: the key's id, never its value.
+            let key_id = lease.as_ref().map(|l| l.key().id.clone());
             let started = std::time::Instant::now();
             match attempt(index, key_creds).await {
                 Ok(value) => {
                     if let Some(p) = permit {
                         p.success();
                     }
-                    let key_id = lease.map(|l| {
-                        let id = l.key().id.clone();
+                    if let Some(l) = lease {
                         l.success();
-                        id
-                    });
+                    }
                     return Ok((
                         value,
                         Served {
@@ -430,6 +445,16 @@ where
                     if key_failed
                         && ring.is_some_and(|r| r.has_another(cand.provider.id(), &failed_keys))
                     {
+                        if worst.as_ref().is_none_or(|w| rank(&err) > rank(w)) {
+                            worst = Some(err);
+                        }
+                        continue;
+                    }
+                    // No key of the provider is left: its environment key, at once, before the
+                    // next provider.
+                    if key_failed && has_env_key && !on_env {
+                        on_env = true;
+                        note_env_key(cand.provider.id(), "keys_failed");
                         if worst.as_ref().is_none_or(|w| rank(&err) > rank(w)) {
                             worst = Some(err);
                         }
@@ -477,6 +502,7 @@ where
                         first_token_timeout_secs = first_token_budget(settings.first_token_timeout, input_tokens).as_secs(),
                         attempt_timeout_secs = settings.attempt_timeout.as_secs(),
                         status = status_of(&err),
+                        platform_key_id = key_id.as_deref(),
                         "provider did not answer"
                     );
                     // Kept now, so that if the retry is turned away by the breaker the client
@@ -502,6 +528,18 @@ where
         }
     }
     Err(worst.unwrap_or(ProviderError::NotConfigured))
+}
+
+/// Said once per request and provider when the platform keys are out and the environment key
+/// takes over. The provider and why; never a key's value.
+fn note_env_key(provider: &'static str, why: &'static str) {
+    tracing::warn!(
+        target: "graphrt_router::platform_keys",
+        provider,
+        source = "env",
+        reason = why,
+        "no platform key of the provider can serve, its environment key is used"
+    );
 }
 
 /// The platform keys a call may take: none with the caller's own key (`health` is `None` then,

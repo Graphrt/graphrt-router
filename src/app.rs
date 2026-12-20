@@ -741,6 +741,14 @@ fn provider_error(err: &ProviderError, byok: bool) -> ApiError {
             "provider_key_out_of_credit",
             "the provider says the account of the api key you sent has no credit or billing left",
         ),
+        // The caller's own key is not set up for the call (an Anthropic workspace it does not
+        // belong to): theirs to fix, so they are told.
+        ProviderError::Unavailable("key_config") if byok => ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "provider_key_misconfigured",
+            "the provider says the api key you sent is not set up for this call (check its workspace)",
+        ),
         ProviderError::Unavailable(_) => ApiError::new(
             StatusCode::BAD_GATEWAY,
             "server_error",
@@ -786,6 +794,8 @@ struct Settler {
     route_tier: Option<&'static str>,
     /// Who really answered, when it was not the model the request is stamped with.
     served_by: Option<ServedBy>,
+    /// The id of the platform key the call that answered used, when it came from billing.
+    platform_key_id: Option<String>,
     /// The run allowance this call was counted against, settled with the call.
     run_cover: Option<(Arc<Confirmer>, RunCover)>,
     /// Waits between the background tries of a commit billing could not take.
@@ -885,6 +895,7 @@ impl Settler {
             served_by: self.served_by.clone(),
             outcome,
             usage_estimated: estimated,
+            platform_key_id: self.platform_key_id.clone(),
         };
         match self.meter.commit(&self.reservation, &commit).await {
             Ok(s) => {
@@ -918,6 +929,9 @@ impl Settler {
             provider: served.provider.to_owned(),
             model: served.model.clone(),
         });
+        // The key of the provider that answered (after a failover between keys, the one that
+        // answered, not one that was refused).
+        self.platform_key_id.clone_from(&served.key_id);
     }
 
     async fn release(&self) {
@@ -2369,6 +2383,7 @@ async fn escalate(
             actor: job.principal.as_ref().map(|p| p.actor.clone()),
             route_tier: Some(target.tier.as_str()),
             served_by: None,
+            platform_key_id: None,
             run_cover: None,
             retry_delays: limits.commit_retry_delays.clone(),
         };
@@ -2461,6 +2476,7 @@ async fn execute(
             actor: job.principal.as_ref().map(|p| p.actor.clone()),
             route_tier: ctx.route.as_ref().map(|r| r.tier),
             served_by: None,
+            platform_key_id: None,
             run_cover: None,
             retry_delays: limits.commit_retry_delays.clone(),
         };
