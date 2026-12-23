@@ -16,6 +16,7 @@ pub mod fit;
 pub mod image;
 pub mod key_limit;
 pub mod log;
+pub mod messages;
 pub mod meter;
 pub mod normalize;
 pub mod openai;

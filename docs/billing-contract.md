@@ -83,6 +83,7 @@ A hold carries `source`, so the operator can see usage per product:
 | `desktop` | A person's sign in without a browser `Origin` header (the Desktop app) |
 | `api_key` | A `grt_` API key |
 | `console` | A person's sign in from a browser (an `Origin` header): the web console |
+| `claude_code` | `POST /v1/messages` (Claude Code), whatever the token. Billing migration 0017 |
 
 It is optional in the contract: a billing that does not know it ignores it, and a router that
 does not send it is still served (the usage record has no source). Billing refuses a value

@@ -217,6 +217,41 @@ pub struct Config {
     /// The admin API for the operator's internal dashboard (`ROUTER_ADMIN_KEY`,
     /// `ROUTER_ADMIN_BIND`, `ROUTER_ADMIN_CLIENT`). `None`: no key, no listener.
     pub admin: Option<crate::admin::AdminConfig>,
+    /// The wallets that may pay `/v1/messages` (Claude Code) with credit
+    /// (`ROUTER_MESSAGES_CREDIT_ALLOW`, comma separated `acct:<account id>` and `team:<ws_id>`).
+    /// Empty, the default: `/v1/messages` serves the caller's own Anthropic key only (BYOK).
+    pub messages_credit_allow: Vec<CreditWallet>,
+}
+
+/// A wallet allowed to pay `/v1/messages` with credit (`ROUTER_MESSAGES_CREDIT_ALLOW`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreditWallet {
+    /// `acct:<account id>`: the personal wallet of that account.
+    Account(String),
+    /// `team:<ws_id>`: the wallet of that team.
+    Team(String),
+}
+
+impl CreditWallet {
+    /// `acct:<id>` or `team:<ws_id>`. Anything else is refused at start, never read loosely.
+    pub fn parse(entry: &str) -> Result<Self, ConfigError> {
+        let bad = |reason: &str| ConfigError::Invalid {
+            name: "ROUTER_MESSAGES_CREDIT_ALLOW",
+            reason: reason.to_owned(),
+        };
+        let (kind, id) = entry
+            .split_once(':')
+            .ok_or_else(|| bad("each entry is acct:<account id> or team:<ws_id>"))?;
+        let id = id.trim();
+        if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err(bad("an id is printable ascii of at most 128 characters"));
+        }
+        match kind.trim() {
+            "acct" => Ok(Self::Account(id.to_owned())),
+            "team" => Ok(Self::Team(id.to_owned())),
+            _ => Err(bad("each entry is acct:<account id> or team:<ws_id>")),
+        }
+    }
 }
 
 /// Vertex AI as the environment describes it.
@@ -549,6 +584,7 @@ impl std::fmt::Debug for Config {
             .field("rate", &self.rate)
             .field("jev", &self.routing.jev.as_ref().map(|j| &j.base_url))
             .field("admin", &self.admin)
+            .field("messages_credit_allow", &self.messages_credit_allow.len())
             .finish()
     }
 }
@@ -837,6 +873,13 @@ impl Config {
                 })
                 .unwrap_or_default(),
             admin: crate::admin::AdminConfig::from_lookup(&get, bind)?,
+            messages_credit_allow: get("ROUTER_MESSAGES_CREDIT_ALLOW")
+                .unwrap_or_default()
+                .split(',')
+                .map(str::trim)
+                .filter(|e| !e.is_empty())
+                .map(CreditWallet::parse)
+                .collect::<Result<Vec<_>, _>>()?,
         })
     }
 }
@@ -854,6 +897,43 @@ mod tests {
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
         move |k| map.get(k).cloned()
+    }
+
+    #[test]
+    fn credit_on_messages_is_for_the_listed_wallets_only() {
+        let base = [("ROUTER_SERVICE_TOKENS", "t")];
+        let c = Config::from_lookup(lookup(&base)).expect("defaults parse");
+        assert!(c.messages_credit_allow.is_empty(), "nobody by default");
+        let c = Config::from_lookup(lookup(&[
+            ("ROUTER_SERVICE_TOKENS", "t"),
+            (
+                "ROUTER_MESSAGES_CREDIT_ALLOW",
+                " acct:acct_1 , team:ws_core ,",
+            ),
+        ]))
+        .expect("entries parse");
+        assert_eq!(
+            c.messages_credit_allow,
+            vec![
+                CreditWallet::Account("acct_1".into()),
+                CreditWallet::Team("ws_core".into())
+            ]
+        );
+        for bad in ["acct_1", "user:acct_1", "team:", "acct:a b"] {
+            assert!(
+                matches!(
+                    Config::from_lookup(lookup(&[
+                        ("ROUTER_SERVICE_TOKENS", "t"),
+                        ("ROUTER_MESSAGES_CREDIT_ALLOW", bad),
+                    ])),
+                    Err(ConfigError::Invalid {
+                        name: "ROUTER_MESSAGES_CREDIT_ALLOW",
+                        ..
+                    })
+                ),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

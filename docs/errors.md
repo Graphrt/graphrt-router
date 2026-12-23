@@ -67,6 +67,24 @@ prose after the word may change. Errors inside a stream have the same shape (`da
 | `team_keys_not_available` | 503 | The billing behind this router does not know API keys of a team yet |
 | `provider_rejected` | 400 | The provider refused the request as invalid |
 
+## Claude Code (`/v1/messages`)
+
+Errors on `POST /v1/messages` come in Anthropic's shape, `{"type": "error", "error": {"type", "code",
+"message", ...}, "request_id"}`, with the same code words and fields as above. A `billing_error` carries
+`x-should-retry: false`. Anthropic's own errors are passed on as Anthropic sent them. See
+[claude-code.md](claude-code.md).
+
+| Code word | Status | Meaning |
+|---|---|---|
+| `messages_credit_not_enabled` | 403 | The wallet is in credit mode and not allowed to pay `/v1/messages` with credit (`ROUTER_MESSAGES_CREDIT_ALLOW`). Use your own Anthropic key (BYOK) |
+| `byok_key_missing` | 400 | Also: the wallet is in BYOK mode and has no Anthropic key. Never charged credit in its place |
+| `anthropic_credential_refused` | 401 | An Anthropic API key or a claude.ai login was sent as the router token. It is not passed on to anybody |
+| `unsupported_parameter` | 400 | Also: on credit, `speed` other than `standard`, `inference_geo` other than `global`, or `container` (billing cannot charge them yet) |
+| `unsupported_tool` | 400 | On credit, a server tool billed per use (`web_search_*`, `code_execution_*`, `advisor_*`). The message names it after `Input tag` |
+| `invalid_model`, `invalid_max_tokens` | 400 | No model, or (on credit) no positive `max_tokens` |
+| `model_not_found` | 404 | Also: a model that is not a Claude model |
+| `count_tokens_not_available` | 404 | `POST /v1/messages/count_tokens` is not served yet |
+
 ## Top up
 
 `POST /v1/topups` and `GET /v1/topups/{id}`. The words that are not new keep their meaning: `invalid_token`

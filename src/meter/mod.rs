@@ -85,6 +85,8 @@ pub enum UsageSource {
     ApiKey,
     /// A person's sign in, from the web console (a browser, so an `Origin` header).
     Console,
+    /// Claude Code (or another Anthropic Messages client) on `/v1/messages`, whatever the token.
+    ClaudeCode,
 }
 
 impl UsageSource {
@@ -94,6 +96,7 @@ impl UsageSource {
             Self::Desktop => "desktop",
             Self::ApiKey => "api_key",
             Self::Console => "console",
+            Self::ClaudeCode => "claude_code",
         }
     }
 }

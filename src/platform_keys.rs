@@ -414,6 +414,15 @@ fn roll() -> u64 {
     low
 }
 
+/// The same number for the same conversation, spread evenly over all of them.
+fn sticky_roll(conversation: &str) -> u64 {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(conversation.as_bytes());
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&digest[..8]);
+    u64::from_be_bytes(first)
+}
+
 impl KeyRing {
     #[must_use]
     pub fn new() -> Self {
@@ -528,6 +537,20 @@ impl KeyRing {
     /// request already).
     pub fn pick(&self, provider: &str, failed: &[String]) -> KeyPick<'_> {
         self.pick_with(provider, failed, roll())
+    }
+
+    /// [`KeyRing::pick`] that gives the same key to every call of one conversation while the
+    /// keys stand as they are. Prompt caches are kept per Anthropic workspace and thinking blocks
+    /// per organization, so a Claude Code session that moved between keys would pay a cache write
+    /// on every turn and could be refused. `None` picks at random, like [`KeyRing::pick`].
+    pub fn pick_sticky(
+        &self,
+        provider: &str,
+        failed: &[String],
+        conversation: Option<&str>,
+    ) -> KeyPick<'_> {
+        let roll = conversation.map_or_else(roll, sticky_roll);
+        self.pick_with(provider, failed, roll)
     }
 
     /// [`KeyRing::pick`] with the random number given, for tests.
@@ -979,6 +1002,44 @@ mod tests {
         }
         // About three in four, with room for chance.
         assert!((2700..3300).contains(&b), "{b}");
+    }
+
+    fn sticky(ring: &KeyRing, failed: &[String], conversation: &str) -> Option<String> {
+        match ring.pick_sticky("anthropic", failed, Some(conversation)) {
+            KeyPick::Key(lease) => Some(lease.key().id.clone()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn one_conversation_keeps_its_key_and_many_spread_over_the_keys() {
+        let ring = ring(vec![
+            key("a", "anthropic", 100),
+            key("b", "anthropic", 100),
+            key("c", "anthropic", 100),
+        ]);
+        for n in 0..50 {
+            let session = format!("session-{n}");
+            let first = sticky(&ring, &[], &session);
+            assert!(first.is_some());
+            for _ in 0..5 {
+                assert_eq!(sticky(&ring, &[], &session), first, "{session}");
+            }
+        }
+        let mut seen = HashSet::new();
+        for n in 0..300 {
+            seen.extend(sticky(&ring, &[], &format!("s{n}")));
+        }
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        // A key that failed for this request is passed over, and the next call of the same
+        // conversation still lands on the same other key.
+        let first = sticky(&ring, &[], "s1").unwrap();
+        let other = sticky(&ring, std::slice::from_ref(&first), "s1").unwrap();
+        assert_ne!(first, other);
+        assert_eq!(
+            sticky(&ring, std::slice::from_ref(&first), "s1"),
+            Some(other)
+        );
     }
 
     #[tokio::test(start_paused = true)]
