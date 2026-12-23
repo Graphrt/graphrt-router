@@ -305,6 +305,7 @@ async fn messages(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     bound: Option<Extension<BoundTeam>>,
+    used_key: Option<Extension<crate::key_limit::UsedKey>>,
     headers: HeaderMap,
     uri: Uri,
     body: Bytes,
@@ -314,6 +315,7 @@ async fn messages(
         &state,
         &caller,
         bound.map(|b| b.0),
+        used_key.map(|Extension(k)| k),
         &headers,
         &uri,
         body,
@@ -335,11 +337,12 @@ fn bad(code: &'static str, message: impl Into<String>) -> ApiError {
     ApiError::invalid_request(code, message)
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn run(
     state: &AppState,
     caller: &Caller,
     bound: Option<BoundTeam>,
+    used_key: Option<crate::key_limit::UsedKey>,
     headers: &HeaderMap,
     uri: &Uri,
     body: Bytes,
@@ -390,6 +393,22 @@ async fn run(
     let meter = state.meter();
     let limits = state.limits();
     let upstream = state.messages();
+    // A request on the caller's own Anthropic key holds nothing, so billing never sees it before
+    // it runs: a `grt_` key whose limit is used up is stopped here, from what `keys/verify` said,
+    // as on chat. A request on credit is checked by billing on its hold.
+    if payer.byok()
+        && let Some(reached) = used_key.as_ref().and_then(|k| k.limit_reached.as_ref())
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+        return Err(facts.fail(crate::key_limit::reached_error(
+            reached,
+            now,
+            limits.console_url.as_deref(),
+        )));
+    }
+    let api_key_id = used_key.map(|k| k.id);
 
     // The body that goes upstream: as it came for a caller who pays Anthropic, made fit for what
     // billing can charge on credit.
@@ -421,9 +440,10 @@ async fn run(
                 input,
                 asked,
                 limits.min_fit_output_tokens,
+                api_key_id.clone(),
             )
             .await
-            .map_err(|e| facts.fail(app::meter_error(&e)))?;
+            .map_err(|e| facts.fail(app::meter_error(&e, limits.console_url.as_deref())))?;
             if let Some(f) = &fit
                 && let Some(obj) = request.as_object_mut()
             {
@@ -509,6 +529,7 @@ async fn run(
                 meter: std::sync::Arc::clone(meter),
                 account_id: account_id.clone(),
                 team_id: team_id.clone(),
+                api_key_id: api_key_id.clone(),
             }),
             _ => None,
         },
@@ -743,6 +764,7 @@ fn len(s: &str) -> u64 {
 
 /// The hold, lowered to fit the wallet when the full one is refused (always on here: Claude Code
 /// cannot answer a refusal, and a shorter answer goes on in its next turn).
+#[allow(clippy::too_many_arguments)]
 async fn hold(
     meter: &std::sync::Arc<dyn Meter>,
     principal: &Principal,
@@ -751,6 +773,7 @@ async fn hold(
     input_tokens: u64,
     asked: u64,
     min_tokens: u64,
+    api_key_id: Option<String>,
 ) -> Result<(Reservation, Option<OutputFit>), MeterError> {
     let reserve = |max_tokens: u64, attempt: u8| ReserveRequest {
         principal: principal.clone(),
@@ -762,6 +785,7 @@ async fn hold(
         max_output_tokens: max_tokens,
         attempt,
         source: Some(UsageSource::ClaudeCode),
+        api_key_id: api_key_id.clone(),
     };
     let mut err = match meter.reserve(&reserve(asked, 0)).await {
         Ok(r) => return Ok((r, None)),
@@ -1138,6 +1162,8 @@ struct Report {
     meter: std::sync::Arc<dyn Meter>,
     account_id: String,
     team_id: Option<String>,
+    /// The `grt_` key the request came with, for usage per key.
+    api_key_id: Option<String>,
 }
 
 impl Report {
@@ -1159,6 +1185,7 @@ impl Report {
             "tokens_reasoning": usage.reasoning,
             "outcome": outcome,
             "source": UsageSource::ClaudeCode.as_str(),
+            "api_key_id": self.api_key_id,
         });
         let key = app::byok_key(&facts.request_id);
         let meter = std::sync::Arc::clone(&self.meter);

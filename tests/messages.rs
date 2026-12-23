@@ -816,3 +816,92 @@ async fn chat_completions_keeps_its_own_error_shape() {
     assert_eq!(reply.status, 404);
     assert!(reply.json().get("type").is_none(), "{}", reply.body);
 }
+
+// --- limits per API key ----------------------------------------------------------------------
+
+/// A `grt_` key of `who`: its id and its secret.
+async fn key_of(r: &Rig, who: &str) -> (String, String) {
+    let made = call(
+        r,
+        "/v1/keys",
+        who,
+        &[],
+        Some(json!({"label": "claude code"})),
+        "POST",
+    )
+    .await;
+    assert_eq!(made.status, 201, "{}", made.body);
+    let v = made.json();
+    (
+        v["id"].as_str().unwrap().to_owned(),
+        v["key"].as_str().unwrap().to_owned(),
+    )
+}
+
+const C: i64 = 1_000_000;
+
+#[tokio::test]
+async fn a_key_is_named_on_the_credit_hold_and_on_the_byok_report() {
+    let r = rig(&[]).await;
+    let (bob_id, bob_key) = key_of(&r, "bob").await;
+    let reply = messages(
+        &r,
+        &bob_key,
+        &[],
+        &raw_request("claude-haiku-5-5", false, ""),
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(
+        r.billing.holds()[0].api_key_id.as_deref(),
+        Some(bob_id.as_str())
+    );
+    let (alice_id, alice_key) = key_of(&r, "alice").await;
+    let reply = messages(
+        &r,
+        &alice_key,
+        &[],
+        &raw_request("claude-haiku-5-5", false, ""),
+    )
+    .await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let usage = r.billing.wait_for_byok_usage(1).await;
+    assert_eq!(usage[0].1["api_key_id"], alice_id.as_str());
+}
+
+#[tokio::test]
+async fn a_used_up_key_limit_stops_credit_with_a_429_claude_code_does_not_retry() {
+    let r = rig(&[]).await;
+    let (id, key) = key_of(&r, "bob").await;
+    r.billing.set_key_daily_limit(&id, Some(C), C);
+    let reply = messages(&r, &key, &[], &raw_request("claude-haiku-5-5", true, "")).await;
+    assert_anthropic_error(&reply, 429, "billing_error", "key_limit_exceeded");
+    let e = &reply.json()["error"];
+    assert_eq!(e["reason"], "used_up");
+    assert_eq!(e["period"], "daily");
+    assert_eq!(reply.headers["x-should-retry"], "false");
+    assert!(reply.headers.get("retry-after").is_some());
+    assert!(r.anthropic.seen().is_empty());
+    assert!(r.billing.holds().is_empty());
+}
+
+#[tokio::test]
+async fn a_used_up_key_limit_stops_byok_too_before_anthropic_is_called() {
+    let r = rig(&[]).await;
+    let (id, key) = key_of(&r, "alice").await;
+    r.billing.set_key_daily_limit(&id, Some(C), C);
+    let reply = messages(&r, &key, &[], &raw_request("claude-haiku-5-5", false, "")).await;
+    assert_anthropic_error(&reply, 429, "billing_error", "key_limit_exceeded");
+    assert_eq!(reply.headers["x-should-retry"], "false");
+    assert!(r.anthropic.seen().is_empty());
+    // The same key with the caller's own key in the header: stopped as well.
+    let reply = messages(
+        &r,
+        &key,
+        &[("x-graphrt-provider-key", "sk-ant-api03-ALICE-OTHER")],
+        &raw_request("claude-haiku-5-5", false, ""),
+    )
+    .await;
+    assert_anthropic_error(&reply, 429, "billing_error", "key_limit_exceeded");
+    assert!(r.anthropic.seen().is_empty());
+}
