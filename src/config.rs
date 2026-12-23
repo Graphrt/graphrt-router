@@ -49,6 +49,10 @@ pub struct Limits {
     /// The commit goes on in the background with the same idempotency key; when the list is
     /// used up the hold is released. Empty = no background retry.
     pub commit_retry_delays: Vec<Duration>,
+    /// Where an owner manages their API keys (`ROUTER_CONSOLE_URL`, for example
+    /// `https://console.example.com`). Named in the message of a key limit refusal; left out
+    /// when unset.
+    pub console_url: Option<String>,
 }
 
 /// How an expensive request is confirmed (`confirm.rs`).
@@ -95,6 +99,7 @@ impl Default for Limits {
             fit_output_default: false,
             min_fit_output_tokens: 1_024,
             commit_retry_delays: [2, 5, 15, 30, 60, 120].map(Duration::from_secs).to_vec(),
+            console_url: None,
         }
     }
 }
@@ -650,6 +655,9 @@ impl Config {
                 "ROUTER_COMMIT_RETRY_DELAYS_MS",
                 d.commit_retry_delays,
             )?,
+            console_url: get("ROUTER_CONSOLE_URL")
+                .map(|v| v.trim().trim_end_matches('/').to_owned())
+                .filter(|v| v.starts_with("https://") || v.starts_with("http://")),
         };
         let confirm = ConfirmConfig {
             secret: get("ROUTER_CONFIRM_SECRET").filter(|v| !v.trim().is_empty()),

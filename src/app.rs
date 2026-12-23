@@ -227,6 +227,7 @@ pub fn app(state: AppState) -> Router {
         .route("/topups/{id}", get(topup_status))
         .route("/keys", get(list_keys).post(create_key))
         .route("/keys/{id}", axum::routing::delete(revoke_key))
+        .route("/keys/{id}/limits", axum::routing::put(set_key_limits))
         .route("/usage", get(usage))
         .route("/usage/summary", get(usage_summary))
         .route("/teams", get(my_teams))
@@ -440,6 +441,10 @@ async fn guard(
         // A key of a team spends that team's wallet and no other: it is scoped to the team, as
         // an operator (it calls models, it tops nothing up), and its requests name the member
         // who made it. Billing checked the key; the team is not taken from any header.
+        req.extensions_mut().insert(crate::key_limit::UsedKey {
+            id: owner.key_id.clone(),
+            limit_reached: owner.limit_reached.clone(),
+        });
         let roles = owner
             .team_id
             .iter()
@@ -644,8 +649,23 @@ fn service_principal(
     }
 }
 
-fn meter_error(err: &MeterError) -> ApiError {
+fn meter_error(err: &MeterError, console_url: Option<&str>) -> ApiError {
     match err {
+        MeterError::KeyLimit(r) => crate::key_limit::refusal_error(r, console_url),
+        MeterError::MemberCap {
+            requested_micro,
+            used_micro,
+            cap_micro,
+        } => ApiError::new(
+            StatusCode::PAYMENT_REQUIRED,
+            "billing_error",
+            "member_cap_exceeded",
+            "this member reached the monthly limit the team owner set",
+        )
+        .with_extra("resumable", json!(false))
+        .with_extra("requested_micro", json!(requested_micro))
+        .with_extra("used_micro", json!(used_micro))
+        .with_extra("cap_micro", json!(cap_micro)),
         MeterError::InsufficientCredit {
             requested_micro,
             available_micro,
@@ -971,6 +991,8 @@ struct Ctx {
     source: Option<UsageSource>,
     /// The id of the platform key that served the request, when one did.
     platform_key: Option<String>,
+    /// The id of the caller's `grt_` key, told to billing so it counts the request for that key.
+    api_key_id: Option<String>,
 }
 
 /// What a client may be told about how a routed request was served.
@@ -1303,6 +1325,25 @@ async fn revoke_key(
     .await
 }
 
+/// `PUT /v1/keys/{id}/limits`: the daily, weekly and monthly limit of a key (see `console.rs`).
+async fn set_key_limits(
+    State(state): State<AppState>,
+    Extension(caller): Extension<Caller>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    ApiJson(body): ApiJson<crate::console::LimitsBody>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    crate::console::set_key_limits(
+        state.meter.as_ref(),
+        &state.key_cache,
+        &caller,
+        &headers,
+        &id,
+        body,
+    )
+    .await
+}
+
 /// How long the price book is remembered before billing is asked again.
 const MODELS_TTL: Duration = Duration::from_secs(60);
 
@@ -1585,10 +1626,12 @@ async fn chat_completions(
     State(state): State<AppState>,
     Extension(caller): Extension<Caller>,
     bound: Option<Extension<BoundTeam>>,
+    used_key: Option<Extension<crate::key_limit::UsedKey>>,
     headers: HeaderMap,
     ApiJson(req): ApiJson<ChatRequest>,
 ) -> Result<Response, ApiError> {
     let started = Instant::now();
+    let used_key = used_key.map(|Extension(k)| k);
     let request_id = request_id();
     let stream = req.stream;
     let include_usage = req.stream_options.as_ref().is_some_and(|o| o.include_usage);
@@ -1618,6 +1661,16 @@ async fn chat_completions(
         .with_extra("requested_micro", json!(res.route_fee_micro)));
     }
     let byok = own_key || hosted.is_some();
+    // A request on a provider key of the caller's own holds nothing, so billing never sees it
+    // before it runs: a key whose limit is used up is stopped here, from what `keys/verify` said.
+    // A request on credit is checked by billing on its hold, exactly.
+    if byok && let Some(reached) = used_key.as_ref().and_then(|k| k.limit_reached.as_ref()) {
+        return Err(crate::key_limit::reached_error(
+            reached,
+            i64::try_from(now_secs()).unwrap_or(i64::MAX),
+            state.limits.console_url.as_deref(),
+        ));
+    }
 
     // A request that names a real model is never routed. Only the virtual model is.
     let planner = state
@@ -1682,6 +1735,7 @@ async fn chat_completions(
         reasoning_effort: None,
         source: Some(usage_source(&caller, &headers)),
         platform_key: None,
+        api_key_id: used_key.map(|k| k.id),
     };
 
     if planner.is_some() && own_key {
@@ -1995,6 +2049,7 @@ impl ByokReport {
             "tokens_reasoning": usage.reasoning,
             "outcome": outcome,
             "source": ctx.source.map(UsageSource::as_str),
+            "api_key_id": ctx.api_key_id,
         });
         let key = byok_key(&ctx.request_id);
         let meter = Arc::clone(&self.meter);
@@ -2224,6 +2279,7 @@ async fn reserve_attempt(
             max_output_tokens: norm.max_tokens,
             attempt,
             source: ctx.source,
+            api_key_id: ctx.api_key_id.clone(),
         })
         .await
         .inspect_err(|e| {
@@ -2243,6 +2299,8 @@ fn refusal_room(err: &MeterError) -> Option<(i64, i64, &'static str)> {
             requested_micro,
             limit_micro,
         } => Some((*requested_micro, *limit_micro, "trial_limit")),
+        // What is left of the key's limit right now. Used up leaves 0, which nothing fits.
+        MeterError::KeyLimit(r) => Some((r.requested_micro, r.available_micro, "key_limit")),
         _ => None,
     }
 }
@@ -2464,7 +2522,7 @@ async fn execute(
             limits.min_fit_output_tokens,
         )
         .await
-        .map_err(|e| ctx.fail(meter_error(&e)))?;
+        .map_err(|e| ctx.fail(meter_error(&e, limits.console_url.as_deref())))?;
         ctx.fit = fit;
         let settler = Settler {
             meter: Arc::clone(&meter),

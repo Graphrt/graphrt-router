@@ -8,9 +8,10 @@ shown to the sign in service like any account token. A service token or an API k
 |---|---|
 | `GET /v1/wallet` | Balance and trial status (also works with an API key) |
 | `POST /v1/keys` `{label}` | Make a key. `201` with `key` shown once |
-| `GET /v1/keys` | The keys of the account, no secrets, and `team_id`, `role`, `can_manage` |
+| `GET /v1/keys` | The keys of the account, no secrets, and `team_id`, `role`, `can_manage`, `can_set_limits`. Each key has `limits` and `usage` (today, this week, this month; `null` for a viewer of a team), see [Limits per key](#limits-per-key) |
 | `DELETE /v1/keys/{id}` | Revoke. `204` |
-| the three above with `x-graphrt-team` | The API keys of a team, see [API keys of a team](#api-keys-of-a-team) |
+| `PUT /v1/keys/{id}/limits` `{daily_micro, weekly_micro, monthly_micro}` | Replace the limits of a key (each micro credits or `null` for none). `200 {key_id, limits}` |
+| the four above with `x-graphrt-team` | The API keys of a team, see [API keys of a team](#api-keys-of-a-team) |
 | `GET /v1/usage?before=&limit=` | Requests of the personal wallet, newest first. `next_before` continues |
 | `GET /v1/usage/summary?days=` | Totals per day and per model, today and this month, the route fee and the free allowance left (the dashboard) |
 | `GET /v1/byok` | BYOK: mode, model pool, stored provider keys (last 4 characters only) and the models on offer |
@@ -56,6 +57,24 @@ month, then the route fee) and is written in the team's usage with the member wh
   or became a viewer. Revoke the keys of a member who leaves.
 - Against a billing that does not know team keys yet the answer is `503 team_keys_not_available`, never a
   personal key in the team's place (deploy billing first).
+
+### Limits per key
+
+An optional daily, weekly and monthly limit per key, in micro credits (1 credit = Rp 1), kept and enforced
+by billing (its `docs/api-key-limits.md`). Periods are WIB calendar periods: a day from 00.00, a week from
+Monday, a month from the 1st. What counts is what the key's requests were charged; requests still running
+hold room but never use it up. The first limit reached stops the key: `429 key_limit_exceeded` with
+`x-should-retry: false` and `Retry-After` until the reset, also for a request on the caller's own provider
+key; room only held by running requests is `429 key_limit_held` with a short `Retry-After`.
+
+- A person sets the limits of their own keys. For a team's keys only its **owner** may (`can_set_limits`);
+  an operator or a viewer is `403 forbidden_role`, and billing checks the role again. A viewer sees the
+  limits but not the usage (`usage: null`), as with the usage summary.
+- A field the router does not know is `400` (a misspelt limit must not clear the others); `0` or a negative
+  value is `400 invalid_limit`. An API key or a service token cannot set limits (`401`).
+- The router forgets the keys it knows after a change, so a raised limit works at once on this task, on
+  others within 15 seconds.
+- `ROUTER_CONSOLE_URL` (optional) is named in the message of `key_limit_exceeded` (`.../keys`).
 
 ## CORS
 
