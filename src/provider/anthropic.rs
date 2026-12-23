@@ -533,6 +533,17 @@ async fn error_from_response(res: reqwest::Response) -> ProviderError {
         .as_str()
         .unwrap_or("the provider rejected the request")
         .to_owned();
+    classify_error(status, retry_after, message)
+}
+
+/// What an Anthropic error answer means for the router: the key's fault, a rate limit, the
+/// provider being down, or a refusal of the request itself. Also used by `/v1/messages`, which
+/// passes the answer on as it came and only needs to know whether another key should be tried.
+pub(crate) fn classify_error(
+    status: StatusCode,
+    retry_after: Option<u64>,
+    message: String,
+) -> ProviderError {
     // Credit used up: Anthropic answers 400 `invalid_request_error` ("Your credit balance is too low
     // to access the Anthropic API"), and a billing 402 is treated the same. That is our account,
     // not the caller's request, so the next provider of the tier is tried (the breaker pauses this

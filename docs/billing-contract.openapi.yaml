@@ -474,7 +474,7 @@ components:
         ttl_seconds: { type: integer, format: int64 }
         source:
           type: string
-          enum: [studio, desktop, api_key, console]
+          enum: [studio, desktop, api_key, console, claude_code]
           description: >
             Optional. Which product the request came from (a service token, the Desktop app, an API
             key, the web console). Kept on the usage record; a value outside the list is a 400.
@@ -555,7 +555,7 @@ components:
           description: ok, partial, client_disconnected. The router adds +estimated when it counted the tokens itself.
         source:
           type: string
-          enum: [studio, desktop, api_key, console]
+          enum: [studio, desktop, api_key, console, claude_code]
           description: Optional. Used only when the hold had no source; the hold's is kept otherwise.
         price_book_version: { type: integer, format: int64 }
     Committed:

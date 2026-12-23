@@ -98,13 +98,19 @@ const HOLD_BUFFER_PERCENT: u64 = 20;
 /// more. Deliberately above [`input_tokens`]: an unused part of the hold is released at commit,
 /// while a hold that is too small leaves part of the real charge uncollected.
 pub fn hold_input_tokens(req: &NormalizedRequest) -> u64 {
-    let chars = input_chars(req);
+    hold_tokens(
+        input_chars(req),
+        framing_tokens(req).saturating_add(image_tokens(req, true)),
+    )
+}
+
+/// The hold's input estimate from characters of text and tokens counted otherwise (framing,
+/// pictures): characters * 0,5 plus those, then 20 percent more. Shared by `/v1/messages`.
+pub fn hold_tokens(chars: u64, other_tokens: u64) -> u64 {
     let body = chars
         .saturating_mul(HOLD_TOKENS_PER_CHAR_TENTHS)
         .div_ceil(10);
-    let base = body
-        .saturating_add(framing_tokens(req))
-        .saturating_add(image_tokens(req, true));
+    let base = body.saturating_add(other_tokens);
     base.saturating_add(base.saturating_mul(HOLD_BUFFER_PERCENT).div_ceil(100))
 }
 

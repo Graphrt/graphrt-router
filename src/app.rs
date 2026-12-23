@@ -123,6 +123,8 @@ pub struct AppState {
     cors_origins: Arc<Vec<String>>,
     drain: Drain,
     models_cache: Arc<tokio::sync::Mutex<ModelsCache>>,
+    /// `/v1/messages`: where Anthropic is and who may pay it with credit.
+    messages: Arc<crate::messages::Upstream>,
 }
 
 impl AppState {
@@ -166,7 +168,20 @@ impl AppState {
             cors_origins: Arc::new(config.cors_origins.clone()),
             models_cache: Arc::new(tokio::sync::Mutex::new(None)),
             drain: Drain::default(),
+            messages: Arc::new(crate::messages::Upstream::from_config(config)),
         }
+    }
+
+    pub(crate) fn meter(&self) -> &Arc<dyn Meter> {
+        &self.meter
+    }
+
+    pub(crate) fn limits(&self) -> &Limits {
+        &self.limits
+    }
+
+    pub(crate) fn messages(&self) -> &Arc<crate::messages::Upstream> {
+        &self.messages
     }
 
     /// The flag the server sets on SIGTERM; `/healthz` answers 503 once it is set.
@@ -239,7 +254,9 @@ pub fn app(state: AppState) -> Router {
         .route("/byok/settings", axum::routing::put(byok_put_settings))
         .route("/trial/claim", post(claim_trial))
         .merge(crate::savings::http::routes())
-        .route_layer(middleware::from_fn_with_state(state.clone(), guard));
+        .route_layer(middleware::from_fn_with_state(state.clone(), guard))
+        // Its own token check and its own error shape (the Anthropic one), see `messages.rs`.
+        .merge(crate::messages::routes(state.clone()));
     Router::new()
         .route("/healthz", get(healthz))
         .nest("/v1", v1)
@@ -316,7 +333,7 @@ fn auth_error(err: AuthError) -> ApiError {
 /// The team a service token is bound to (`team:<ws_id>=...`), set by the guard. A request with
 /// it may use that team's own provider keys; a token that is bound to no team may not.
 #[derive(Debug, Clone)]
-struct BoundTeam(String);
+pub(crate) struct BoundTeam(pub(crate) String);
 
 /// A token labeled `team:<ws_id>=...` may only spend that team's wallet: it must name that
 /// team, and it may not name a user (the personal wallet) or another team.
@@ -346,7 +363,7 @@ fn check_team_bound(team: &str, headers: &HeaderMap) -> Result<(), ApiError> {
 /// The guard in front of `/v1`: limit by address, then work out who is calling, then limit
 /// by account (or by team for a service caller). A service token is checked first, then an
 /// account token with collab.
-async fn guard(
+pub(crate) async fn guard(
     State(state): State<AppState>,
     mut req: Request,
     next: Next,
@@ -501,7 +518,7 @@ where
     }
 }
 
-fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+pub(crate) fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get(name)
         .and_then(|v| v.to_str().ok())
@@ -509,7 +526,7 @@ fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
-fn valid_id(v: &str) -> bool {
+pub(crate) fn valid_id(v: &str) -> bool {
     v.len() <= MAX_ID_LEN && v.bytes().all(|b| b.is_ascii_graphic())
 }
 
@@ -517,7 +534,7 @@ fn valid_id(v: &str) -> bool {
 /// here: a key the client picks must never become a billing key, or a client that repeats it
 /// (many SDKs send a fixed one) would replay a spent hold and get answers nobody pays for.
 /// The client's `Idempotency-Key` is only read where it cannot cost anything, see the planner.
-fn request_id() -> String {
+pub(crate) fn request_id() -> String {
     format!("req_{}", Uuid::new_v4().simple())
 }
 
@@ -525,7 +542,7 @@ fn request_id() -> String {
 /// trusted to). An account caller is never believed about itself: the account id and the role
 /// come from collab, a team header is only accepted for a team the account belongs to, and
 /// only as operator or owner (a viewer does not call models).
-fn principal(
+pub(crate) fn principal(
     headers: &HeaderMap,
     caller: &Caller,
     meter_charges: bool,
@@ -649,7 +666,7 @@ fn service_principal(
     }
 }
 
-fn meter_error(err: &MeterError, console_url: Option<&str>) -> ApiError {
+pub(crate) fn meter_error(err: &MeterError, console_url: Option<&str>) -> ApiError {
     match err {
         MeterError::KeyLimit(r) => crate::key_limit::refusal_error(r, console_url),
         MeterError::MemberCap {
@@ -802,24 +819,24 @@ fn provider_error(err: &ProviderError, byok: bool) -> ApiError {
 /// the hold is released only when every try is used up. Each lost commit leaves one
 /// structured `commit_failed` log line with everything needed to charge it by hand
 /// (`scripts/reconcile-commits.py`).
-struct Settler {
-    meter: Arc<dyn Meter>,
-    reservation: Reservation,
-    provider: String,
-    model: String,
-    request_id: String,
+pub(crate) struct Settler {
+    pub(crate) meter: Arc<dyn Meter>,
+    pub(crate) reservation: Reservation,
+    pub(crate) provider: String,
+    pub(crate) model: String,
+    pub(crate) request_id: String,
     /// Wallet owner and the account that caused the request, for the `commit_failed` line.
-    owner: Option<String>,
-    actor: Option<String>,
-    route_tier: Option<&'static str>,
+    pub(crate) owner: Option<String>,
+    pub(crate) actor: Option<String>,
+    pub(crate) route_tier: Option<&'static str>,
     /// Who really answered, when it was not the model the request is stamped with.
-    served_by: Option<ServedBy>,
+    pub(crate) served_by: Option<ServedBy>,
     /// The id of the platform key the call that answered used, when it came from billing.
-    platform_key_id: Option<String>,
+    pub(crate) platform_key_id: Option<String>,
     /// The run allowance this call was counted against, settled with the call.
-    run_cover: Option<(Arc<Confirmer>, RunCover)>,
+    pub(crate) run_cover: Option<(Arc<Confirmer>, RunCover)>,
     /// Waits between the background tries of a commit billing could not take.
-    retry_delays: Vec<Duration>,
+    pub(crate) retry_delays: Vec<Duration>,
 }
 
 /// A commit that billing did not take on the first round, kept until it is charged or given up.
@@ -901,7 +918,7 @@ impl LostCommit {
 }
 
 impl Settler {
-    async fn commit(
+    pub(crate) async fn commit(
         &self,
         usage: Usage,
         outcome: &'static str,
@@ -954,7 +971,7 @@ impl Settler {
         self.platform_key_id.clone_from(&served.key_id);
     }
 
-    async fn release(&self) {
+    pub(crate) async fn release(&self) {
         if let Some((confirmer, cover)) = &self.run_cover {
             confirmer.release_run(cover);
         }
@@ -2070,7 +2087,7 @@ impl ByokReport {
 }
 
 /// The idempotency key of the report of a request. Billing takes at most 128 characters.
-fn byok_key(request_id: &str) -> String {
+pub(crate) fn byok_key(request_id: &str) -> String {
     use sha2::{Digest, Sha256};
     if request_id.len() <= 100 {
         return format!("byok:{request_id}");
@@ -2080,7 +2097,7 @@ fn byok_key(request_id: &str) -> String {
     format!("byok:{hex}")
 }
 
-fn caller_account(caller: &Caller) -> String {
+pub(crate) fn caller_account(caller: &Caller) -> String {
     match caller {
         Caller::Account(who) | Caller::Key(who) => who.account_id.clone(),
         Caller::Service => String::new(),
@@ -2138,7 +2155,7 @@ fn byok_candidates(
 ///   A service token that is bound to no team never uses a team's keys.
 ///
 /// Billing without BYOK counts as no BYOK. Billing failing is an error: the request would need it anyway.
-async fn hosted_byok(
+pub(crate) async fn hosted_byok(
     state: &AppState,
     caller: &Caller,
     bound: Option<&BoundTeam>,

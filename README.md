@@ -63,6 +63,10 @@ Phase 7: OpenAI and Gemini behind the same `Provider` trait, a circuit breaker p
 fallback between providers for a routed request (price locked per tier). See
 [`docs/fallback.md`](docs/fallback.md).
 
+Claude Code: `POST /v1/messages`, the Anthropic Messages API passed on to Claude as it is, with the
+caller's own Anthropic key (BYOK) and, for listed wallets only, credit. See
+[`docs/claude-code.md`](docs/claude-code.md).
+
 Tool calls (phase 8b): `tools`, `tool_choice`, `parallel_tool_calls`, assistant `tool_calls`, `role: tool`
 messages, streamed or not, through Anthropic, OpenAI and Gemini. See [`docs/tools.md`](docs/tools.md).
 
@@ -110,6 +114,7 @@ off (never use it on a public address).
 | `ROUTER_KEEPALIVE_SECS` | 15 | SSE keepalive comment interval |
 | `ROUTER_CONFIRM_THRESHOLD_PCT` | 25 | See "Expensive requests" |
 | `ROUTER_CONFIRM_RUN_TTL_SECS`, `ROUTER_CONFIRM_RUN_CAP_PCT` | 1800, 50 | One confirmation covers the rest of a run (`x-graphrt-run-id`) for this long, up to this percent of the balance at the confirmation. 0 turns it off. See [docs/errors.md](docs/errors.md) |
+| `ROUTER_MESSAGES_CREDIT_ALLOW` | none | The wallets that may pay `POST /v1/messages` (Claude Code) with credit: comma separated `acct:<account id>` and `team:<ws_id>`. Empty: that endpoint serves the caller's own Anthropic key only (BYOK). A malformed entry stops the router at start. See [docs/claude-code.md](docs/claude-code.md) |
 | `ROUTER_FIT_OUTPUT_DEFAULT`, `ROUTER_FIT_OUTPUT_MIN_TOKENS` | off, 1024 | Make `x-graphrt-fit-output: balance` the default: a hold the wallet cannot cover is held again with a lower `max_tokens` instead of refused. The answer can be cut short, so it is off unless chosen. Under the minimum the request is refused as before. See "Expensive requests" |
 | `BILLING_URL` | none | Base URL of a billing service. Setting it turns on `BillingMeter`; without it the router uses `NoopMeter` |
 | `BILLING_SERVICE_TOKEN` | none | Bearer token for the billing service. Required with `BILLING_URL` |
@@ -345,6 +350,7 @@ fails if any canary shows up.
 - `src/routing/`: tiers, the rule scorer, `JevScorer`, the planner, the config store, the answer check.
 - `config/routing.default.json`: the routing configuration that ships with the router.
 - `src/app.rs`: routes, token check, the request flow.
+- `src/messages.rs`: `POST /v1/messages` for Claude Code (Anthropic format, passed on as it is).
 - `docs/`: API contracts (OpenAPI) for the router and for a billing service.
 
 ## Develop

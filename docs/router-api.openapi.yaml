@@ -252,6 +252,51 @@ paths:
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
+  /v1/messages:
+    post:
+      summary: Anthropic Messages API for Claude Code, passed on to Claude as it is (docs/claude-code.md)
+      description: >
+        The body, anthropic-version and anthropic-beta go to Anthropic unchanged, and Anthropic's
+        answer (event stream or JSON, errors included) comes back as it was. Paid with the caller's
+        own Anthropic key (x-graphrt-provider-key, or hosted BYOK), or with credit only for the
+        wallets in ROUTER_MESSAGES_CREDIT_ALLOW. The router's own errors are in Anthropic's shape
+        {type: error, error: {type, code, message}, request_id}; a billing_error carries
+        x-should-retry false. An Anthropic or claude.ai credential as the token is a 401.
+      security:
+        - routerToken: []
+        - accountToken: []
+      parameters:
+        - { name: anthropic-version, in: header, schema: { type: string }, description: Passed on (default 2023-06-01) }
+        - { name: anthropic-beta, in: header, schema: { type: string }, description: Passed on as sent }
+        - { name: x-claude-code-session-id, in: header, schema: { type: string }, description: The router's own key is picked by it, so a session keeps one Anthropic workspace }
+        - { name: x-graphrt-provider-key, in: header, schema: { type: string }, description: Your own Anthropic key for this call. Nothing is charged. }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [model], properties: { model: { type: string, pattern: '^claude-' } } }
+      responses:
+        '200':
+          description: Anthropic's answer as it came
+          headers:
+            x-request-id: { schema: { type: string } }
+            x-graphrt-byok: { schema: { type: string, enum: ['true'] } }
+          content:
+            application/json: { schema: { type: object } }
+            text/event-stream: { schema: { type: string } }
+        '400': { description: 'invalid_body, byok_key_missing, unsupported_parameter, unsupported_tool, or Anthropic''s own 400' }
+        '401': { description: 'invalid_token, anthropic_credential_refused, or Anthropic refusing your own key' }
+        '402': { description: 'insufficient_credit, trial_hold_limit_exceeded (billing_error, x-should-retry false)' }
+        '403': { description: messages_credit_not_enabled }
+        '404': { description: 'model_not_found (not a Claude model), model_not_available' }
+        '429': { description: 'rate_limit_exceeded, provider_rate_limited (retried by Claude Code)' }
+  /v1/messages/count_tokens:
+    post:
+      summary: Not served yet (404 count_tokens_not_available); Claude Code then counts from characters
+      security:
+        - routerToken: []
+      responses:
+        '404': { description: count_tokens_not_available }
   /v1/chat/completions:
     post:
       summary: Chat completion, optionally streamed (server sent events)

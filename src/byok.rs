@@ -131,7 +131,7 @@ impl Resolution {
         })
     }
 
-    fn key_for(&self, provider: &str) -> Option<&StoredKey> {
+    pub(crate) fn key_for(&self, provider: &str) -> Option<&StoredKey> {
         self.keys.iter().find(|k| k.provider == provider)
     }
 }
