@@ -16,6 +16,8 @@ pub struct ApiError {
     message: String,
     extra: Map<String, Value>,
     retry_after_secs: Option<u64>,
+    /// Send `x-should-retry: false`: an SDK must not retry this one (a limit until its reset).
+    no_retry: bool,
 }
 
 impl ApiError {
@@ -32,6 +34,7 @@ impl ApiError {
             message: message.into(),
             extra: Map::new(),
             retry_after_secs: None,
+            no_retry: false,
         }
     }
 
@@ -74,6 +77,14 @@ impl ApiError {
         self
     }
 
+    /// Tell SDKs not to retry (`x-should-retry: false`, which the Anthropic and OpenAI SDKs
+    /// honour), for a refusal that asking again cannot change before `Retry-After`.
+    #[must_use]
+    pub fn without_retry(mut self) -> Self {
+        self.no_retry = true;
+        self
+    }
+
     pub fn status(&self) -> StatusCode {
         self.status
     }
@@ -109,6 +120,12 @@ impl IntoResponse for ApiError {
             && let Ok(v) = HeaderValue::from_str(&secs.to_string())
         {
             res.headers_mut().insert(header::RETRY_AFTER, v);
+        }
+        if self.no_retry {
+            res.headers_mut().insert(
+                header::HeaderName::from_static("x-should-retry"),
+                HeaderValue::from_static("false"),
+            );
         }
         res
     }

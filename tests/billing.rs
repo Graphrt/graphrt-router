@@ -474,10 +474,12 @@ async fn a_spent_hold_is_refused_before_the_provider_is_called() {
         max_output_tokens: 100,
         attempt: 0,
         source: None,
+        api_key_id: None,
     };
     let reservation = meter.reserve(&req).await.expect("first reserve");
     // No source: the field is left out, as for a billing that does not know it.
     assert!(billing.calls()[0].body.get("source").is_none());
+    assert!(billing.calls()[0].body.get("api_key_id").is_none());
     // Still open: a lost answer can be asked for again.
     assert!(meter.reserve(&req).await.is_ok());
     meter

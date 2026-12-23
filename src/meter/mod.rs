@@ -115,6 +115,9 @@ pub struct ReserveRequest {
     pub attempt: u8,
     /// Which product the request came from. Sent as `source`; `None` sends nothing.
     pub source: Option<UsageSource>,
+    /// The id (from `keys/verify`) of the `grt_` key the request came with, so billing counts the
+    /// request for that key and checks its limits. Sent as `api_key_id`; `None` sends nothing.
+    pub api_key_id: Option<String>,
 }
 
 /// A reservation. With `NoopMeter` there is no `hold_id` and nothing to settle.
@@ -215,6 +218,16 @@ pub enum MeterError {
         requested_micro: i64,
         limit_micro: i64,
     },
+    /// The team owner's monthly limit for this member is reached.
+    #[error("member cap reached")]
+    MemberCap {
+        requested_micro: i64,
+        used_micro: i64,
+        cap_micro: i64,
+    },
+    /// A limit the owner of the API key set refuses the hold (billing's `docs/api-key-limits.md`).
+    #[error("api key limit: {}", .0.code)]
+    KeyLimit(Box<KeyLimitRefusal>),
     #[error("model has no price")]
     ModelNotPriced,
     #[error("wallet is frozen")]
@@ -228,6 +241,29 @@ pub enum MeterError {
     /// Billing answered with something the router cannot act on (bad request, conflict, ...).
     #[error("billing rejected the call: {0}")]
     Rejected(String),
+}
+
+/// Why billing refused a hold for a limit of its API key, as billing says it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyLimitRefusal {
+    /// `key_limit_exceeded` (used up, or the request is larger than what is left: wait for the
+    /// reset) or `key_limit_held` (running requests of the key hold the room: ask again soon).
+    pub code: &'static str,
+    /// `daily`, `weekly` or `monthly`.
+    pub period: String,
+    /// `used_up`, `too_large` or `held`.
+    pub reason: String,
+    pub requested_micro: i64,
+    /// Charged in the period (commits only).
+    pub used_micro: i64,
+    /// Open holds of the key's other requests.
+    pub held_micro: i64,
+    pub limit_micro: i64,
+    /// What a hold could take now.
+    pub available_micro: i64,
+    /// RFC 3339, the start of the next period.
+    pub resets_at: String,
+    pub retry_after_secs: u64,
 }
 
 /// Which wallet a top up is for.
@@ -342,6 +378,19 @@ pub struct KeyOwner {
     pub key_id: String,
     /// The team whose wallet the key spends. `None` for a personal key.
     pub team_id: Option<String>,
+    /// A limit of the key that is used up, when billing says one is. Stops the requests of the key
+    /// that hold no credit (BYOK); a request with a hold is checked by billing on the hold.
+    pub limit_reached: Option<KeyLimitReached>,
+}
+
+/// A limit of an API key that its charges reached (`limit_reached` of `keys/verify`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyLimitReached {
+    pub period: String,
+    pub used_micro: i64,
+    pub limit_micro: i64,
+    /// RFC 3339.
+    pub resets_at: String,
 }
 
 #[async_trait]
@@ -393,6 +442,18 @@ pub trait Meter: Send + Sync {
     }
 
     async fn revoke_key(&self, _who: &ByokWho<'_>, _key_id: &str) -> Result<(), ConsoleError> {
+        Err(ConsoleError::NotConfigured)
+    }
+
+    /// Replace the daily, weekly and monthly limit of a key of the account, or of the team in `who`
+    /// (then billing checks with `who.proof` that the person is the team's owner). `limits` is
+    /// `{daily_micro, weekly_micro, monthly_micro}`, each a number or null.
+    async fn set_key_limits(
+        &self,
+        _who: &ByokWho<'_>,
+        _key_id: &str,
+        _limits: &Value,
+    ) -> Result<Value, ConsoleError> {
         Err(ConsoleError::NotConfigured)
     }
 

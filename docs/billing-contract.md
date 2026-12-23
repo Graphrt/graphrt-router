@@ -89,6 +89,23 @@ does not send it is still served (the usage record has no source). Billing refus
 outside the list with a `400`. A commit may carry `source` too; billing keeps the hold's when both
 have one. The BYOK usage report carries it the same way.
 
+### Which API key a request came with (`api_key_id`)
+
+A request with a `grt_` key carries the key's id (`key_id` of `keys/verify`) as `api_key_id` on the
+hold and on the BYOK usage report, so billing keeps usage per key and enforces the daily, weekly and
+monthly limits the owner set on it (billing's `docs/api-key-limits.md`). Optional: a billing that does
+not know it ignores it. A refused hold is `429`:
+
+| `code` | `reason` | The router answers |
+|---|---|---|
+| `key_limit_exceeded` | `used_up`, `too_large` | `429 billing_error`, `x-should-retry: false`, `Retry-After` until the reset |
+| `key_limit_held` | `held` | `429 rate_limit_error`, `Retry-After: 5`, no `x-should-retry` |
+
+`keys/verify` carries `limit_reached` when a limit of the key is used up; the router then stops the
+key's requests that hold nothing (on the caller's own provider key) before any provider is called.
+`PUT /v1/service/keys/{id}/limits` `{account_id, team_id?, daily_micro, weekly_micro, monthly_micro}`
+sets them (for a team only its owner, checked by billing from `x-graphrt-proof`).
+
 ### Fallback between providers
 
 When the first provider of a tier is down and a backup answers, the commit still names the

@@ -8,9 +8,9 @@ use reqwest::{Client, Method, StatusCode};
 use serde_json::{Value, json};
 
 use super::{
-    ByokWho, CommitRequest, ConsoleError, KeyOwner, Meter, MeterError, OwnerKind, PricedAs,
-    Reservation, ReserveRequest, Settlement, TopupError, TopupInfo, TopupRequest, TopupWallet,
-    TrialClaim, TrialInfo, WalletInfo,
+    ByokWho, CommitRequest, ConsoleError, KeyLimitReached, KeyLimitRefusal, KeyOwner, Meter,
+    MeterError, OwnerKind, PricedAs, Reservation, ReserveRequest, Settlement, TopupError,
+    TopupInfo, TopupRequest, TopupWallet, TrialClaim, TrialInfo, WalletInfo,
 };
 use crate::provider::Usage;
 
@@ -380,11 +380,13 @@ fn topup_info(v: &Value) -> Result<TopupInfo, TopupError> {
 fn key_owner(v: &Value) -> Option<KeyOwner> {
     let text = |f: &str| v[f].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
     let key_id = text("key_id")?;
+    let limit_reached = limit_reached(&v["limit_reached"]);
     match text("team_id") {
         Some(team) => Some(KeyOwner {
             account_id: text("created_by")?,
             key_id,
             team_id: Some(team),
+            limit_reached,
         }),
         None => {
             let account_id = text("account_id")?;
@@ -392,9 +394,39 @@ fn key_owner(v: &Value) -> Option<KeyOwner> {
                 account_id,
                 key_id,
                 team_id: None,
+                limit_reached,
             })
         }
     }
+}
+
+/// `limit_reached` of `keys/verify`. Anything unreadable is no limit reached: the hold of a
+/// credit request is still checked by billing itself.
+fn limit_reached(v: &Value) -> Option<KeyLimitReached> {
+    Some(KeyLimitReached {
+        period: v["period"].as_str()?.to_owned(),
+        used_micro: v["used_micro"].as_i64()?,
+        limit_micro: v["limit_micro"].as_i64()?,
+        resets_at: v["resets_at"].as_str()?.to_owned(),
+    })
+}
+
+/// A hold refused for a limit of its API key (429 `key_limit_exceeded` or `key_limit_held`).
+fn key_limit(code: &'static str, e: &Value) -> MeterError {
+    let text = |f: &str| e[f].as_str().unwrap_or_default().to_owned();
+    let fallback = if code == "key_limit_held" { 5 } else { 60 };
+    MeterError::KeyLimit(Box::new(KeyLimitRefusal {
+        code,
+        period: text("period"),
+        reason: text("reason"),
+        requested_micro: int(e, "requested_micro"),
+        used_micro: int(e, "used_micro"),
+        held_micro: int(e, "held_micro"),
+        limit_micro: int(e, "limit_micro"),
+        available_micro: int(e, "available_micro"),
+        resets_at: text("resets_at"),
+        retry_after_secs: e["retry_after_secs"].as_u64().unwrap_or(fallback).max(1),
+    }))
 }
 
 enum Refusal {
@@ -462,6 +494,13 @@ fn reserve_refusal(status: StatusCode, body: &Value) -> MeterError {
             requested_micro: int(e, "requested_micro"),
             limit_micro: int(e, "limit_micro"),
         },
+        (StatusCode::PAYMENT_REQUIRED, "member_cap_exceeded") => MeterError::MemberCap {
+            requested_micro: int(e, "requested_micro"),
+            used_micro: int(e, "used_micro"),
+            cap_micro: int(e, "cap_micro"),
+        },
+        (StatusCode::TOO_MANY_REQUESTS, "key_limit_exceeded") => key_limit("key_limit_exceeded", e),
+        (StatusCode::TOO_MANY_REQUESTS, "key_limit_held") => key_limit("key_limit_held", e),
         (StatusCode::UNPROCESSABLE_ENTITY, "model_not_priced") => MeterError::ModelNotPriced,
         (StatusCode::FORBIDDEN, "wallet_frozen") => MeterError::WalletFrozen,
         // The hold of this request id was already used: nothing may run on it.
@@ -509,6 +548,10 @@ impl Meter for BillingMeter {
             }
             if let Some(source) = req.source {
                 obj.insert("source".into(), json!(source.as_str()));
+            }
+            // Only an id billing gave (a UUID); anything else is left out, as for platform keys.
+            if let Some(id) = req.api_key_id.as_deref().and_then(key_id) {
+                obj.insert("api_key_id".into(), json!(id));
             }
         }
         let key = match req.attempt {
@@ -718,6 +761,23 @@ impl Meter for BillingMeter {
         )
         .await
         .map(|_| ())
+    }
+
+    async fn set_key_limits(
+        &self,
+        who: &ByokWho<'_>,
+        key_id: &str,
+        limits: &Value,
+    ) -> Result<Value, ConsoleError> {
+        // A PUT of the same limits again is the same result, so it may be retried.
+        self.owner_json(
+            Method::PUT,
+            format!("/v1/service/keys/{}/limits", encode(key_id)),
+            who,
+            Some(owner_body(who, limits.clone())),
+            true,
+        )
+        .await
     }
 
     async fn usage(

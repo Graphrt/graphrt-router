@@ -201,6 +201,12 @@ impl KeyScope<'_> {
         ))
     }
 
+    /// Who sets the daily, weekly and monthly limits: a person for their own keys, only the owner
+    /// for a team's (billing checks it again).
+    fn may_set_limits(&self) -> bool {
+        self.who.team_id.is_none() || self.role == Some(TeamRole::Owner)
+    }
+
     /// The owner billing must name on every key of this scope.
     fn owner(&self) -> String {
         match self.who.team_id {
@@ -285,6 +291,7 @@ pub(crate) async fn list_keys(
         obj.insert("team_id".into(), json!(scope.who.team_id));
         obj.insert("role".into(), json!(scope.role.map(TeamRole::as_str)));
         obj.insert("can_manage".into(), json!(scope.may_manage()));
+        obj.insert("can_set_limits".into(), json!(scope.may_set_limits()));
     }
     Ok(Json(list))
 }
@@ -333,6 +340,70 @@ pub(crate) async fn revoke_key(
     // This process stops accepting the key at once; others within `KEY_TTL`.
     cache.forget_all();
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// The three limits of a key, in micro credits, each `null` for none. A field the router does
+/// not know is refused, so a misspelt limit never clears the others.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LimitsBody {
+    #[serde(default)]
+    daily_micro: Option<i64>,
+    #[serde(default)]
+    weekly_micro: Option<i64>,
+    #[serde(default)]
+    monthly_micro: Option<i64>,
+}
+
+/// Highest limit one period may have (10^9 credits), the same as billing's.
+const MAX_LIMIT_MICRO: i64 = 1_000_000_000_000_000;
+
+/// `PUT /v1/keys/{id}/limits`: replace the daily, weekly and monthly limit of a key. A person sets
+/// those of their own keys; for a key of a team only its owner, which billing checks again from
+/// the person's own token. This router forgets the keys it knows, so a key stopped by a limit
+/// starts again at once when the limit is raised.
+pub(crate) async fn set_key_limits(
+    meter: &dyn Meter,
+    cache: &KeyCache,
+    caller: &Caller,
+    headers: &HeaderMap,
+    key_id: &str,
+    body: LimitsBody,
+) -> Result<Json<Value>, ApiError> {
+    let scope = key_scope(caller, headers)?;
+    if !scope.may_set_limits() {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "forbidden_role",
+            "only the owner of the team can set the limits of its API keys",
+        ));
+    }
+    if uuid::Uuid::parse_str(key_id).is_err() {
+        return Err(console_error(&ConsoleError::NotFound));
+    }
+    for v in [body.daily_micro, body.weekly_micro, body.monthly_micro]
+        .into_iter()
+        .flatten()
+    {
+        if !(1..=MAX_LIMIT_MICRO).contains(&v) {
+            return Err(ApiError::invalid_request(
+                "invalid_limit",
+                "a limit is a positive number of micro credits (at most 10^15), or null for none",
+            ));
+        }
+    }
+    let limits = json!({
+        "daily_micro": body.daily_micro,
+        "weekly_micro": body.weekly_micro,
+        "monthly_micro": body.monthly_micro,
+    });
+    let set = meter
+        .set_key_limits(&scope.who, key_id, &limits)
+        .await
+        .map_err(|e| console_error(&e))?;
+    cache.forget_all();
+    Ok(Json(set))
 }
 
 #[derive(Debug, Deserialize)]

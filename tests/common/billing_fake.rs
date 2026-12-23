@@ -31,6 +31,8 @@ pub struct Hold {
     pub status: HoldStatus,
     pub charged: i64,
     pub outcome: String,
+    /// The `api_key_id` the hold was asked with.
+    pub api_key_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +131,10 @@ struct FakeKey {
     label: String,
     secret: String,
     revoked: bool,
+    /// The daily limit, micro credits (the fake keeps only the day; the real billing has three).
+    daily_limit: Option<i64>,
+    /// Charged today on this key.
+    used: i64,
 }
 
 #[derive(Clone)]
@@ -166,6 +172,7 @@ impl FakeBilling {
             .route("/v1/service/keys", post(create_key).get(list_keys))
             .route("/v1/service/keys/verify", post(verify_key))
             .route("/v1/service/keys/{id}", delete(revoke_key))
+            .route("/v1/service/keys/{id}/limits", put(set_key_limits))
             .route("/v1/service/usage", get(usage))
             .route("/v1/trial/claim", post(claim_trial))
             .with_state(inner.clone());
@@ -339,6 +346,15 @@ impl FakeBilling {
     /// Behave like a billing that does not know team keys yet.
     pub fn forget_team_keys(&self) {
         self.inner.lock().unwrap().team_keys_unknown = true;
+    }
+
+    /// Give the key a daily limit (micro credits) and what it already used today.
+    pub fn set_key_daily_limit(&self, key_id: &str, limit: Option<i64>, used: i64) {
+        let mut s = self.inner.lock().unwrap();
+        if let Some(k) = s.keys.iter_mut().find(|k| k.id == key_id) {
+            k.daily_limit = limit;
+            k.used = used;
+        }
     }
 
     /// Every key billing holds, revoked or not: `(owner, created_by, revoked)`.
@@ -571,6 +587,49 @@ fn hold_logic(s: &mut State_, key: &str, body: &Value) -> (u16, Value) {
             json!({"requested_micro": amount, "limit_micro": limit, "resumable": false}),
         );
     }
+    // A key limit, like billing's `docs/api-key-limits.md` (day only).
+    let api_key_id = body["api_key_id"].as_str().map(str::to_owned);
+    if let Some(id) = &api_key_id {
+        let Some(k) = s.keys.iter().find(|k| &k.id == id).cloned() else {
+            return err(400, "invalid_request", json!({}));
+        };
+        if let Some(limit) = k.daily_limit {
+            let held: i64 = s
+                .holds
+                .values()
+                .filter(|h| h.status == HoldStatus::Open && h.api_key_id.as_ref() == Some(id))
+                .map(|h| h.amount)
+                .sum();
+            let left = limit - k.used;
+            let reason = if left <= 0 {
+                Some("used_up")
+            } else if amount > left {
+                Some("too_large")
+            } else if amount > left - held {
+                Some("held")
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                let (code, retry) = if reason == "held" {
+                    ("key_limit_held", 5)
+                } else {
+                    ("key_limit_exceeded", 3600)
+                };
+                return err(
+                    429,
+                    code,
+                    json!({
+                        "period": "daily", "reason": reason, "requested_micro": amount,
+                        "used_micro": k.used, "held_micro": held, "limit_micro": limit,
+                        "available_micro": (left - held).max(0),
+                        "resets_at": "2026-12-07T17:00:00Z", "retry_after_secs": retry,
+                        "resumable": false,
+                    }),
+                );
+            }
+        }
+    }
     let avail = available(s, &wallet);
     if amount > avail {
         return err(
@@ -589,6 +648,7 @@ fn hold_logic(s: &mut State_, key: &str, body: &Value) -> (u16, Value) {
             status: HoldStatus::Open,
             charged: 0,
             outcome: String::new(),
+            api_key_id,
         },
     );
     let reply = (
@@ -683,6 +743,11 @@ fn commit_logic(s: &mut State_, key: &str, id: &str, body: &Value) -> (u16, Valu
         h.status = HoldStatus::Committed;
         h.charged = charged;
         h.outcome = body["outcome"].as_str().unwrap_or("").to_owned();
+    }
+    if let Some(id) = &hold.api_key_id
+        && let Some(k) = s.keys.iter_mut().find(|k| &k.id == id)
+    {
+        k.used += charged;
     }
     *s.wallets.entry(hold.owner.clone()).or_insert(0) -= charged;
     let reply = (
@@ -938,6 +1003,8 @@ async fn create_key(
         label: body["label"].as_str().unwrap_or("").to_owned(),
         secret: format!("grt_{:064x}", s.next_id),
         revoked: false,
+        daily_limit: None,
+        used: 0,
     };
     let mut view = key_view(&key);
     view["key"] = json!(key.secret);
@@ -983,6 +1050,12 @@ async fn verify_key(
     match s.keys.iter().find(|k| !k.revoked && k.secret == presented) {
         Some(k) => {
             let mut v = json!({ "account_id": k.account, "key_id": k.id });
+            if let Some(limit) = k.daily_limit.filter(|l| k.used >= *l) {
+                v["limit_reached"] = json!({
+                    "period": "daily", "used_micro": k.used, "limit_micro": limit,
+                    "resets_at": "2026-12-07T17:00:00Z",
+                });
+            }
             if let (Some(team), Some(maker)) = (k.account.strip_prefix("team:"), &k.created_by) {
                 v["team_id"] = json!(team);
                 v["created_by"] = json!(maker);
@@ -1019,6 +1092,39 @@ async fn revoke_key(
         Some(k) => {
             k.revoked = true;
             StatusCode::NO_CONTENT.into_response()
+        }
+        None => respond(err(404, "key_not_found", json!({}))),
+    }
+}
+
+async fn set_key_limits(
+    State(st): State<Arc<Mutex<State_>>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if !service_ok(&headers) {
+        return respond(err(401, "unauthorized", json!({})));
+    }
+    let mut s = st.lock().unwrap();
+    log_proof(&mut s, "/v1/service/keys/{id}/limits", &headers, &body);
+    let (account, _) = key_owner(
+        &s,
+        body["account_id"].as_str().unwrap_or(""),
+        body["team_id"].as_str(),
+    );
+    match s
+        .keys
+        .iter_mut()
+        .find(|k| k.id == id && k.account == account)
+    {
+        Some(k) => {
+            k.daily_limit = body["daily_micro"].as_i64();
+            let limits = json!({
+                "daily_micro": body["daily_micro"], "weekly_micro": body["weekly_micro"],
+                "monthly_micro": body["monthly_micro"],
+            });
+            respond((200, json!({ "key_id": id, "limits": limits })))
         }
         None => respond(err(404, "key_not_found", json!({}))),
     }

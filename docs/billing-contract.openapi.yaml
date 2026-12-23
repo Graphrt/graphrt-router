@@ -34,6 +34,15 @@ paths:
         '403': { $ref: '#/components/responses/Error' }
         '409': { $ref: '#/components/responses/Error' }
         '422': { $ref: '#/components/responses/Error' }
+        '429':
+          description: >
+            A limit of the API key refuses the hold: key_limit_exceeded (used up, or the request is
+            larger than what is left; Retry-After until the period resets) or key_limit_held (running
+            requests of the key hold the room; Retry-After 5). Fields period, reason, requested_micro,
+            used_micro, held_micro, limit_micro, available_micro, resets_at, retry_after_secs.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
   /v1/holds/{id}/commit:
     post:
       summary: Charge the real usage and give back the rest of the hold
@@ -469,6 +478,13 @@ components:
           description: >
             Optional. Which product the request came from (a service token, the Desktop app, an API
             key, the web console). Kept on the usage record; a value outside the list is a 400.
+        api_key_id:
+          type: string
+          format: uuid
+          description: >
+            Optional. The id (from keys/verify) of the grt_ key the request came with. It must be a key
+            of this wallet (else 400). Billing counts the request for the key and refuses the hold with
+            429 when it does not fit a limit of the key (billing's docs/api-key-limits.md).
         estimate:
           type: object
           required: [provider, model, input_tokens, max_output_tokens]

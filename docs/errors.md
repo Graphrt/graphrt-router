@@ -18,7 +18,9 @@ prose after the word may change. Errors inside a stream have the same shape (`da
 |---|---|---|---|
 | `insufficient_credit` | 402 | Not enough credit for this request | `requested_micro`, `available_micro`, `resumable` (true: top up and send the same step again) |
 | `trial_hold_limit_exceeded` | 402 | Bigger than the per request limit of the free credit (12.000 credits). Topping up lifts it | `requested_micro`, `limit_micro`, `resumable: false` |
-| `member_cap_exceeded` | 402 | The team owner's monthly limit for this member is reached | `resumable: false` |
+| `member_cap_exceeded` | 402 | The team owner's monthly limit for this member is reached | `requested_micro`, `used_micro`, `cap_micro`, `resumable: false` |
+| `key_limit_exceeded` | 429 | A daily, weekly or monthly limit the owner set on this API key is used up, or this request may cost more than what is left of it (`reason`: `used_up`, `too_large`). Type `billing_error`, `x-should-retry: false` and `Retry-After` until the period resets (00.00 WIB; a week starts on Monday, a month on the 1st): asking again sooner cannot pass. A lower `max_tokens` may fit a `too_large` | `period`, `reason`, `requested_micro`, `used_micro` (charged in the period), `held_micro`, `limit_micro`, `available_micro`, `resets_at`, `resumable: false` |
+| `key_limit_held` | 429 | This request fits what is left of the key's limit, but requests of the key still running hold that room for now. Type `rate_limit_error`, `Retry-After: 5`, no `x-should-retry`: retrying is right | as `key_limit_exceeded` |
 | `confirm_required` | 402 | The request is a large part of the balance. Send the same request again with `x-graphrt-confirm: <confirm_token>` | `estimate_micro`, `balance_micro`, `estimate_credits_max`, `estimate_idr_max`, `balance_credits`, `balance_idr` (whole credits and rupiah, 1 credit = Rp 1: the hold rounded up, the balance rounded down; the hold is the worst case, a call usually costs less; no lower figure yet), `threshold_pct`, `confirm_token`, `confirm_expires_in_secs`, `confirm_rejected` (why a token you sent was refused: `invalid`, `expired`, `not_for_this_request`, `already_used`), `run_confirm` (true: the request named a run, so confirming covers the rest of the run), `run_confirm_ended` (why the confirmation of the run no longer covers this call: `exhausted`, `expired`) |
 | `wallet_frozen` | 403 | The wallet is frozen (for example a deleted team) | |
 | `model_not_available` | 404 | The model has no price, so it is not sold | |
@@ -173,7 +175,7 @@ A client that does not send a run id behaves exactly as before.
 
 ### A smaller hold instead of a refusal
 
-`insufficient_credit` and `trial_hold_limit_exceeded` come from the hold, which is the worst case of the
+`insufficient_credit`, `trial_hold_limit_exceeded` and `key_limit_exceeded` (`too_large`) come from the hold, which is the worst case of the
 request (all of `max_tokens` at the price of the model). A client that sends `x-graphrt-fit-output: balance`
 (or a deployment with `ROUTER_FIT_OUTPUT_DEFAULT=1`; a client can send `none` to refuse it) is not refused
 for that: the router asks billing for the same hold with a lower `max_tokens`, up to three more times,
