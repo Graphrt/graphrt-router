@@ -100,6 +100,7 @@ off (never use it on a public address).
 | `ROUTER_RATE_PER_MIN`, `ROUTER_RATE_BURST` | 120, 30 | Token bucket per account (and per user named by a service). 0 per minute = off |
 | `ROUTER_TEAM_RATE_PER_MIN`, `ROUTER_TEAM_RATE_BURST` | 600, 100 | Per team named by a service caller |
 | `ROUTER_IP_RATE_PER_MIN`, `ROUTER_IP_RATE_BURST` | 300, 60 | Per client address, checked before any token |
+| `ROUTER_LOG_BYOK_OWNER` | off | Name the owner and actor in the log line of **every** request paid with the caller's own provider key (stored in the console or sent in `x-graphrt-provider-key`), on every path, and the known owners (at most 20 a minute) in the summary of refused requests. Off, such a line names its owner only where it did before (a team, or an owner a service names), and leaves out `api_key_id` and `run_id` when it names nobody. Personal data: turn it on only once the privacy page says the router records it. See "Logs" |
 | `ROUTER_CLIENT_IP_HEADER` | none | Header the edge sets with the client address (`cf-connecting-ip`). Set it only when every request comes through an edge that overwrites it; otherwise the peer address is used |
 | `ANTHROPIC_API_KEY` | none | Provider key. Without it only requests that bring their own key work |
 | `ANTHROPIC_WORKSPACE_ID` | none | Sent as `anthropic-workspace-id` on calls made with the router's own key. A key that is not tied to one workspace needs it (Anthropic answers 400 without). Not sent with a key the caller brings |
@@ -336,11 +337,35 @@ curl -si localhost:8080/v1/chat/completions -H 'authorization: Bearer t' -H 'x-g
 
 ## Logs
 
-One line per request, metadata only: request id, owner and actor ids, provider, model, token
+One line per request (`request done`), metadata only: request id, owner and actor ids, provider, model, token
 counts, latency, outcome, error code. No message text, no answer text, no keys. The request types
 print sizes only in `Debug`, and a test captures all log output at TRACE level while real
 requests (with canary text in the prompt, the answer, an error and the key) run through, and
-fails if any canary shows up.
+fails if any canary shows up. An owner, actor or run id that looks like an email is written as
+`[email-redacted]`. Catalyst HQ reads these fields with Logs Insights: a field may be added, never
+renamed or removed.
+
+Fields that say where a request came from and how it was paid:
+
+| Field | Type | When | Meaning |
+|---|---|---|---|
+| `source` | string | every line | `studio`, `desktop`, `api_key`, `console`, `claude_code`: the same word billing is told |
+| `paid_with` | string | once known (a `/v1/messages` request refused before its payer is known has none, unless it sent a key) | `credit`, `stored_key` (the key stored in the console), `header_key` (`x-graphrt-provider-key`) |
+| `api_key_id` | string | a request with a `grt_` key | The key's id from billing, never the key |
+| `run_id` | string | a request with `x-graphrt-run-id` | The agent run |
+| `http_status` | number | every line | What the caller got; 200 for a stream that started |
+
+On a line paid with the caller's own key, the owner and actor are only named with
+`ROUTER_LOG_BYOK_OWNER` on (or where they were named before it existed), and `api_key_id` and
+`run_id` are left out of a line that names no owner. The `provider did not answer` line of a failed
+attempt says `byok` (true when the attempt used the caller's key).
+
+Requests turned away before they have a line (at the token check and rate limits, an Anthropic
+credential on `/v1/messages`, and a request on the caller's own key refused before its line: route
+fee not covered, key limit used up) are counted in memory and written as **one line per minute**,
+`requests refused before a request line` (target `graphrt_router::refusals`): `total`, `counts`
+(`code:count`, comma separated), and with `ROUTER_LOG_BYOK_OWNER` on `owners` (known owners only, at
+most 20) and `owners_left_out`. No address is counted or written.
 
 ## Layout
 

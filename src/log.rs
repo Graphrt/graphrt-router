@@ -1,6 +1,9 @@
 //! The one request log line. It carries metadata only: ids, model, token counts, latency,
 //! outcome. No message text, no answer text, no keys. Request types print sizes in `Debug`,
 //! so nothing else in the crate can leak text by accident either.
+//!
+//! Catalyst HQ reads these lines with Logs Insights (`fields.owner`, `fields.outcome`,
+//! `fields.source`, ...). A field may be added, never renamed or removed.
 
 use std::borrow::Cow;
 use std::time::Duration;
@@ -15,6 +18,43 @@ pub fn loggable_id(id: &str) -> Cow<'_, str> {
         Cow::Borrowed("[email-redacted]")
     } else {
         Cow::Borrowed(id)
+    }
+}
+
+/// How a request is paid, as the `paid_with` field of its line says it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaidWith {
+    /// The wallet's credit and the router's (or a platform) key.
+    Credit,
+    /// The provider key the owner stored in the console (hosted BYOK).
+    StoredKey,
+    /// The provider key the caller sent with the call (`x-graphrt-provider-key`).
+    HeaderKey,
+}
+
+impl PaidWith {
+    /// From what the request brought: a key in the header wins over a stored one.
+    pub fn of(header_key: bool, stored_key: bool) -> Self {
+        if header_key {
+            Self::HeaderKey
+        } else if stored_key {
+            Self::StoredKey
+        } else {
+            Self::Credit
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Credit => "credit",
+            Self::StoredKey => "stored_key",
+            Self::HeaderKey => "header_key",
+        }
+    }
+
+    /// Paid with a provider key of the caller's own (BYOK).
+    pub const fn is_own_key(self) -> bool {
+        !matches!(self, Self::Credit)
     }
 }
 
@@ -77,11 +117,34 @@ pub struct RequestLog<'a> {
     /// The id of the platform key the provider was called with (`platform_keys.rs`). Never the
     /// key itself.
     pub platform_key: Option<&'a str>,
+    /// Which product the request came from, the same word billing is told (`UsageSource`).
+    pub source: Option<&'a str>,
+    /// How the request is paid. `None` while that is not known yet (a `/v1/messages` request
+    /// refused before its payer was worked out).
+    pub paid_with: Option<PaidWith>,
+    /// The id of the caller's `grt_` key (from billing's `keys/verify`). Never the key itself.
+    pub api_key_id: Option<&'a str>,
+    /// The agent run the request belongs to (`x-graphrt-run-id`).
+    pub run_id: Option<&'a str>,
+    /// The HTTP status the caller got. 200 for a stream that started, whatever happened later.
+    pub http_status: u16,
 }
 
 impl RequestLog<'_> {
+    /// The ids that point to the owner (`api_key_id`, `run_id`) are only on a line that names
+    /// the owner, or that is paid with credit (whose owner billing has anyway). On a line paid
+    /// with the caller's own key that names nobody (`ROUTER_LOG_BYOK_OWNER` off), they are left
+    /// out, so the owner cannot be found through them either.
+    fn may_link_owner(&self) -> bool {
+        !self.byok || self.owner.is_some()
+    }
+
     pub fn emit(&self) {
         let latency_ms = u64::try_from(self.latency.as_millis()).unwrap_or(u64::MAX);
+        let linked = self.may_link_owner();
+        let api_key_id = self.api_key_id.filter(|_| linked);
+        // A service chooses its run ids, so one could be an email: it gets the owner's treatment.
+        let run_id = self.run_id.filter(|_| linked).map(loggable_id);
         tracing::info!(
             target: "graphrt_router::request",
             request_id = self.request_id,
@@ -121,6 +184,11 @@ impl RequestLog<'_> {
             passed_over = self.route.and_then(|r| r.passed_over.as_deref()),
             sticky = self.route.and_then(|r| r.sticky),
             platform_key_id = self.platform_key,
+            source = self.source,
+            paid_with = self.paid_with.map(PaidWith::as_str),
+            api_key_id,
+            run_id = run_id.as_deref(),
+            http_status = self.http_status,
             "request done"
         );
     }
@@ -128,7 +196,59 @@ impl RequestLog<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::loggable_id;
+    use super::{PaidWith, RequestLog, loggable_id};
+    use crate::provider::Usage;
+    use std::time::Duration;
+
+    fn line(byok: bool, owner: Option<&str>) -> RequestLog<'_> {
+        RequestLog {
+            request_id: "req_1",
+            provider: "anthropic",
+            model: "claude-haiku-5-5",
+            owner,
+            actor: owner,
+            stream: false,
+            byok,
+            outcome: "ok",
+            error_code: None,
+            usage: Usage::default(),
+            usage_estimated: false,
+            latency: Duration::ZERO,
+            reasoning_effort: None,
+            first_token_ms: None,
+            thinking_started_ms: None,
+            request_first_token_ms: None,
+            route: None,
+            platform_key: None,
+            source: Some("api_key"),
+            paid_with: Some(PaidWith::of(byok, false)),
+            api_key_id: Some("6f1c0b7e-0000-4000-8000-000000000001"),
+            run_id: Some("run_1"),
+            http_status: 200,
+        }
+    }
+
+    #[test]
+    fn ids_that_lead_to_the_owner_follow_the_owner_on_an_own_key_line() {
+        assert!(
+            line(false, None).may_link_owner(),
+            "credit: billing has the owner anyway"
+        );
+        assert!(line(false, Some("acct_1")).may_link_owner());
+        assert!(
+            line(true, Some("acct_1")).may_link_owner(),
+            "the owner is named"
+        );
+        assert!(!line(true, None).may_link_owner(), "own key, nobody named");
+    }
+
+    #[test]
+    fn paid_with_words() {
+        assert_eq!(PaidWith::of(true, true).as_str(), "header_key");
+        assert_eq!(PaidWith::of(false, true).as_str(), "stored_key");
+        assert_eq!(PaidWith::of(false, false).as_str(), "credit");
+        assert!(PaidWith::StoredKey.is_own_key() && !PaidWith::Credit.is_own_key());
+    }
 
     #[test]
     fn an_email_is_never_logged_and_an_opaque_id_is() {

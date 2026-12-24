@@ -23,6 +23,7 @@ pub mod openai;
 pub mod platform_keys;
 pub mod provider;
 pub mod ratelimit;
+pub mod refusals;
 pub mod routing;
 pub mod savings;
 pub mod shutdown;
@@ -228,6 +229,12 @@ pub fn start_platform_keys(
         source,
         std::time::Duration::from_secs(billing.platform_keys_refresh_secs),
     )))
+}
+
+/// Start the task that writes the summary of refused requests once a minute (`refusals.rs`).
+/// Needs a running runtime. Abort it at shutdown, then flush [`app::AppState::refusals`].
+pub fn start_refusal_summary(state: &app::AppState) -> tokio::task::JoinHandle<()> {
+    refusals::spawn_summary(state.refusals(), refusals::WINDOW)
 }
 
 /// Start the task that reads the routing file again when it changes. Needs a running runtime,

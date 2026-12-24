@@ -1,6 +1,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
-//! F16: a caller that sends an email as its user id, a client address and a prompt leaves none
-//! of the three in the log, on the normal line and on the `commit_failed` line. Own test
+//! F16: a caller that sends an email as its user id (and as its run id), a client address and a
+//! prompt leaves none of the three in the log, on the normal line (with the RTR-01 fields) and on
+//! the `commit_failed` line. Own test
 //! binary on purpose: the capturing subscriber is thread local.
 
 mod common;
@@ -85,6 +86,8 @@ async fn email_ip_and_prompt_never_reach_the_log() {
             })),
             &[
                 ("x-graphrt-user", EMAIL),
+                // A service picks its run ids: an email there is redacted like an owner (RTR-01).
+                ("x-graphrt-run-id", EMAIL),
                 ("cf-connecting-ip", IP),
                 ("x-forwarded-for", IP),
             ],
@@ -106,6 +109,14 @@ async fn email_ip_and_prompt_never_reach_the_log() {
     assert!(logs.contains("commit_failed"), "{logs}");
     // The owner is still marked, only the address is gone.
     assert!(logs.contains("[email-redacted]"), "{logs}");
+    let line: serde_json::Value = logs
+        .lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|l| l["fields"]["message"] == "request done")
+        .expect("the request line");
+    assert_eq!(line["fields"]["run_id"], "[email-redacted]");
+    assert_eq!(line["fields"]["source"], "studio");
+    assert_eq!(line["fields"]["paid_with"], "credit");
     for secret in [EMAIL, "kantor-canary", "orang.privat", IP, PROMPT] {
         assert!(!logs.contains(secret), "the log holds {secret:?}:\n{logs}");
     }

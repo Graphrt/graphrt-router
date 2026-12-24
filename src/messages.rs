@@ -45,7 +45,7 @@ use crate::config::{Config, CreditWallet};
 use crate::error::ApiError;
 use crate::estimate;
 use crate::fit::{self, OutputFit, Probe};
-use crate::log::RequestLog;
+use crate::log::{PaidWith, RequestLog};
 use crate::meter::{
     ByokWho, Meter, MeterError, OwnerKind, Principal, Reservation, ReserveRequest, UsageSource,
 };
@@ -109,9 +109,9 @@ pub fn routes(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/messages", post(messages))
         .route("/messages/count_tokens", post(count_tokens))
-        .route_layer(middleware::from_fn_with_state(state, app::guard))
+        .route_layer(middleware::from_fn_with_state(state.clone(), app::guard))
         // Before the token check: an Anthropic credential is refused here and never sent on.
-        .route_layer(middleware::from_fn(foreign_credentials))
+        .route_layer(middleware::from_fn_with_state(state, foreign_credentials))
         .layer(middleware::from_fn(anthropic_errors))
 }
 
@@ -127,7 +127,8 @@ async fn count_tokens() -> ApiError {
 
 /// Claude Code sends whatever credential it has. One of Anthropic's (an API key or a claude.ai
 /// login, both `sk-ant-...`) must not be passed to anybody: refused at once, with what to do.
-async fn foreign_credentials(req: Request, next: Next) -> Response {
+/// Counted with the other refusals at the door (`refusals.rs`).
+async fn foreign_credentials(State(state): State<AppState>, req: Request, next: Next) -> Response {
     let bearer = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -142,6 +143,7 @@ async fn foreign_credentials(req: Request, next: Next) -> Response {
     if bearer.is_some_and(|t| t.starts_with("sk-ant-"))
         || api_key.is_some_and(|t| t.starts_with("sk-ant-"))
     {
+        state.note_refusal("anthropic_credential_refused");
         return ApiError::new(
             StatusCode::UNAUTHORIZED,
             "authentication_error",
@@ -151,6 +153,7 @@ async fn foreign_credentials(req: Request, next: Next) -> Response {
         .into_response();
     }
     if bearer.is_none() && api_key.is_some() {
+        state.note_refusal("invalid_token");
         return ApiError::new(
             StatusCode::UNAUTHORIZED,
             "authentication_error",
@@ -266,18 +269,32 @@ struct Facts {
     stream: bool,
     byok: bool,
     principal: Option<Principal>,
+    /// Who the line names when `principal` is not set: with `ROUTER_LOG_BYOK_OWNER` on, the
+    /// owner as the door checked it (most requests here are on the caller's own key).
+    log_owner: Option<Principal>,
+    /// `None` until the payer is known.
+    paid_with: Option<PaidWith>,
+    api_key_id: Option<String>,
     started: Instant,
     platform_key: Option<String>,
 }
 
 impl Facts {
-    fn log(&self, outcome: &str, error_code: Option<&str>, usage: Usage, estimated: bool) {
+    fn log(
+        &self,
+        outcome: &str,
+        error_code: Option<&str>,
+        usage: Usage,
+        estimated: bool,
+        http_status: u16,
+    ) {
+        let named = self.principal.as_ref().or(self.log_owner.as_ref());
         RequestLog {
             request_id: &self.request_id,
             provider: PROVIDER,
             model: &self.model,
-            owner: self.principal.as_ref().map(|p| p.owner_ref.as_str()),
-            actor: self.principal.as_ref().map(|p| p.actor.as_str()),
+            owner: named.map(|p| p.owner_ref.as_str()),
+            actor: named.map(|p| p.actor.as_str()),
             stream: self.stream,
             byok: self.byok,
             outcome,
@@ -291,12 +308,23 @@ impl Facts {
             request_first_token_ms: None,
             route: None,
             platform_key: self.platform_key.as_deref(),
+            source: Some(UsageSource::ClaudeCode.as_str()),
+            paid_with: self.paid_with,
+            api_key_id: self.api_key_id.as_deref(),
+            run_id: None,
+            http_status,
         }
         .emit();
     }
 
     fn fail(&self, err: ApiError) -> ApiError {
-        self.log("error", Some(err.code()), Usage::default(), false);
+        self.log(
+            "error",
+            Some(err.code()),
+            Usage::default(),
+            false,
+            err.status().as_u16(),
+        );
         err
     }
 }
@@ -365,12 +393,20 @@ async fn run(
         .ok_or_else(|| bad("invalid_model", "model is required"))?
         .to_owned();
     let stream = obj.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let header_key = header_str(headers, app::HEADER_PROVIDER_KEY).is_some();
     let mut facts = Facts {
         request_id: request_id.to_owned(),
         model: model.clone(),
         stream,
-        byok: false,
+        // A key in the header is the caller's own, before anything else is known.
+        byok: header_key,
         principal: None,
+        log_owner: state
+            .log_byok_owner()
+            .then(|| app::known_owner(headers, caller))
+            .flatten(),
+        paid_with: header_key.then_some(PaidWith::HeaderKey),
+        api_key_id: used_key.as_ref().map(|k| k.id.clone()),
         started,
         platform_key: None,
     };
@@ -390,6 +426,11 @@ async fn run(
         .await
         .map_err(|e| facts.fail(e))?;
     facts.byok = payer.byok();
+    facts.paid_with = Some(match &payer {
+        Payer::OwnKey(_) => PaidWith::HeaderKey,
+        Payer::Hosted { .. } => PaidWith::StoredKey,
+        Payer::Credit => PaidWith::Credit,
+    });
     let meter = state.meter();
     let limits = state.limits();
     let upstream = state.messages();
@@ -493,12 +534,13 @@ async fn run(
             if let Some((r, _)) = &held {
                 release(meter, r).await;
             }
-            let code = res.status().as_u16().to_string();
+            let status = res.status().as_u16();
             facts.log(
                 "error",
-                Some(&format!("upstream_{code}")),
+                Some(&format!("upstream_{status}")),
                 Usage::default(),
                 false,
+                status,
             );
             return Ok(res);
         }
@@ -1122,12 +1164,14 @@ struct Settle {
 }
 
 impl Settle {
+    /// `status` is what the caller got (Anthropic's, passed on).
     async fn done(
         self,
         rep: Reported,
         outcome: &'static str,
         estimated: bool,
         error: Option<&str>,
+        status: StatusCode,
     ) {
         if self.settler.is_some() && (rep.cache_write_1h > 0 || rep.web_searches > 0) {
             // Should not happen: credit refuses both. Said so billing can be checked by hand.
@@ -1145,15 +1189,21 @@ impl Settle {
         if let Some(r) = &self.report {
             r.send(&self.facts, rep.usage, outcome, estimated);
         }
-        self.facts.log(outcome, error, rep.usage, estimated);
+        self.facts
+            .log(outcome, error, rep.usage, estimated, status.as_u16());
     }
 
-    async fn nothing(self, error: &str) {
+    async fn nothing(self, error: &str, status: StatusCode) {
         if let Some(s) = &self.settler {
             s.release().await;
         }
-        self.facts
-            .log("error", Some(error), Usage::default(), false);
+        self.facts.log(
+            "error",
+            Some(error),
+            Usage::default(),
+            false,
+            status.as_u16(),
+        );
     }
 }
 
@@ -1212,7 +1262,9 @@ async fn whole(res: reqwest::Response, settle: Settle) -> Response {
     let bytes = match tokio::time::timeout(ANSWER_TIMEOUT, res.bytes()).await {
         Ok(Ok(b)) => b,
         _ => {
-            settle.nothing("provider_unavailable").await;
+            settle
+                .nothing("provider_unavailable", StatusCode::BAD_GATEWAY)
+                .await;
             return ApiError::new(
                 StatusCode::BAD_GATEWAY,
                 "server_error",
@@ -1229,7 +1281,7 @@ async fn whole(res: reqwest::Response, settle: Settle) -> Response {
         rep.usage.input = settle.input_estimate;
         rep.usage.output = estimate::text_tokens(len(&parsed["content"].to_string()));
     }
-    settle.done(rep, "ok", estimated, None).await;
+    settle.done(rep, "ok", estimated, None, status).await;
     let mut out = Response::new(Body::from(bytes));
     *out.status_mut() = status;
     *out.headers_mut() = headers;
@@ -1308,9 +1360,9 @@ fn pump(res: reqwest::Response, settle: Settle, max_stream: Duration) -> Respons
             && rep.usage.output == 0
             && matches!(end, End::ClientGone)
         {
-            settle.nothing("client_disconnected").await;
+            settle.nothing("client_disconnected", status).await;
         } else {
-            settle.done(rep, outcome, estimated, error).await;
+            settle.done(rep, outcome, estimated, error, status).await;
         }
     });
     let mut out = Response::new(Body::from_stream(ReceiverStream { rx }));

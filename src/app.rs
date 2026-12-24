@@ -31,7 +31,7 @@ use crate::confirm::{self, Confirmer, RunCover, RunKey};
 use crate::error::ApiError;
 use crate::estimate;
 use crate::fit::{self, OutputFit, Probe};
-use crate::log::{RequestLog, RouteInfo};
+use crate::log::{PaidWith, RequestLog, RouteInfo};
 use crate::meter::{
     ByokWho, CommitRequest, Meter, MeterError, OwnerKind, Principal, Reservation, ReserveRequest,
     ServedBy, Settlement, UsageSource,
@@ -125,6 +125,10 @@ pub struct AppState {
     models_cache: Arc<tokio::sync::Mutex<ModelsCache>>,
     /// `/v1/messages`: where Anthropic is and who may pay it with credit.
     messages: Arc<crate::messages::Upstream>,
+    /// Refusals that have no request line of their own, written once a minute (`refusals.rs`).
+    refusals: Arc<crate::refusals::RefusalTally>,
+    /// `ROUTER_LOG_BYOK_OWNER`: name the owner of every request paid with the caller's own key.
+    log_byok_owner: bool,
 }
 
 impl AppState {
@@ -169,7 +173,22 @@ impl AppState {
             models_cache: Arc::new(tokio::sync::Mutex::new(None)),
             drain: Drain::default(),
             messages: Arc::new(crate::messages::Upstream::from_config(config)),
+            refusals: Arc::new(crate::refusals::RefusalTally::new(config.log_byok_owner)),
+            log_byok_owner: config.log_byok_owner,
         }
+    }
+
+    /// The refusals counted for the summary line (`refusals.rs`).
+    pub fn refusals(&self) -> Arc<crate::refusals::RefusalTally> {
+        Arc::clone(&self.refusals)
+    }
+
+    pub(crate) fn log_byok_owner(&self) -> bool {
+        self.log_byok_owner
+    }
+
+    pub(crate) fn note_refusal(&self, code: &'static str) {
+        self.refusals.note(code, None);
     }
 
     pub(crate) fn meter(&self) -> &Arc<dyn Meter> {
@@ -360,16 +379,55 @@ fn check_team_bound(team: &str, headers: &HeaderMap) -> Result<(), ApiError> {
     }
 }
 
+/// A request turned away by the guard, and its owner when the guard already knew it.
+struct Refused {
+    error: ApiError,
+    owner: Option<String>,
+}
+
+/// Boxed, so the `Ok` path of [`admit`] does not carry the size of an error.
+impl From<ApiError> for Box<Refused> {
+    fn from(error: ApiError) -> Self {
+        Box::new(Refused { error, owner: None })
+    }
+}
+
+impl Refused {
+    /// A rate limit refusal of a known owner.
+    fn of(owner: &str) -> impl FnOnce(Duration) -> Box<Self> + '_ {
+        move |wait| {
+            Box::new(Self {
+                error: rate_limited(wait),
+                owner: Some(owner.to_owned()),
+            })
+        }
+    }
+}
+
 /// The guard in front of `/v1`: limit by address, then work out who is calling, then limit
 /// by account (or by team for a service caller). A service token is checked first, then an
-/// account token with collab.
+/// account token with collab. A refusal here has no request line: it is counted for the summary
+/// written once a minute (`refusals.rs`), so a flood of them costs one line.
 pub(crate) async fn guard(
     State(state): State<AppState>,
     mut req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
+    match admit(&state, &mut req).await {
+        Ok(()) => Ok(next.run(req).await),
+        Err(refused) => {
+            state
+                .refusals
+                .note(refused.error.code(), refused.owner.as_deref());
+            Err(refused.error)
+        }
+    }
+}
+
+/// What [`guard`] checks. `Ok` leaves the caller (and the rest) in the request's extensions.
+async fn admit(state: &AppState, req: &mut Request) -> Result<(), Box<Refused>> {
     // Cheap and before anything else: junk from one address must not reach collab.
-    let ip = client_ip(&state, &req);
+    let ip = client_ip(state, req);
     // Per network, not per address: an IPv6 /64 is one client (F12).
     state
         .ip_limit
@@ -388,10 +446,10 @@ pub(crate) async fn guard(
 
     if state.insecure_no_auth {
         req.extensions_mut().insert(Caller::Service);
-        return Ok(next.run(req).await);
+        return Ok(());
     }
     if presented.is_empty() {
-        return Err(ApiError::unauthorized());
+        return Err(ApiError::unauthorized().into());
     }
     // Every entry is compared, so the time does not say which one matched.
     let mut service = false;
@@ -407,18 +465,16 @@ pub(crate) async fn guard(
             check_team_bound(team, req.headers())?;
         }
         // The service names who it speaks for; limit that principal, not the shared token.
-        let key = header_str(req.headers(), HEADER_TEAM)
-            .map(|t| (true, format!("team:{t}")))
-            .or_else(|| {
-                header_str(req.headers(), HEADER_USER).map(|u| (false, format!("acct:{u}")))
-            });
-        if let Some((is_team, key)) = key {
-            let limiter = if is_team {
-                &state.team_limit
+        let named = header_str(req.headers(), HEADER_TEAM)
+            .map(|t| (true, t))
+            .or_else(|| header_str(req.headers(), HEADER_USER).map(|u| (false, u)));
+        if let Some((is_team, owner)) = named {
+            let (limiter, key) = if is_team {
+                (&state.team_limit, format!("team:{owner}"))
             } else {
-                &state.account_limit
+                (&state.account_limit, format!("acct:{owner}"))
             };
-            limiter.check(&key).map_err(rate_limited)?;
+            limiter.check(&key).map_err(Refused::of(owner))?;
         }
         // A token bound to a team is proof for that team (billing checks the same entry).
         if let Some(team) = bound_team {
@@ -426,7 +482,7 @@ pub(crate) async fn guard(
             req.extensions_mut().insert(bound);
         }
         req.extensions_mut().insert(Caller::Service);
-        return Ok(next.run(req).await);
+        return Ok(());
     }
     if crate::console::looks_like_api_key(&presented) {
         let owner = state
@@ -449,12 +505,15 @@ pub(crate) async fn guard(
         // A key of a team is limited as the team, like its service token; a personal key as
         // the account.
         match &owner.team_id {
-            Some(team) => state.team_limit.check(&format!("team:{team}")),
+            Some(team) => state
+                .team_limit
+                .check(&format!("team:{team}"))
+                .map_err(Refused::of(team)),
             None => state
                 .account_limit
-                .check(&format!("acct:{}", owner.account_id)),
-        }
-        .map_err(rate_limited)?;
+                .check(&format!("acct:{}", owner.account_id))
+                .map_err(Refused::of(&owner.account_id)),
+        }?;
         // A key of a team spends that team's wallet and no other: it is scoped to the team, as
         // an operator (it calls models, it tops nothing up), and its requests name the member
         // who made it. Billing checked the key; the team is not taken from any header.
@@ -474,18 +533,18 @@ pub(crate) async fn guard(
             team_scope: owner.team_id,
         };
         req.extensions_mut().insert(Caller::Key(identity));
-        return Ok(next.run(req).await);
+        return Ok(());
     }
     let Some(verifier) = &state.verifier else {
-        return Err(ApiError::unauthorized());
+        return Err(ApiError::unauthorized().into());
     };
     let identity = verifier.verify(&presented).await.map_err(auth_error)?;
     state
         .account_limit
         .check(&format!("acct:{}", identity.account_id))
-        .map_err(rate_limited)?;
+        .map_err(Refused::of(&identity.account_id))?;
     req.extensions_mut().insert(Caller::Account(identity));
-    Ok(next.run(req).await)
+    Ok(())
 }
 
 pub(crate) struct ApiJson<T>(pub(crate) T);
@@ -1010,6 +1069,13 @@ struct Ctx {
     platform_key: Option<String>,
     /// The id of the caller's `grt_` key, told to billing so it counts the request for that key.
     api_key_id: Option<String>,
+    /// Who the log line names when `principal` (the owner billing is told) is not set: the
+    /// owner of a request on credit as the door checked it, before the principal is worked out,
+    /// and, with `ROUTER_LOG_BYOK_OWNER`, the owner of a request on the caller's own key.
+    log_owner: Option<Principal>,
+    paid_with: PaidWith,
+    /// `x-graphrt-run-id`, when it is a valid id.
+    run_id: Option<String>,
 }
 
 /// What a client may be told about how a routed request was served.
@@ -1089,13 +1155,21 @@ impl ServedFacts {
 }
 
 impl Ctx {
-    fn log(&self, outcome: &str, error_code: Option<&str>, usage: Usage, estimated: bool) {
+    fn log(
+        &self,
+        outcome: &str,
+        error_code: Option<&str>,
+        usage: Usage,
+        estimated: bool,
+        http_status: u16,
+    ) {
+        let named = self.principal.as_ref().or(self.log_owner.as_ref());
         RequestLog {
             request_id: &self.request_id,
             provider: self.provider_id,
             model: &self.model,
-            owner: self.principal.as_ref().map(|p| p.owner_ref.as_str()),
-            actor: self.principal.as_ref().map(|p| p.actor.as_str()),
+            owner: named.map(|p| p.owner_ref.as_str()),
+            actor: named.map(|p| p.actor.as_str()),
             stream: self.stream,
             byok: self.byok,
             outcome,
@@ -1111,14 +1185,31 @@ impl Ctx {
                 .map(|(_, waited)| u64::try_from(waited.as_millis()).unwrap_or(u64::MAX)),
             route: self.route.as_ref(),
             platform_key: self.platform_key.as_deref(),
+            source: self.source.map(UsageSource::as_str),
+            paid_with: Some(self.paid_with),
+            api_key_id: self.api_key_id.as_deref(),
+            run_id: self.run_id.as_deref(),
+            http_status,
         }
         .emit();
     }
 
     fn fail(&self, err: ApiError) -> ApiError {
-        self.log("error", Some(err.code()), Usage::default(), false);
+        self.log(
+            "error",
+            Some(err.code()),
+            Usage::default(),
+            false,
+            err.status().as_u16(),
+        );
         err
     }
+}
+
+/// The owner and actor of a request as the door checked them, whether or not billing is told:
+/// what [`principal`] says for a charged request. `None` when the caller names nobody valid.
+pub(crate) fn known_owner(headers: &HeaderMap, caller: &Caller) -> Option<Principal> {
+    principal(headers, caller, true).ok().flatten()
 }
 
 /// Log and header facts about who answered.
@@ -1656,6 +1747,21 @@ async fn chat_completions(
     let wants_json = req.wants_json();
     let byok_key = header_str(&headers, HEADER_PROVIDER_KEY).map(str::to_owned);
     let own_key = byok_key.is_some();
+    let run_id = header_str(&headers, HEADER_RUN)
+        .filter(|v| valid_id(v))
+        .map(str::to_owned);
+    // These refusals come before the request has a line: they are counted for the summary of
+    // refusals instead (`refusals.rs`), with the owner only when `ROUTER_LOG_BYOK_OWNER` is on.
+    let refused_early = |err: ApiError| {
+        let owner = state
+            .log_byok_owner()
+            .then(|| known_owner(&headers, &caller))
+            .flatten();
+        state
+            .refusals
+            .note(err.code(), owner.as_ref().map(|p| p.owner_ref.as_str()));
+        err
+    };
     // An account in `byok` mode uses the provider keys it stored in the console.
     let hosted = hosted_byok(
         &state,
@@ -1664,30 +1770,47 @@ async fn chat_completions(
         &headers,
         own_key,
     )
-    .await?;
+    .await
+    .map_err(refused_early)?;
     if let Some(res) = &hosted
         && !res.can_pay_route
     {
-        return Err(ApiError::new(
-            StatusCode::PAYMENT_REQUIRED,
-            "billing_error",
-            "insufficient_credit",
-            "not enough credit for the route fee of this request",
-        )
-        .with_extra("resumable", json!(true))
-        .with_extra("requested_micro", json!(res.route_fee_micro)));
+        return Err(refused_early(
+            ApiError::new(
+                StatusCode::PAYMENT_REQUIRED,
+                "billing_error",
+                "insufficient_credit",
+                "not enough credit for the route fee of this request",
+            )
+            .with_extra("resumable", json!(true))
+            .with_extra("requested_micro", json!(res.route_fee_micro)),
+        ));
     }
     let byok = own_key || hosted.is_some();
+    let paid_with = PaidWith::of(own_key, hosted.is_some());
     // A request on a provider key of the caller's own holds nothing, so billing never sees it
     // before it runs: a key whose limit is used up is stopped here, from what `keys/verify` said.
     // A request on credit is checked by billing on its hold, exactly.
     if byok && let Some(reached) = used_key.as_ref().and_then(|k| k.limit_reached.as_ref()) {
-        return Err(crate::key_limit::reached_error(
+        return Err(refused_early(crate::key_limit::reached_error(
             reached,
             i64::try_from(now_secs()).unwrap_or(i64::MAX),
             state.limits.console_url.as_deref(),
-        ));
+        )));
     }
+    let source = usage_source(&caller, &headers);
+    // Who the line names. On credit: the owner the hold will be for. On the caller's own key:
+    // nobody unless `ROUTER_LOG_BYOK_OWNER` is on (the payer billing is told, worked out below,
+    // is still named where it was before).
+    let log_owner = if !byok {
+        principal(&headers, &caller, state.meter.charges())
+            .ok()
+            .flatten()
+    } else if state.log_byok_owner() {
+        known_owner(&headers, &caller)
+    } else {
+        None
+    };
 
     // A request that names a real model is never routed. Only the virtual model is.
     let planner = state
@@ -1715,8 +1838,8 @@ async fn chat_completions(
                     request_id: &request_id,
                     provider: "none",
                     model: &model,
-                    owner: None,
-                    actor: None,
+                    owner: log_owner.as_ref().map(|p| p.owner_ref.as_str()),
+                    actor: log_owner.as_ref().map(|p| p.actor.as_str()),
                     stream,
                     byok,
                     outcome: "error",
@@ -1730,6 +1853,11 @@ async fn chat_completions(
                     request_first_token_ms: None,
                     route: None,
                     platform_key: None,
+                    source: Some(source.as_str()),
+                    paid_with: Some(paid_with),
+                    api_key_id: used_key.as_ref().map(|k| k.id.as_str()),
+                    run_id: run_id.as_deref(),
+                    http_status: e.status().as_u16(),
                 }
                 .emit();
                 return Err(e);
@@ -1750,9 +1878,12 @@ async fn chat_completions(
         fit: None,
         first_token: None,
         reasoning_effort: None,
-        source: Some(usage_source(&caller, &headers)),
+        source: Some(source),
         platform_key: None,
         api_key_id: used_key.map(|k| k.id),
+        log_owner,
+        paid_with,
+        run_id,
     };
 
     if planner.is_some() && own_key {
@@ -1956,6 +2087,7 @@ async fn chat_completions(
             .map(|p| p.owner_ref.clone()),
     });
 
+    let job_run_id = ctx.run_id.clone();
     // The rest runs in its own task. A client that hangs up drops this handler, and the
     // reservation must still be settled, so nothing after the reserve may be cancelled with it.
     let job = tokio::spawn(execute(
@@ -1967,9 +2099,7 @@ async fn chat_completions(
         ctx,
         Job {
             principal,
-            run_id: header_str(&headers, HEADER_RUN)
-                .filter(|v| valid_id(v))
-                .map(str::to_owned),
+            run_id: job_run_id,
             skip_scope,
             fit_output: match header_str(&headers, HEADER_FIT_OUTPUT)
                 .map(str::to_ascii_lowercase)
@@ -2067,6 +2197,8 @@ impl ByokReport {
             "outcome": outcome,
             "source": ctx.source.map(UsageSource::as_str),
             "api_key_id": ctx.api_key_id,
+            // The agent run, kept on the usage record (billing 0.1.10, BIL-01).
+            "run_id": ctx.run_id,
         });
         let key = byok_key(&ctx.request_id);
         let meter = Arc::clone(&self.meter);
@@ -2669,7 +2801,7 @@ async fn execute(
                     f.priced_model.clone_from(&p.model);
                 }
                 served_facts.clone_from(&ctx.served);
-                ctx.log("ok", None, usage, estimated);
+                ctx.log("ok", None, usage, estimated, StatusCode::OK.as_u16());
                 if let Some(report) = &job.report {
                     report.send(&ctx, served_tier, usage, "ok", estimated);
                 }
@@ -3085,7 +3217,14 @@ fn stream_response(
             }
         }
         let logged_outcome = if release_hold { "error" } else { outcome };
-        ctx.log(logged_outcome, error_code, charge, estimated);
+        // The stream had started, so the caller got 200 whatever happened after.
+        ctx.log(
+            logged_outcome,
+            error_code,
+            charge,
+            estimated,
+            StatusCode::OK.as_u16(),
+        );
         if let Some(report) = &report
             && !release_hold
         {

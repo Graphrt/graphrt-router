@@ -45,18 +45,21 @@ async fn a_provider_that_did_not_answer_leaves_a_line_with_the_cause_and_no_prom
     let a = MockProvider::with_identity("a", "a-");
     let b = MockProvider::with_identity("b", "b-");
     a.set_down(Some(MockFailure::Timeout));
-    let chain = vec![
-        Candidate {
-            model: "a-main".into(),
-            provider: Arc::new(a),
-            creds: None,
-        },
-        Candidate {
-            model: "b-backup".into(),
-            provider: Arc::new(b),
-            creds: None,
-        },
-    ];
+    let chain_with = |creds: Option<Credentials>| {
+        vec![
+            Candidate {
+                model: "a-main".into(),
+                provider: Arc::new(a.clone()),
+                creds,
+            },
+            Candidate {
+                model: "b-backup".into(),
+                provider: Arc::new(b.clone()),
+                creds: None,
+            },
+        ]
+    };
+    let chain = chain_with(None);
     let request = NormalizedRequest {
         model: "a-main".into(),
         system: None,
@@ -93,5 +96,34 @@ async fn a_provider_that_did_not_answer_leaves_a_line_with_the_cause_and_no_prom
     assert_eq!(f["detail"], "timeout");
     assert_eq!(f["first_token_timeout_secs"], 30);
     assert!(f["elapsed_ms"].is_u64() && f["input_tokens"].is_u64());
+    assert_eq!(f["byok"], false, "the router's own key");
     assert!(!out.contains("a-secret-prompt-text"));
+
+    // The caller's own key, sent with the call or stored in the console (the candidate's own
+    // credentials): the failed attempt says so.
+    let own = Credentials {
+        api_key: Some("sk-CALLERS-OWN-KEY".into()),
+        ..Credentials::default()
+    };
+    for (chain, creds) in [
+        (chain_with(None), own),
+        (
+            chain_with(Some(Credentials {
+                api_key: Some("sk-STORED-KEY".into()),
+                ..Credentials::default()
+            })),
+            Credentials::default(),
+        ),
+    ] {
+        capture.0.lock().unwrap().clear();
+        chat(&chain, &request, &creds, None, &settings)
+            .await
+            .expect("b answered");
+        let out = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        let line: serde_json::Value =
+            serde_json::from_str(out.lines().next().expect("a line")).unwrap();
+        assert_eq!(line["fields"]["message"], "provider did not answer");
+        assert_eq!(line["fields"]["byok"], true, "{out}");
+        assert!(!out.contains("CALLERS-OWN-KEY") && !out.contains("STORED-KEY"));
+    }
 }

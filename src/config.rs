@@ -221,6 +221,12 @@ pub struct Config {
     /// (`ROUTER_MESSAGES_CREDIT_ALLOW`, comma separated `acct:<account id>` and `team:<ws_id>`).
     /// Empty, the default: `/v1/messages` serves the caller's own Anthropic key only (BYOK).
     pub messages_credit_allow: Vec<CreditWallet>,
+    /// Put the owner (and actor) in the log line of every request paid with the caller's own
+    /// provider key, on every path, and the known owners in the summary of refused requests
+    /// (`ROUTER_LOG_BYOK_OWNER`, off unless set to 1, true or yes). Off, a line paid with the
+    /// caller's own key names its owner only where it did before. Turn it on only once the
+    /// privacy page says so.
+    pub log_byok_owner: bool,
 }
 
 /// A wallet allowed to pay `/v1/messages` with credit (`ROUTER_MESSAGES_CREDIT_ALLOW`).
@@ -585,6 +591,7 @@ impl std::fmt::Debug for Config {
             .field("jev", &self.routing.jev.as_ref().map(|j| &j.base_url))
             .field("admin", &self.admin)
             .field("messages_credit_allow", &self.messages_credit_allow.len())
+            .field("log_byok_owner", &self.log_byok_owner)
             .finish()
     }
 }
@@ -880,6 +887,7 @@ impl Config {
                 .filter(|e| !e.is_empty())
                 .map(CreditWallet::parse)
                 .collect::<Result<Vec<_>, _>>()?,
+            log_byok_owner: flag(get("ROUTER_LOG_BYOK_OWNER")),
         })
     }
 }
@@ -897,6 +905,27 @@ mod tests {
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect();
         move |k| map.get(k).cloned()
+    }
+
+    #[test]
+    fn the_owner_of_an_own_key_request_is_not_logged_unless_turned_on() {
+        let base = [("ROUTER_SERVICE_TOKENS", "t")];
+        let c = Config::from_lookup(lookup(&base)).expect("defaults parse");
+        assert!(!c.log_byok_owner, "off by default");
+        for on in ["1", "true", "yes"] {
+            let c = Config::from_lookup(lookup(&[
+                ("ROUTER_SERVICE_TOKENS", "t"),
+                ("ROUTER_LOG_BYOK_OWNER", on),
+            ]))
+            .expect("parses");
+            assert!(c.log_byok_owner, "{on}");
+        }
+        let c = Config::from_lookup(lookup(&[
+            ("ROUTER_SERVICE_TOKENS", "t"),
+            ("ROUTER_LOG_BYOK_OWNER", "0"),
+        ]))
+        .expect("parses");
+        assert!(!c.log_byok_owner);
     }
 
     #[test]
