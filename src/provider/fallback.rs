@@ -255,11 +255,16 @@ fn request_for<'a>(norm: &'a NormalizedRequest, model: &str) -> Cow<'a, Normaliz
 ///
 /// `keys` are the platform keys, `None` for a call with the caller's own key. `attempt` gets the
 /// credentials of the platform key it is to use, or `None` for the usual ones.
+///
+/// `caller_key` is set when the caller sent their own key with the call. A candidate with
+/// credentials of its own (hosted BYOK) is on the caller's key too. Either way a failed attempt
+/// says `byok = true`, so a person's bad key is not read as the provider failing.
 #[allow(clippy::too_many_arguments)]
 async fn run<T, F, Fut>(
     candidates: &[Candidate],
     health: Option<&Health>,
     keys: Option<&KeyRing>,
+    caller_key: bool,
     scope: Option<&str>,
     settings: &FallbackSettings,
     input_tokens: u64,
@@ -334,6 +339,7 @@ where
             }
         }
         let breaker = health.map(|h| h.breaker(cand.provider.id()));
+        let byok = caller_key || cand.creds.is_some();
         // A candidate with the caller's stored key (hosted BYOK) keeps it.
         let ring = keys.filter(|_| cand.creds.is_none());
         // Platform keys of this provider that failed for this request.
@@ -503,6 +509,7 @@ where
                         attempt_timeout_secs = settings.attempt_timeout.as_secs(),
                         status = status_of(&err),
                         platform_key_id = key_id.as_deref(),
+                        byok,
                         "provider did not answer"
                     );
                     // Kept now, so that if the retry is turned away by the breaker the client
@@ -574,6 +581,7 @@ pub async fn chat_in(
         candidates,
         health,
         platform_keys(health, creds),
+        creds.api_key.is_some(),
         scope,
         settings,
         estimate::input_tokens(norm),
@@ -618,6 +626,7 @@ pub async fn chat_stream_in(
         candidates,
         health,
         platform_keys(health, creds),
+        creds.api_key.is_some(),
         scope,
         settings,
         estimate::input_tokens(norm),

@@ -23,6 +23,8 @@ async fn main() -> anyhow::Result<()> {
     let state = graphrt_router::build_state(&config)?;
     graphrt_router::start_routing_reload(&state, &config);
     let platform_keys = graphrt_router::start_platform_keys(&state, &config)?;
+    let refusals = state.refusals();
+    let refusal_summary = graphrt_router::start_refusal_summary(&state);
     let drain = state.drain();
     // The admin API, on a port of its own, only when a key is set (`docs/admin-api.md`).
     let admin = match &config.admin {
@@ -57,5 +59,8 @@ async fn main() -> anyhow::Result<()> {
     if let Some(task) = platform_keys {
         task.abort();
     }
+    // The refusals of the last, unfinished minute are written too.
+    refusal_summary.abort();
+    refusals.flush();
     served
 }

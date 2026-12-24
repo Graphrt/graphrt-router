@@ -207,8 +207,9 @@ A billing service that stores provider keys answers these calls (service token).
   end user presented>` (collab access token or `grt_` key): billing checks it belongs to `account_id` and answers 403
   `proof_required` or `proof_mismatch` otherwise, so the service token alone cannot read stored keys.
 - `POST /v1/service/byok/usage` with `Idempotency-Key` (`byok:<request_id>`): `{account_id, request_id, provider,
-  model, route_tier, tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, tokens_reasoning, outcome, source}`,
-  sent after an answered request. Billing records it and charges the route fee, `{fee_micro, collected_micro,
+  model, route_tier, tokens_in, tokens_out, tokens_cache_read, tokens_cache_write, tokens_reasoning, outcome, source,
+  api_key_id, run_id}`, sent after an answered request. `run_id` is the request's `x-graphrt-run-id` (null without one),
+  kept on the usage record like the `run_id` of a hold (billing 0.1.10; an older billing ignores it). Billing records it and charges the route fee, `{fee_micro, collected_micro,
   free_requests_left}`. It never refuses an answered request. The router sends token counts, never amounts.
 - `GET /v1/service/usage/summary?account_id=&days=`: `{days, models, today, month, free_requests_left, route_fee_micro, free_requests_per_month}` for the
   console dashboard. Rows of `GET /v1/service/usage` carry `byok`.
