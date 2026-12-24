@@ -40,3 +40,7 @@ Its images are in ECR already when it ran before, so a rollback does not build.
   infrastructure (`graphrt-billing` `infra/scripts/deploy.sh`). That script's `services` step also sets
   `RouterImageUri` to the image it just built, so run `build-images.sh` from a current `main` before it.
 - The IAM roles (Graphrt/graphrt-landing-page `deploy/aws/ci`, applied by an operator).
+- Settings of the router container (`ROUTER_*` in the environment), for example `ROUTER_LOG_BYOK_OWNER`: they are in
+  `graphrt-billing` `infra/aws/services.yaml`. `ROUTER_LOG_BYOK_OWNER=1` is written there straight into the router
+  container, so it reaches production with a billing release through its CI; this workflow keeps what the stack has.
+  To turn it off: remove that line in graphrt-billing and release billing through CI.
