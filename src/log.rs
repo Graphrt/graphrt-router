@@ -132,11 +132,13 @@ pub struct RequestLog<'a> {
 
 impl RequestLog<'_> {
     /// The ids that point to the owner (`api_key_id`, `run_id`) are only on a line that names
-    /// the owner, or that is paid with credit (whose owner billing has anyway). On a line paid
-    /// with the caller's own key that names nobody (`ROUTER_LOG_BYOK_OWNER` off), they are left
-    /// out, so the owner cannot be found through them either.
+    /// the owner, or that is known to be paid with credit (whose owner billing has anyway). A
+    /// line paid with the caller's own key, or whose payer is not known yet (a `/v1/messages`
+    /// request refused before it was worked out), is treated as an own key line: when it names
+    /// nobody (`ROUTER_LOG_BYOK_OWNER` off), they are left out, so the owner cannot be found
+    /// through them either.
     fn may_link_owner(&self) -> bool {
-        !self.byok || self.owner.is_some()
+        self.owner.is_some() || self.paid_with == Some(PaidWith::Credit)
     }
 
     pub fn emit(&self) {
@@ -240,6 +242,19 @@ mod tests {
             "the owner is named"
         );
         assert!(!line(true, None).may_link_owner(), "own key, nobody named");
+        let unknown = RequestLog {
+            paid_with: None,
+            ..line(false, None)
+        };
+        assert!(
+            !unknown.may_link_owner(),
+            "payer not known yet, nobody named: treated as an own key"
+        );
+        let unknown_named = RequestLog {
+            paid_with: None,
+            ..line(false, Some("acct_1"))
+        };
+        assert!(unknown_named.may_link_owner(), "the owner is named");
     }
 
     #[test]

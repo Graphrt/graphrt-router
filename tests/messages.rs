@@ -841,13 +841,14 @@ async fn key_of(r: &Rig, who: &str) -> (String, String) {
 const C: i64 = 1_000_000;
 
 #[tokio::test]
-async fn a_key_is_named_on_the_credit_hold_and_on_the_byok_report() {
+async fn a_key_and_a_run_are_named_on_the_credit_hold_and_on_the_byok_report() {
     let r = rig(&[]).await;
+    let run = [("x-graphrt-run-id", "run_7")];
     let (bob_id, bob_key) = key_of(&r, "bob").await;
     let reply = messages(
         &r,
         &bob_key,
-        &[],
+        &run,
         &raw_request("claude-haiku-5-5", false, ""),
     )
     .await;
@@ -856,17 +857,25 @@ async fn a_key_is_named_on_the_credit_hold_and_on_the_byok_report() {
         r.billing.holds()[0].api_key_id.as_deref(),
         Some(bob_id.as_str())
     );
+    let hold = r
+        .billing
+        .calls()
+        .into_iter()
+        .find(|c| c.path == "/v1/holds")
+        .expect("a hold was asked");
+    assert_eq!(hold.body["run_id"], "run_7");
     let (alice_id, alice_key) = key_of(&r, "alice").await;
     let reply = messages(
         &r,
         &alice_key,
-        &[],
+        &run,
         &raw_request("claude-haiku-5-5", false, ""),
     )
     .await;
     assert_eq!(reply.status, 200, "{}", reply.body);
     let usage = r.billing.wait_for_byok_usage(1).await;
     assert_eq!(usage[0].1["api_key_id"], alice_id.as_str());
+    assert_eq!(usage[0].1["run_id"], "run_7");
 }
 
 #[tokio::test]

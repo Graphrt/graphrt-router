@@ -1,11 +1,15 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 //! RTR-01: the request line says where a request came from (`source`), how it was paid
 //! (`paid_with`), which `grt_` key and agent run it belongs to, and what status the caller got.
-//! The owner of a request on the caller's own provider key is only named with
-//! `ROUTER_LOG_BYOK_OWNER` on, on every path (chat with a key in the header, chat with the key
-//! stored in the console, `/v1/messages`); off, such a line names nobody and carries no id that
-//! leads to the owner. The run goes to billing with the BYOK report either way. Own test binary
-//! on purpose: the capturing subscriber is thread local.
+//! The owner of a request on the caller's own provider key is named with `ROUTER_LOG_BYOK_OWNER`
+//! on, on every path (chat with a key in the header, chat with the key stored in the console,
+//! `/v1/messages`). Off, such a line names its owner only where it did before the switch: a
+//! team or user a service names on chat, and the wallet of the BYOK report on a `/v1/messages`
+//! request on the stored key once its payer is worked out. A line that names nobody carries no
+//! id that leads to the owner (`api_key_id`, `run_id`), and neither does a `/v1/messages` line
+//! refused before its payer is known. A request on credit names its owner whatever the switch
+//! says. The run goes to billing with the BYOK report either way. Own test binary on purpose:
+//! the capturing subscriber is thread local.
 
 mod common;
 
@@ -353,6 +357,147 @@ async fn the_new_fields_and_the_byok_owner_switch() {
     let all = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
     assert!(all.contains("request done"));
     for canary in [PROMPT, STORED_KEY, HEADER_KEY, ROUTER_KEY] {
+        assert!(!all.contains(canary), "the log holds {canary}");
+    }
+}
+
+/// A request with a body, as `who`.
+async fn send_as(r: &Rig, method: &str, uri: &str, who: &str, body: Value) -> (StatusCode, Value) {
+    use tower::ServiceExt;
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("authorization", format!("Bearer {who}"))
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    let res = r.router.clone().oneshot(req).await.unwrap();
+    let status = res.status();
+    let bytes = http_body_util::BodyExt::collect(res.into_body())
+        .await
+        .unwrap()
+        .to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+/// Claude Code with a `grt_` key of Alice's byok wallet (key stored in the console), no key in
+/// the header: the switch off and on, answered and refused before and after the payer is known.
+#[tokio::test(flavor = "current_thread")]
+async fn claude_code_on_a_grt_key_of_a_byok_wallet() {
+    let capture = Capture::default();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(capture.clone())
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    for switch in [false, true] {
+        let r = rig(switch).await;
+        alice_byok(&r).await;
+        let (status, made) = send_as(
+            &r,
+            "POST",
+            "/v1/keys",
+            "alice",
+            json!({"label": "claude code"}),
+        )
+        .await;
+        assert_eq!(status, 201, "{made}");
+        let key_id = made["id"].as_str().unwrap().to_owned();
+        let key = made["key"].as_str().unwrap().to_owned();
+        let run = [("x-graphrt-run-id", "run_cc")];
+        capture.request_lines();
+
+        // Answered on the stored key: the wallet of the BYOK report is named, as it was before
+        // the switch existed, so the key and the run are on the line too.
+        let status = call(&r, "/v1/messages", &key, &run, chat("claude-haiku-5-5")).await;
+        assert_eq!(status, 200);
+        let line = capture.one_line();
+        assert_eq!(line["owner"], "acct_alice", "{line:#}");
+        assert_eq!(line["actor"], "acct_alice");
+        assert_eq!(line["byok"], true);
+        assert_eq!(line["paid_with"], "stored_key");
+        assert_eq!(line["source"], "claude_code");
+        assert_eq!(line["api_key_id"], key_id.as_str());
+        assert_eq!(line["run_id"], "run_cc");
+        let reports = r.billing.wait_for_byok_usage(1).await;
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].1["run_id"], "run_cc");
+        assert_eq!(reports[0].1["api_key_id"], key_id.as_str());
+
+        // A refused line names Alice, her key and her run with the switch on, nothing of hers off.
+        let owner_only_when_on = |line: &Value| {
+            if switch {
+                assert_eq!(line["owner"], "acct_alice", "{line:#}");
+                assert_eq!(line["actor"], "acct_alice");
+                assert_eq!(line["api_key_id"], key_id.as_str());
+                assert_eq!(line["run_id"], "run_cc");
+            } else {
+                absent(line, &["owner", "actor", "api_key_id", "run_id"]);
+            }
+        };
+
+        // Not a Claude model: refused before the payer is known.
+        let status = call(&r, "/v1/messages", &key, &run, chat("gpt-5")).await;
+        assert_eq!(status, 404);
+        let line = capture.one_line();
+        assert_eq!(line["error_code"], "model_not_found");
+        assert_eq!(line["byok"], false);
+        absent(&line, &["paid_with"]);
+        owner_only_when_on(&line);
+
+        // The route fee is not covered: the payer is known, the wallet's stored key.
+        // What billing said is remembered for a few seconds; a setting saved here clears it.
+        r.billing.set_route_fee(1_000, false);
+        alice_byok(&r).await;
+        let status = call(&r, "/v1/messages", &key, &run, chat("claude-haiku-5-5")).await;
+        assert_eq!(status, 402);
+        let line = capture.one_line();
+        assert_eq!(line["error_code"], "insufficient_credit");
+        assert_eq!(line["byok"], true);
+        assert_eq!(line["paid_with"], "stored_key");
+        owner_only_when_on(&line);
+        r.billing.set_route_fee(0, true);
+        alice_byok(&r).await;
+
+        // The wallet is in byok mode with no Anthropic key.
+        let (status, _) = send_as(
+            &r,
+            "PUT",
+            "/v1/byok/keys/openai",
+            "alice",
+            json!({"api_key": "sk-proj-ALICE-OPENAI-0000000000"}),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let (status, _) =
+            send_as(&r, "DELETE", "/v1/byok/keys/anthropic", "alice", json!({})).await;
+        assert!(status.is_success(), "{status}");
+        let (status, body) = send_as(
+            &r,
+            "PUT",
+            "/v1/byok/settings",
+            "alice",
+            json!({"mode": "byok"}),
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        capture.request_lines();
+        let status = call(&r, "/v1/messages", &key, &run, chat("claude-haiku-5-5")).await;
+        assert_eq!(status, 400);
+        let line = capture.one_line();
+        assert_eq!(line["error_code"], "byok_key_missing");
+        assert_eq!(line["byok"], true);
+        assert_eq!(line["paid_with"], "stored_key");
+        owner_only_when_on(&line);
+    }
+
+    let all = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+    for canary in [PROMPT, STORED_KEY, ROUTER_KEY] {
         assert!(!all.contains(canary), "the log holds {canary}");
     }
 }

@@ -275,6 +275,8 @@ struct Facts {
     /// `None` until the payer is known.
     paid_with: Option<PaidWith>,
     api_key_id: Option<String>,
+    /// `x-graphrt-run-id`, when it is a valid id: on the line, the hold and the BYOK report.
+    run_id: Option<String>,
     started: Instant,
     platform_key: Option<String>,
 }
@@ -311,7 +313,7 @@ impl Facts {
             source: Some(UsageSource::ClaudeCode.as_str()),
             paid_with: self.paid_with,
             api_key_id: self.api_key_id.as_deref(),
-            run_id: None,
+            run_id: self.run_id.as_deref(),
             http_status,
         }
         .emit();
@@ -407,6 +409,9 @@ async fn run(
             .flatten(),
         paid_with: header_key.then_some(PaidWith::HeaderKey),
         api_key_id: used_key.as_ref().map(|k| k.id.clone()),
+        run_id: header_str(headers, app::HEADER_RUN)
+            .filter(|v| valid_id(v))
+            .map(str::to_owned),
         started,
         platform_key: None,
     };
@@ -422,7 +427,7 @@ async fn run(
         .filter(|s| valid_id(s))
         .map(str::to_owned);
 
-    let payer = payer(state, caller, bound.as_ref(), headers)
+    let payer = payer(state, caller, bound.as_ref(), headers, &mut facts)
         .await
         .map_err(|e| facts.fail(e))?;
     facts.byok = payer.byok();
@@ -482,6 +487,7 @@ async fn run(
                 asked,
                 limits.min_fit_output_tokens,
                 api_key_id.clone(),
+                facts.run_id.clone(),
             )
             .await
             .map_err(|e| facts.fail(app::meter_error(&e, limits.console_url.as_deref())))?;
@@ -606,11 +612,14 @@ async fn run(
 }
 
 /// Who pays this request (see the module comment). Never falls from a BYOK setup to credit.
+/// As soon as billing says the wallet is in `byok` mode, `facts` says so too, so a refusal after
+/// that (route fee not covered, no Anthropic key) is logged as the own key request it is.
 async fn payer(
     state: &AppState,
     caller: &Caller,
     bound: Option<&BoundTeam>,
     headers: &HeaderMap,
+    facts: &mut Facts,
 ) -> Result<Payer, ApiError> {
     if let Some(key) = header_str(headers, app::HEADER_PROVIDER_KEY) {
         return Ok(Payer::OwnKey(key.to_owned()));
@@ -618,6 +627,8 @@ async fn payer(
     let Some(res) = app::hosted_byok(state, caller, bound, headers, false).await? else {
         return Ok(Payer::Credit);
     };
+    facts.byok = true;
+    facts.paid_with = Some(PaidWith::StoredKey);
     if !res.can_pay_route {
         return Err(ApiError::new(
             StatusCode::PAYMENT_REQUIRED,
@@ -816,11 +827,12 @@ async fn hold(
     asked: u64,
     min_tokens: u64,
     api_key_id: Option<String>,
+    run_id: Option<String>,
 ) -> Result<(Reservation, Option<OutputFit>), MeterError> {
     let reserve = |max_tokens: u64, attempt: u8| ReserveRequest {
         principal: principal.clone(),
         request_id: request_id.to_owned(),
-        run_id: None,
+        run_id: run_id.clone(),
         provider: PROVIDER.to_owned(),
         model: model.to_owned(),
         input_tokens,
@@ -1236,6 +1248,8 @@ impl Report {
             "outcome": outcome,
             "source": UsageSource::ClaudeCode.as_str(),
             "api_key_id": self.api_key_id,
+            // The agent run, kept on the usage record (billing 0.1.10), as on chat.
+            "run_id": facts.run_id,
         });
         let key = app::byok_key(&facts.request_id);
         let meter = std::sync::Arc::clone(&self.meter);
