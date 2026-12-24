@@ -100,7 +100,7 @@ off (never use it on a public address).
 | `ROUTER_RATE_PER_MIN`, `ROUTER_RATE_BURST` | 120, 30 | Token bucket per account (and per user named by a service). 0 per minute = off |
 | `ROUTER_TEAM_RATE_PER_MIN`, `ROUTER_TEAM_RATE_BURST` | 600, 100 | Per team named by a service caller |
 | `ROUTER_IP_RATE_PER_MIN`, `ROUTER_IP_RATE_BURST` | 300, 60 | Per client address, checked before any token |
-| `ROUTER_LOG_BYOK_OWNER` | off | Name the owner and actor in the log line of **every** request paid with the caller's own provider key (stored in the console or sent in `x-graphrt-provider-key`), on every path, and the known owners (at most 20 a minute) in the summary of refused requests. Off, such a line names its owner only where it did before (see "Logs": a team or user a service names on chat, and the wallet on `/v1/messages` with the key stored in the console), and leaves out `api_key_id` and `run_id` when it names nobody. A request on credit names its owner whatever this says. Personal data: turn it on only once the privacy page says the router records it. See "Logs" |
+| `ROUTER_LOG_BYOK_OWNER` | off | Name the owner and actor in the log line of **every** request paid with the caller's own provider key (stored in the console or sent in `x-graphrt-provider-key`), on every path, and the known owners (at most 20 a minute) in the summary of refused requests. Off, such a line names its owner only where it did before (see "Logs": a team or user a service names on chat, and the wallet on `/v1/messages` with the key stored in the console), and no such line carries `api_key_id` or `run_id`, whether it names an owner or not. A request on credit names its owner (and carries both) whatever this says. Personal data: turn it on only once the privacy page says the router records it. See "Logs" |
 | `ROUTER_CLIENT_IP_HEADER` | none | Header the edge sets with the client address (`cf-connecting-ip`). Set it only when every request comes through an edge that overwrites it; otherwise the peer address is used |
 | `ANTHROPIC_API_KEY` | none | Provider key. Without it only requests that bring their own key work |
 | `ANTHROPIC_WORKSPACE_ID` | none | Sent as `anthropic-workspace-id` on calls made with the router's own key. A key that is not tied to one workspace needs it (Anthropic answers 400 without). Not sent with a key the caller brings |
@@ -351,8 +351,8 @@ Fields that say where a request came from and how it was paid:
 |---|---|---|---|
 | `source` | string | every line | `studio`, `desktop`, `api_key`, `console`, `claude_code`: the same word billing is told |
 | `paid_with` | string | once known: a `/v1/messages` request refused before billing said how its wallet pays (a model that is not Claude, billing not answering) has none, unless it sent a key | `credit`, `stored_key` (the wallet is in `byok` mode, with keys stored in the console; also on a refusal for its route fee or a missing Anthropic key), `header_key` (`x-graphrt-provider-key`) |
-| `api_key_id` | string | a request with a `grt_` key, on a line that names the owner or is paid with credit | The key's id from billing, never the key |
-| `run_id` | string | a request with `x-graphrt-run-id` (chat and `/v1/messages`), on a line that names the owner or is paid with credit | The agent run. Billing gets it on the hold and on the BYOK report either way |
+| `api_key_id` | string | a request with a `grt_` key paid with credit; on any other line only with `ROUTER_LOG_BYOK_OWNER` on | The key's id from billing, never the key |
+| `run_id` | string | a request with `x-graphrt-run-id` (chat and `/v1/messages`) paid with credit; on any other line only with `ROUTER_LOG_BYOK_OWNER` on | The agent run. Billing gets it on the hold and on the BYOK report either way |
 | `http_status` | number | every line | What the caller got; 200 for a stream that started |
 
 Who a line names (`owner`, `actor`):
@@ -365,14 +365,15 @@ Who a line names (`owner`, `actor`):
   - chat: a team or user that a service token names (`x-graphrt-team`, `x-graphrt-user`);
   - `/v1/messages` with the key stored in the console, once its payer is worked out: the wallet
     of the BYOK report (the team, or `acct_...` for a personal account) and the member who made
-    the request. Such a line also carries `api_key_id` (a `grt_` key) and `run_id`.
+    the request.
 
   Everywhere else nobody is named.
 - **Payer not known yet** (a `/v1/messages` request refused before billing said how the wallet
   pays): treated as an own key line, so named only with the switch on.
 
-`api_key_id` and `run_id` are left out of a line that names nobody and is not paid with credit, so
-the owner cannot be found through them. The `request_id` of a request on the key stored in the
+With `ROUTER_LOG_BYOK_OWNER` off, `api_key_id` and `run_id` are left out of every line that is not
+paid with credit (own key, or payer not known yet), also one that names its owner for one of the
+older reasons above. Billing still gets both on the BYOK report. The `request_id` of a request on the key stored in the
 console is also on the BYOK report billing keeps for the route fee. The `provider did not answer`
 line of a failed attempt says `byok` (true when the attempt used the caller's key) and names nobody.
 

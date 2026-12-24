@@ -128,17 +128,21 @@ pub struct RequestLog<'a> {
     pub run_id: Option<&'a str>,
     /// The HTTP status the caller got. 200 for a stream that started, whatever happened later.
     pub http_status: u16,
+    /// `ROUTER_LOG_BYOK_OWNER`: the ids that lead to the owner may be on a line that is not paid
+    /// with credit.
+    pub byok_owner_logged: bool,
 }
 
 impl RequestLog<'_> {
-    /// The ids that point to the owner (`api_key_id`, `run_id`) are only on a line that names
-    /// the owner, or that is known to be paid with credit (whose owner billing has anyway). A
-    /// line paid with the caller's own key, or whose payer is not known yet (a `/v1/messages`
-    /// request refused before it was worked out), is treated as an own key line: when it names
-    /// nobody (`ROUTER_LOG_BYOK_OWNER` off), they are left out, so the owner cannot be found
-    /// through them either.
+    /// The ids that point to the owner (`api_key_id`, `run_id`). A line known to be paid with
+    /// credit carries them (billing has its owner anyway). Any other line, paid with the
+    /// caller's own key or whose payer is not known yet (a `/v1/messages` request refused before
+    /// it was worked out), carries them only with `ROUTER_LOG_BYOK_OWNER` on and its owner named.
+    /// Off, they are left out of every such line, also one that names its owner for a reason
+    /// older than the switch (a team a service names, the wallet of a stored key on
+    /// `/v1/messages`).
     fn may_link_owner(&self) -> bool {
-        self.owner.is_some() || self.paid_with == Some(PaidWith::Credit)
+        self.paid_with == Some(PaidWith::Credit) || (self.byok_owner_logged && self.owner.is_some())
     }
 
     pub fn emit(&self) {
@@ -202,7 +206,7 @@ mod tests {
     use crate::provider::Usage;
     use std::time::Duration;
 
-    fn line(byok: bool, owner: Option<&str>) -> RequestLog<'_> {
+    fn line(byok: bool, owner: Option<&str>, switch: bool) -> RequestLog<'_> {
         RequestLog {
             request_id: "req_1",
             provider: "anthropic",
@@ -227,34 +231,39 @@ mod tests {
             api_key_id: Some("6f1c0b7e-0000-4000-8000-000000000001"),
             run_id: Some("run_1"),
             http_status: 200,
+            byok_owner_logged: switch,
         }
     }
 
     #[test]
-    fn ids_that_lead_to_the_owner_follow_the_owner_on_an_own_key_line() {
-        assert!(
-            line(false, None).may_link_owner(),
-            "credit: billing has the owner anyway"
-        );
-        assert!(line(false, Some("acct_1")).may_link_owner());
-        assert!(
-            line(true, Some("acct_1")).may_link_owner(),
-            "the owner is named"
-        );
-        assert!(!line(true, None).may_link_owner(), "own key, nobody named");
-        let unknown = RequestLog {
-            paid_with: None,
-            ..line(false, None)
-        };
-        assert!(
-            !unknown.may_link_owner(),
-            "payer not known yet, nobody named: treated as an own key"
-        );
-        let unknown_named = RequestLog {
-            paid_with: None,
-            ..line(false, Some("acct_1"))
-        };
-        assert!(unknown_named.may_link_owner(), "the owner is named");
+    fn ids_that_lead_to_the_owner_are_on_an_own_key_line_only_with_the_switch_on() {
+        for switch in [false, true] {
+            assert!(
+                line(false, None, switch).may_link_owner(),
+                "credit: billing has the owner anyway"
+            );
+            assert!(line(false, Some("acct_1"), switch).may_link_owner());
+            assert_eq!(
+                line(true, Some("acct_1"), switch).may_link_owner(),
+                switch,
+                "own key, owner named: only with the switch on"
+            );
+            assert!(
+                !line(true, None, switch).may_link_owner(),
+                "own key, nobody named"
+            );
+            for owner in [None, Some("acct_1")] {
+                let unknown = RequestLog {
+                    paid_with: None,
+                    ..line(false, owner, switch)
+                };
+                assert_eq!(
+                    unknown.may_link_owner(),
+                    switch && owner.is_some(),
+                    "payer not known yet: treated as an own key"
+                );
+            }
+        }
     }
 
     #[test]

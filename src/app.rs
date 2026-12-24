@@ -1076,6 +1076,8 @@ struct Ctx {
     paid_with: PaidWith,
     /// `x-graphrt-run-id`, when it is a valid id.
     run_id: Option<String>,
+    /// `ROUTER_LOG_BYOK_OWNER`.
+    byok_owner_logged: bool,
 }
 
 /// What a client may be told about how a routed request was served.
@@ -1190,6 +1192,7 @@ impl Ctx {
             api_key_id: self.api_key_id.as_deref(),
             run_id: self.run_id.as_deref(),
             http_status,
+            byok_owner_logged: self.byok_owner_logged,
         }
         .emit();
     }
@@ -1858,6 +1861,7 @@ async fn chat_completions(
                     api_key_id: used_key.as_ref().map(|k| k.id.as_str()),
                     run_id: run_id.as_deref(),
                     http_status: e.status().as_u16(),
+                    byok_owner_logged: state.log_byok_owner(),
                 }
                 .emit();
                 return Err(e);
@@ -1884,6 +1888,7 @@ async fn chat_completions(
         log_owner,
         paid_with,
         run_id,
+        byok_owner_logged: state.log_byok_owner(),
     };
 
     if planner.is_some() && own_key {

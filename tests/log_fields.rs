@@ -5,10 +5,10 @@
 //! on, on every path (chat with a key in the header, chat with the key stored in the console,
 //! `/v1/messages`). Off, such a line names its owner only where it did before the switch: a
 //! team or user a service names on chat, and the wallet of the BYOK report on a `/v1/messages`
-//! request on the stored key once its payer is worked out. A line that names nobody carries no
-//! id that leads to the owner (`api_key_id`, `run_id`), and neither does a `/v1/messages` line
-//! refused before its payer is known. A request on credit names its owner whatever the switch
-//! says. The run goes to billing with the BYOK report either way. Own test binary on purpose:
+//! request on the stored key once its payer is worked out. Off, no line paid with the caller's
+//! own key (or whose payer is not known yet) carries an id that leads to the owner (`api_key_id`,
+//! `run_id`), whether it names the owner or not. A request on credit names its owner and carries
+//! them whatever the switch says. The run goes to billing with the BYOK report either way. Own test binary on purpose:
 //! the capturing subscriber is thread local.
 
 mod common;
@@ -287,6 +287,31 @@ async fn the_new_fields_and_the_byok_owner_switch() {
             absent(&line, &["owner", "actor", "run_id", "api_key_id"]);
         }
 
+        // A service names the user and sends the user's own key: the user is named whatever the
+        // switch says (as before it existed), the run only with the switch on.
+        let named = [
+            ("x-graphrt-user", "acct_bob"),
+            ("x-graphrt-provider-key", HEADER_KEY),
+            ("x-graphrt-run-id", "run_named"),
+        ];
+        let status = call(
+            &r,
+            "/v1/chat/completions",
+            TOKEN,
+            &named,
+            chat("claude-haiku-5-5"),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let line = capture.one_line();
+        assert_eq!(line["paid_with"], "header_key");
+        assert_eq!(line["owner"], "acct_bob", "{line:#}");
+        if switch {
+            assert_eq!(line["run_id"], "run_named");
+        } else {
+            absent(&line, &["run_id", "api_key_id"]);
+        }
+
         // Alice's key stored in the console.
         let status = call(
             &r,
@@ -412,8 +437,9 @@ async fn claude_code_on_a_grt_key_of_a_byok_wallet() {
         let run = [("x-graphrt-run-id", "run_cc")];
         capture.request_lines();
 
-        // Answered on the stored key: the wallet of the BYOK report is named, as it was before
-        // the switch existed, so the key and the run are on the line too.
+        // Answered on the stored key: the wallet of the BYOK report is named whatever the
+        // switch says, as it was before the switch existed. Its key and run are on the line only
+        // with the switch on; billing gets them on the report either way.
         let status = call(&r, "/v1/messages", &key, &run, chat("claude-haiku-5-5")).await;
         assert_eq!(status, 200);
         let line = capture.one_line();
@@ -422,12 +448,39 @@ async fn claude_code_on_a_grt_key_of_a_byok_wallet() {
         assert_eq!(line["byok"], true);
         assert_eq!(line["paid_with"], "stored_key");
         assert_eq!(line["source"], "claude_code");
-        assert_eq!(line["api_key_id"], key_id.as_str());
-        assert_eq!(line["run_id"], "run_cc");
+        if switch {
+            assert_eq!(line["api_key_id"], key_id.as_str());
+            assert_eq!(line["run_id"], "run_cc");
+        } else {
+            absent(&line, &["api_key_id", "run_id"]);
+        }
         let reports = r.billing.wait_for_byok_usage(1).await;
         assert_eq!(reports.len(), 1);
         assert_eq!(reports[0].1["run_id"], "run_cc");
         assert_eq!(reports[0].1["api_key_id"], key_id.as_str());
+
+        // The same key on chat, with the key stored in the console.
+        let status = call(
+            &r,
+            "/v1/chat/completions",
+            &key,
+            &run,
+            chat("claude-haiku-5-5"),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let line = capture.one_line();
+        assert_eq!(line["paid_with"], "stored_key");
+        if switch {
+            assert_eq!(line["owner"], "acct_alice", "{line:#}");
+            assert_eq!(line["api_key_id"], key_id.as_str());
+            assert_eq!(line["run_id"], "run_cc");
+        } else {
+            absent(&line, &["owner", "actor", "api_key_id", "run_id"]);
+        }
+        let reports = r.billing.wait_for_byok_usage(2).await;
+        assert_eq!(reports[1].1["run_id"], "run_cc");
+        assert_eq!(reports[1].1["api_key_id"], key_id.as_str());
 
         // A refused line names Alice, her key and her run with the switch on, nothing of hers off.
         let owner_only_when_on = |line: &Value| {

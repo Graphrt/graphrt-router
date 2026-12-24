@@ -277,6 +277,8 @@ struct Facts {
     api_key_id: Option<String>,
     /// `x-graphrt-run-id`, when it is a valid id: on the line, the hold and the BYOK report.
     run_id: Option<String>,
+    /// `ROUTER_LOG_BYOK_OWNER`.
+    byok_owner_logged: bool,
     started: Instant,
     platform_key: Option<String>,
 }
@@ -315,6 +317,7 @@ impl Facts {
             api_key_id: self.api_key_id.as_deref(),
             run_id: self.run_id.as_deref(),
             http_status,
+            byok_owner_logged: self.byok_owner_logged,
         }
         .emit();
     }
@@ -412,6 +415,7 @@ async fn run(
         run_id: header_str(headers, app::HEADER_RUN)
             .filter(|v| valid_id(v))
             .map(str::to_owned),
+        byok_owner_logged: state.log_byok_owner(),
         started,
         platform_key: None,
     };
