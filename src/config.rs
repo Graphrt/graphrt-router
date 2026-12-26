@@ -227,6 +227,10 @@ pub struct Config {
     /// caller's own key names its owner only where it did before. Turn it on only once the
     /// privacy page says so.
     pub log_byok_owner: bool,
+    /// API keys let past the per address limit (`ROUTER_IP_EXEMPT_KEYS`, comma separated key ids
+    /// from billing). Only a key of a team, with a spending limit, while billing still knows it;
+    /// its team's limit still applies. Empty, the default: every key is limited by address.
+    pub ip_exempt_keys: Vec<String>,
 }
 
 /// A wallet allowed to pay `/v1/messages` with credit (`ROUTER_MESSAGES_CREDIT_ALLOW`).
@@ -888,8 +892,26 @@ impl Config {
                 .map(CreditWallet::parse)
                 .collect::<Result<Vec<_>, _>>()?,
             log_byok_owner: flag(get("ROUTER_LOG_BYOK_OWNER")),
+            ip_exempt_keys: ip_exempt_keys(get("ROUTER_IP_EXEMPT_KEYS").as_deref())?,
         })
     }
+}
+
+/// `ROUTER_IP_EXEMPT_KEYS`: key ids (UUIDs, as billing gives them), comma separated. Anything
+/// else stops the start, so a mistyped id is seen at once instead of quietly exempting nobody.
+fn ip_exempt_keys(raw: Option<&str>) -> Result<Vec<String>, ConfigError> {
+    let mut out = Vec::new();
+    for part in raw.unwrap_or_default().split(',').map(str::trim) {
+        if part.is_empty() {
+            continue;
+        }
+        let id = uuid::Uuid::parse_str(part).map_err(|_| ConfigError::Invalid {
+            name: "ROUTER_IP_EXEMPT_KEYS",
+            reason: "every entry must be an API key id (a UUID)".into(),
+        })?;
+        out.push(id.hyphenated().to_string());
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -907,6 +929,36 @@ mod tests {
         move |k| map.get(k).cloned()
     }
 
+    #[test]
+    fn ip_exempt_keys_are_key_ids_and_empty_by_default() {
+        let c = Config::from_lookup(lookup(&[("ROUTER_SERVICE_TOKENS", "t")])).expect("parses");
+        assert!(c.ip_exempt_keys.is_empty());
+        let c = Config::from_lookup(lookup(&[
+            ("ROUTER_SERVICE_TOKENS", "t"),
+            ("ROUTER_IP_EXEMPT_KEYS", ""),
+        ]))
+        .expect("parses");
+        assert!(c.ip_exempt_keys.is_empty());
+        let c = Config::from_lookup(lookup(&[
+            ("ROUTER_SERVICE_TOKENS", "t"),
+            (
+                "ROUTER_IP_EXEMPT_KEYS",
+                " 6F1C2B0E-8A3D-4C55-9E21-0B7A1D2C3E4F , ,",
+            ),
+        ]))
+        .expect("parses");
+        assert_eq!(
+            c.ip_exempt_keys,
+            vec!["6f1c2b0e-8a3d-4c55-9e21-0b7a1d2c3e4f".to_owned()]
+        );
+        for bad in ["grt_abc", "acct_1", "6f1c2b0e"] {
+            let e = Config::from_lookup(lookup(&[
+                ("ROUTER_SERVICE_TOKENS", "t"),
+                ("ROUTER_IP_EXEMPT_KEYS", bad),
+            ]));
+            assert!(e.is_err(), "{bad}");
+        }
+    }
     #[test]
     fn the_owner_of_an_own_key_request_is_not_logged_unless_turned_on() {
         let base = [("ROUTER_SERVICE_TOKENS", "t")];

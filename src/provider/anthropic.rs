@@ -525,6 +525,7 @@ async fn error_from_response(res: reqwest::Response) -> ProviderError {
         provider = "anthropic",
         status = status.as_u16(),
         error_type = body["error"]["type"].as_str().unwrap_or("unknown"),
+        error_code = error_code(&body),
         retry_after_secs = retry_after,
         provider_request_id = provider_request_id.as_deref(),
         "provider answered with an error"
@@ -534,6 +535,16 @@ async fn error_from_response(res: reqwest::Response) -> ProviderError {
         .unwrap_or("the provider rejected the request")
         .to_owned();
     classify_error(status, retry_after, message)
+}
+
+/// Anthropic's `error.details.error_code` (`ramp_limit_exceeded`, `enforced_spend_limit_reached`,
+/// ...), which tells a ramp limit from a rate limit with the same 429. Only a short word of
+/// lowercase letters and `_` is taken: it is a code, never text that could quote the request.
+fn error_code(body: &Value) -> Option<&str> {
+    body["error"]["details"]["error_code"]
+        .as_str()
+        .filter(|c| !c.is_empty() && c.len() <= 64)
+        .filter(|c| c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
 }
 
 /// What an Anthropic error answer means for the router: the key's fault, a rate limit, the
@@ -987,6 +998,25 @@ mod tests {
             let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
             assert!(!is_key_setup_error(status, message), "{status} {message}");
         }
+    }
+
+    #[test]
+    fn the_error_code_is_a_code_or_nothing() {
+        use serde_json::json;
+        let body = |code: serde_json::Value| json!({"error": {"type": "rate_limit_error", "details": {"error_code": code}}});
+        assert_eq!(
+            super::error_code(&body(json!("ramp_limit_exceeded"))),
+            Some("ramp_limit_exceeded")
+        );
+        for bad in [
+            json!("Your prompt: hello"),
+            json!(""),
+            json!(7),
+            json!("x".repeat(65)),
+        ] {
+            assert_eq!(super::error_code(&body(bad.clone())), None, "{bad}");
+        }
+        assert_eq!(super::error_code(&json!({"error": {"type": "x"}})), None);
     }
 
     #[test]
