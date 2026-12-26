@@ -34,6 +34,24 @@ from a laptop.
 Run Deploy by hand with `ref` set to an earlier commit of `main` (the summary of every deploy names the previous image).
 Its images are in ECR already when it ran before, so a rollback does not build.
 
+## Settings this workflow does not change
+
+The router's environment lives in the task definition of the stack, which graphrt-billing writes
+(`infra/aws/services.yaml`, router container). A deploy here takes the stack's previous template, so
+every variable keeps the value that runs; only the image changes.
+
+- **`ROUTER_LOG_BYOK_OWNER`** is on in the hosted router (`Value: "1"` in that file, not a stack
+  parameter: `deploy.sh` keeps a parameter at the value that runs and CI never sets one, so a
+  parameter that defaults to off would never turn on). On, the log line of every request paid with
+  the caller's own key names its owner and actor, and carries `api_key_id` and `run_id`; the
+  summary of refused requests names up to 20 owners a minute. It is on because the privacy line on
+  router.graphrt.com says the router records the owner of every request, own keys included (README,
+  "Logs"). To turn it off, remove that line in graphrt-billing and release billing's infra through its
+  CI, never from a laptop. A router deploy, a router rollback (`ref` set to an earlier commit) or a
+  change of the README default does not turn it off. Check what runs with `aws ecs
+  describe-task-definition` on the router service's task definition, `containerDefinitions[].environment`.
+  While the privacy page does not say it, it has to be off.
+
 ## Still manual
 
 - Anything billing: the billing service, migrations, the routing file, the edge image, the stack's switches and

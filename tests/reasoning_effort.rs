@@ -65,7 +65,8 @@ async fn claude_gets_it_as_output_config_effort() {
     let router = router_of(Arc::new(
         AnthropicProvider::new(&url, Some("k".into())).unwrap(),
     ));
-    // Claude has no level under low and cannot stop reasoning.
+    // Claude has no level under low. Only `none` on a model that can stop thinking turns it
+    // off (next test); everywhere else it is the effort alone, as before.
     for (asked, said) in [
         ("none", "low"),
         ("minimal", "low"),
@@ -78,15 +79,70 @@ async fn claude_gets_it_as_output_config_effort() {
             assert_eq!(body["output_config"]["effort"], said, "{model} {asked}");
             // The OpenAI name of the field is not Claude's.
             assert!(body.get("reasoning_effort").is_none());
+            let off = asked == "none" && model == "claude-haiku-5-5";
+            assert_eq!(
+                body.get("thinking").is_some(),
+                off,
+                "{model} {asked}: {body}"
+            );
         }
     }
     // Not asked for: the model's own default, nothing is sent.
-    let body = sent(&router, &fake, &ask("claude-opus-5-5", None), &[]).await;
-    assert!(body.get("output_config").is_none(), "{body}");
+    for model in ["claude-opus-5-5", "claude-haiku-5-5"] {
+        let body = sent(&router, &fake, &ask(model, None), &[]).await;
+        assert!(body.get("output_config").is_none(), "{body}");
+        assert!(body.get("thinking").is_none(), "{body}");
+    }
     // A model from before the setting would answer 400 to it.
     for old in ["claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-1"] {
         let body = sent(&router, &fake, &ask(old, Some("low")), &[]).await;
         assert!(body.get("output_config").is_none(), "{old}: {body}");
+    }
+}
+
+/// `none` turns thinking off on the models that take `thinking: {"type": "disabled"}` (the
+/// thinking types table of the Claude docs, read 2026-12-26), at `low` effort, which those
+/// models allow it at. A model that always thinks would answer 400 to the field, so it gets
+/// the `low` effort alone, as before. `minimal` does not turn thinking off anywhere.
+#[tokio::test]
+async fn none_turns_thinking_off_where_the_model_allows_it() {
+    let (url, fake) = start(Answer::Json(claude_answer())).await;
+    let router = router_of(Arc::new(
+        AnthropicProvider::new(&url, Some("k".into())).unwrap(),
+    ));
+    for model in [
+        "claude-haiku-5-5",
+        "claude-haiku-5-5-20261101",
+        "claude-opus-5",
+        "claude-sonnet-5",
+    ] {
+        let body = sent(&router, &fake, &ask(model, Some("none")), &[]).await;
+        assert_eq!(body["thinking"], json!({"type": "disabled"}), "{model}");
+        assert_eq!(body["output_config"]["effort"], "low", "{model}");
+        let body = sent(&router, &fake, &ask(model, Some("minimal")), &[]).await;
+        assert!(body.get("thinking").is_none(), "{model} minimal: {body}");
+        assert_eq!(body["output_config"]["effort"], "low", "{model}");
+    }
+    for model in [
+        "claude-opus-5-6",
+        "claude-opus-5-5",
+        "claude-sonnet-5-6",
+        "claude-sonnet-5-5",
+        "claude-fable-5-2",
+        "claude-fable-5-1",
+        "claude-fable-5",
+        "claude-mythos-5-2",
+        // A Haiku the table does not name yet: not guessed.
+        "claude-haiku-5-6",
+    ] {
+        let body = sent(&router, &fake, &ask(model, Some("none")), &[]).await;
+        assert!(body.get("thinking").is_none(), "{model}: {body}");
+        assert_eq!(body["output_config"]["effort"], "low", "{model}");
+    }
+    // The 4.x models do not think unless asked; nothing about thinking is sent to them.
+    for model in ["claude-haiku-4-5", "claude-sonnet-4-6", "claude-opus-4-8"] {
+        let body = sent(&router, &fake, &ask(model, Some("none")), &[]).await;
+        assert!(body.get("thinking").is_none(), "{model}: {body}");
     }
 }
 

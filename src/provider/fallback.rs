@@ -266,6 +266,7 @@ async fn run<T, F, Fut>(
     keys: Option<&KeyRing>,
     caller_key: bool,
     scope: Option<&str>,
+    request_id: Option<&str>,
     settings: &FallbackSettings,
     input_tokens: u64,
     attempt: F,
@@ -289,6 +290,7 @@ where
                     left_alone.push(i);
                     tracing::info!(
                         target: "graphrt_router::fallback",
+                        request_id,
                         provider = c.provider.id(),
                         model = %c.model,
                         remaining_secs = remaining.as_secs(),
@@ -297,6 +299,7 @@ where
                 }
                 SlowCheck::TryAgain => tracing::info!(
                     target: "graphrt_router::fallback",
+                    request_id,
                     provider = c.provider.id(),
                     model = %c.model,
                     "model tried again for this conversation, the time it was left alone is over"
@@ -486,6 +489,7 @@ where
                     {
                         tracing::warn!(
                             target: "graphrt_router::fallback",
+                            request_id,
                             provider = cand.provider.id(),
                             model = %cand.model,
                             detail = why_detail,
@@ -498,6 +502,7 @@ where
                     // prompt text, and the provider's own message is not logged here.
                     tracing::warn!(
                         target: "graphrt_router::fallback",
+                        request_id,
                         provider = cand.provider.id(),
                         model = %cand.model,
                         reason = why,
@@ -565,16 +570,19 @@ pub async fn chat(
     health: Option<&Health>,
     settings: &FallbackSettings,
 ) -> Result<(NormalizedResponse, Served), ProviderError> {
-    chat_in(candidates, norm, creds, health, None, settings).await
+    chat_in(candidates, norm, creds, health, None, None, settings).await
 }
 
 /// [`chat`] for a conversation (`scope`), which remembers the models that were too slow.
+/// `request_id` goes on every line logged about an attempt, to follow one request.
+#[allow(clippy::too_many_arguments)]
 pub async fn chat_in(
     candidates: &[Candidate],
     norm: &NormalizedRequest,
     creds: &Credentials,
     health: Option<&Health>,
     scope: Option<&str>,
+    request_id: Option<&str>,
     settings: &FallbackSettings,
 ) -> Result<(NormalizedResponse, Served), ProviderError> {
     run(
@@ -583,6 +591,7 @@ pub async fn chat_in(
         platform_keys(health, creds),
         creds.api_key.is_some(),
         scope,
+        request_id,
         settings,
         estimate::input_tokens(norm),
         |i, key: Option<Credentials>| async move {
@@ -610,16 +619,19 @@ pub async fn chat_stream(
     health: Option<&Health>,
     settings: &FallbackSettings,
 ) -> Result<(EventStream, Served), ProviderError> {
-    chat_stream_in(candidates, norm, creds, health, None, settings).await
+    chat_stream_in(candidates, norm, creds, health, None, None, settings).await
 }
 
 /// [`chat_stream`] for a conversation (`scope`), which remembers the models that were too slow.
+/// `request_id` goes on every line logged about an attempt, to follow one request.
+#[allow(clippy::too_many_arguments)]
 pub async fn chat_stream_in(
     candidates: &[Candidate],
     norm: &NormalizedRequest,
     creds: &Credentials,
     health: Option<&Health>,
     scope: Option<&str>,
+    request_id: Option<&str>,
     settings: &FallbackSettings,
 ) -> Result<(EventStream, Served), ProviderError> {
     let ((stream, first_token), mut served) = run(
@@ -628,6 +640,7 @@ pub async fn chat_stream_in(
         platform_keys(health, creds),
         creds.api_key.is_some(),
         scope,
+        request_id,
         settings,
         estimate::input_tokens(norm),
         |i, key: Option<Credentials>| async move {
@@ -1176,6 +1189,7 @@ mod tests {
             &Credentials::default(),
             Some(&r.health),
             Some(scope),
+            None,
             settings,
         )
         .await
