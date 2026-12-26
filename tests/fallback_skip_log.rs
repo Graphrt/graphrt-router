@@ -91,6 +91,7 @@ async fn the_log_says_when_a_model_is_left_alone_and_when_it_is_tried_again() {
             &Credentials::default(),
             Some(&health),
             Some("conversation-1"),
+            Some("req_trace_1"),
             &settings,
         )
         .await
@@ -126,6 +127,19 @@ async fn the_log_says_when_a_model_is_left_alone_and_when_it_is_tried_again() {
     assert!(started < skipped && skipped < again, "{messages:?}");
     let f = &lines[started]["fields"];
     assert_eq!(f["model"], "a-main");
+    // Each line about an attempt names the request, so it can be followed in HQ.
+    for i in [started, skipped, again] {
+        assert_eq!(
+            lines[i]["fields"]["request_id"], "req_trace_1",
+            "{:?}",
+            lines[i]
+        );
+    }
+    let failed = lines
+        .iter()
+        .find(|l| l["fields"]["message"] == "provider did not answer")
+        .expect("the timeout is said");
+    assert_eq!(failed["fields"]["request_id"], "req_trace_1");
     assert_eq!(f["skip_secs"], 0, "300 ms rounds down to 0 s");
     assert!(lines[skipped]["fields"]["remaining_secs"].is_u64());
     assert!(!out.contains("a-secret-prompt-text"));

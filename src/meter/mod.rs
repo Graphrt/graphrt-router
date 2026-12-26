@@ -384,6 +384,9 @@ pub struct KeyOwner {
     /// A limit of the key that is used up, when billing says one is. Stops the requests of the key
     /// that hold no credit (BYOK); a request with a hold is checked by billing on the hold.
     pub limit_reached: Option<KeyLimitReached>,
+    /// The key has a daily, weekly or monthly spending limit (`has_limit` of `keys/verify`). A
+    /// billing that does not say is read as no limit.
+    pub has_limit: bool,
 }
 
 /// A limit of an API key that its charges reached (`limit_reached` of `keys/verify`).

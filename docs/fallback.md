@@ -6,7 +6,7 @@ counts a token twice.
 
 | Provider | Key | Models | Notes |
 |---|---|---|---|
-| `anthropic` | `ANTHROPIC_API_KEY` | `claude-*` | |
+| `anthropic` | `ANTHROPIC_API_KEY` | `claude-*` | `output_tokens` includes thinking. Where Anthropic says how much of it was thinking (`output_tokens_details.thinking_tokens`, in the last usage of a stream) that part is split out as reasoning, see [Claude thinking tokens](#claude-thinking-tokens) |
 | `openai` | `OPENAI_API_KEY` (`OPENAI_BASE_URL`) | `gpt-*`, `chatgpt-*`, `o1*`, `o3*`, `o4*` | `prompt_tokens` includes cached tokens and `completion_tokens` includes reasoning, so both are split out. `temperature`, `top_p` and `stop` are not sent to reasoning models (`o*`, `gpt-5*`): they answer 400 to them |
 | `azure` | `AZURE_OPENAI_API_KEY` (`AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_VERSION`) | `azure/<deployment>` | Azure OpenAI, same Chat Completions shape as `openai`. The part after `azure/` is the name of the deployment in the resource, so the model list of the routing config has to match the deployments you made. Tokens and prices are those of the deployed model |
 | `gemini` | `VERTEX_PROJECT` (Vertex AI, see [vertex.md](vertex.md)), else `GEMINI_API_KEY` (`GEMINI_BASE_URL`) | `gemini-*` | The router's own calls go to Vertex AI when `VERTEX_PROJECT` is set, signed in as a service account, and to the Gemini API with `GEMINI_API_KEY` otherwise. A caller's own key always goes to the Gemini API, in a header, not the URL. Thinking tokens are reported apart from the answer, and are billed as `reasoning`. A Gemini API key has to be from a **paid** project: on the free tier Google reads and learns from prompts |
@@ -50,7 +50,8 @@ response says what happened: see "What the answer says" in `routing.md`, and the
 now reads `model:reason/detail`.
 
 Every provider that does not answer leaves one `WARN` line (`provider did not answer`, target
-`graphrt_router::fallback`) with `provider`, `model`, `reason`, `detail` (`upstream`, `connection`,
+`graphrt_router::fallback`) with `request_id` (the one of the request line, `:esc` added for the
+call one tier up), `provider`, `model`, `reason`, `detail` (`upstream`, `connection`,
 `stream`, `billing`, `first_token_timeout`, `thinking_timeout`, `attempt_timeout`, `timeout`), `elapsed_ms`, `retried`,
 `input_tokens` and the timeouts in force. The provider's side adds a line with the HTTP `status`,
 `error_type` and `provider_request_id` (Anthropic's `request-id`, to ask them about a call). No
@@ -166,11 +167,57 @@ sent and the model's own default applies (Claude Opus 5.5 `medium`, Sonnet 5.5 `
 
 | Provider | Sent as | Notes |
 |---|---|---|
-| Anthropic | `output_config.effort` | `none`, `minimal`, `low` -> `low` (there is no lower level and the current models cannot stop reasoning); `medium`; `high`. For Opus from 4.5, Sonnet from 4.6, Haiku from 5, Fable and Mythos; older models are not sent it |
+| Anthropic | `output_config.effort`, and `thinking` for `none` | `none`, `minimal`, `low` -> `low` (there is no lower level); `medium`; `high`. For Opus from 4.5, Sonnet from 4.6, Haiku from 5, Fable and Mythos; older models are not sent it. `none` also sends `thinking: {"type": "disabled"}` to the models that take it (below) |
 | OpenAI, Azure OpenAI | `reasoning_effort` | as sent, for reasoning models (`o1`, `o3`, `o4`, `gpt-5*`) only |
 | Gemini | `generationConfig.thinkingConfig.thinkingLevel` | Gemini 3 only: `none`, `minimal`, `low` -> `low`; `medium`; `high` (see "Gemini 3 thinking" above for the default) |
 | DeepSeek, Qwen, Kimi, GLM, MiniMax | each vendor's field | see [china-models.md](china-models.md) |
 | Amazon Bedrock | not sent | the open weight models served there have no setting we know to be accepted |
+
+**Claude and `none`.** From the thinking types table of the Claude docs
+(platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration, read 2026-12-26),
+for the models that think when `thinking` is left out:
+
+| Model | `thinking: {"type": "disabled"}` | What `none` sends |
+|---|---|---|
+| Haiku 5.5, Opus 5 | accepted at `high` effort or lower, 400 at `xhigh` and `max` | `low` effort and thinking off |
+| Sonnet 5 | accepted | `low` effort and thinking off |
+| Sonnet 5.5 | 400 (it takes `between_tools` instead, which still thinks between tool calls) | `low` effort |
+| Opus 5.5, Opus 5.6, Sonnet 5.6, Fable 5 to 5.2, Mythos | 400, these always think | `low` effort |
+| Opus 4.5 to 4.8, Sonnet 4.6, Haiku 4.5 | accepted, but they do not think unless asked and the router never asks | `low` effort where the model takes it, no `thinking` |
+
+A model not in the table (a newer one included) is not sent `thinking`, so `none` never makes a
+call fail. `minimal` stays `low` effort with thinking as the model's default. With thinking off
+Claude may write some of its working into the answer instead (a test call to Haiku 5.5 on
+2026-12-26: 53 output tokens of which 50 thinking with thinking on, 62 output tokens and no
+thinking with it off, on a small arithmetic question), so the saving depends on the prompt.
+
+### Claude thinking tokens
+
+Anthropic bills thinking as output and counts it inside `output_tokens`. Its answer also carries
+`usage.output_tokens_details.thinking_tokens` (seen on `anthropic-version: 2023-06-01`, the one
+the router sends, in the full answer and in the `message_delta` of a stream; not in
+`message_start`). The router moves that number from `output` to `reasoning`, so
+`completion_tokens` stays what Anthropic billed and
+`completion_tokens_details.reasoning_tokens` and the log's `reasoning_tokens` say how much of
+it was thinking.
+
+What can and cannot be reported:
+
+- An answer without the field, or one that did not think: `reasoning_tokens` is 0 and all of it
+  is output. Nothing is estimated.
+- Anthropic's docs say the count "may differ from the model's exact generation count by a small
+  number of tokens" and is never more than `output_tokens`; the router caps it at
+  `output_tokens` too.
+- A stream cut off before its `message_delta` has no thinking count; what was produced is all
+  output, as before.
+- The thinking text itself is not returned (Claude leaves it out by default), only the count.
+- Billing: the commit carries `output` and `reasoning` apart. No price book row prices
+  `reasoning` for a Claude model, and billing prices reasoning without its own price at the
+  output price (long context output price included), so the charge for the same tokens is the
+  same as before.
+- `POST /v1/messages` (Claude Code) passes Anthropic's answer through as it came, with
+  `output_tokens_details` in it; its own usage report to billing and its log still count all of
+  it as output (`reasoning` 0).
 
 The reasoning counts in `max_tokens` and is most of the wait before a first token (round 21:
 Sonnet 5.5 at its default spent nearly all of 16,000 tokens and 111 to 118 s reasoning). The

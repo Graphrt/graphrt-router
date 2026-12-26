@@ -397,10 +397,36 @@ fn takes_effort(model: &str) -> bool {
     }
 }
 
+/// Can this Claude model be asked not to think at all (`thinking: {"type": "disabled"}`)?
+/// From the thinking types table of platform.claude.com/docs/en/build-with-claude/thinking/
+/// reference/configuration (read 2026-12-26): of the models that think when the field is left
+/// out, Haiku 5.5, Opus 5 and Sonnet 5 take it (Haiku 5.5 and Opus 5 at `high` effort or
+/// lower). Every other one that thinks by default answers 400: Fable, Mythos, Opus 5.5 and 5.6,
+/// Sonnet 5.5 (it takes only `between_tools`, which still thinks between tool calls) and
+/// Sonnet 5.6. The 4.x models do not think unless asked, and the router never asks, so they
+/// are left alone. A model not named here, a newer one included, is not sent the field.
+fn can_skip_thinking(model: &str) -> bool {
+    let mut parts = model.strip_prefix("claude-").unwrap_or(model).split('-');
+    let family = parts.next().unwrap_or("");
+    let Some(major) = parts.next().and_then(|p| p.parse::<u32>().ok()) else {
+        return false;
+    };
+    let minor = parts
+        .next()
+        .filter(|p| p.len() <= 2)
+        .and_then(|p| p.parse::<u32>().ok())
+        .unwrap_or(0);
+    matches!(
+        (family, major, minor),
+        ("haiku", 5, 5) | ("opus", 5, 0) | ("sonnet", 5, 0)
+    )
+}
+
 /// The `output_config.effort` to send: what the caller asked for (`reasoning_effort`), in
-/// Claude's words. Claude has no level under `low` and the current models cannot stop
-/// reasoning, so `none` and `minimal` are `low`. Nothing is sent when the caller did not ask
-/// (the model's own default applies) or the model does not know the field.
+/// Claude's words. Claude has no level under `low`, so `none` and `minimal` are `low`; `none`
+/// also turns thinking off where the model allows it (see [`thinking_off`]). Nothing is sent
+/// when the caller did not ask (the model's own default applies) or the model does not know
+/// the field.
 fn effort(req: &NormalizedRequest) -> Option<&'static str> {
     if !takes_effort(&req.model) {
         return None;
@@ -411,6 +437,13 @@ fn effort(req: &NormalizedRequest) -> Option<&'static str> {
         "high" => Some("high"),
         _ => None,
     }
+}
+
+/// `reasoning_effort: "none"` on a model that can stop thinking: send
+/// `thinking: {"type": "disabled"}` with the `low` effort, so no thinking tokens are spent.
+/// On the models that always think, `none` stays `low` effort only, as it was.
+fn thinking_off(req: &NormalizedRequest) -> bool {
+    req.reasoning_effort.as_deref() == Some("none") && can_skip_thinking(&req.model)
 }
 
 fn request_body(req: &NormalizedRequest, stream: bool, policy: CachePolicy) -> Value {
@@ -457,6 +490,9 @@ fn request_body(req: &NormalizedRequest, stream: bool, policy: CachePolicy) -> V
         }
         if let Some(effort) = effort(req) {
             obj.insert("output_config".into(), json!({ "effort": effort }));
+        }
+        if thinking_off(req) {
+            obj.insert("thinking".into(), json!({ "type": "disabled" }));
         }
         if !req.tools.is_empty() {
             let tools: Vec<Value> = req
@@ -525,6 +561,7 @@ async fn error_from_response(res: reqwest::Response) -> ProviderError {
         provider = "anthropic",
         status = status.as_u16(),
         error_type = body["error"]["type"].as_str().unwrap_or("unknown"),
+        error_code = error_code(&body),
         retry_after_secs = retry_after,
         provider_request_id = provider_request_id.as_deref(),
         "provider answered with an error"
@@ -534,6 +571,16 @@ async fn error_from_response(res: reqwest::Response) -> ProviderError {
         .unwrap_or("the provider rejected the request")
         .to_owned();
     classify_error(status, retry_after, message)
+}
+
+/// Anthropic's `error.details.error_code` (`ramp_limit_exceeded`, `enforced_spend_limit_reached`,
+/// ...), which tells a ramp limit from a rate limit with the same 429. Only a short word of
+/// lowercase letters and `_` is taken: it is a code, never text that could quote the request.
+fn error_code(body: &Value) -> Option<&str> {
+    body["error"]["details"]["error_code"]
+        .as_str()
+        .filter(|c| !c.is_empty() && c.len() <= 64)
+        .filter(|c| c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
 }
 
 /// What an Anthropic error answer means for the router: the key's fault, a rate limit, the
@@ -587,18 +634,34 @@ struct WireUsage {
     cache_read_input_tokens: u64,
     #[serde(default)]
     cache_creation_input_tokens: u64,
+    #[serde(default)]
+    output_tokens_details: Option<OutputDetails>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct OutputDetails {
+    #[serde(default)]
+    thinking_tokens: u64,
 }
 
 impl WireUsage {
-    /// Anthropic folds thinking tokens into `output_tokens` and reports no separate count,
-    /// so `reasoning` stays 0 here. They are billed as output either way.
+    /// Anthropic counts thinking inside `output_tokens` and, where it says how much, reports it
+    /// as `output_tokens_details.thinking_tokens` (in the final usage of a stream, the
+    /// `message_delta`). That part is moved to `reasoning`, so the two still add up to what
+    /// Anthropic billed. No price book prices reasoning apart for Claude, so billing prices it
+    /// as output, as before. Without the field `reasoning` stays 0 and all of it is `output`.
     fn normalize(&self) -> Usage {
+        let reasoning = self
+            .output_tokens_details
+            .as_ref()
+            .map_or(0, |d| d.thinking_tokens)
+            .min(self.output_tokens);
         Usage {
             input: self.input_tokens,
-            output: self.output_tokens,
+            output: self.output_tokens - reasoning,
             cache_read: self.cache_read_input_tokens,
             cache_write: self.cache_creation_input_tokens,
-            reasoning: 0,
+            reasoning,
         }
     }
 }
@@ -987,6 +1050,25 @@ mod tests {
             let status = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST);
             assert!(!is_key_setup_error(status, message), "{status} {message}");
         }
+    }
+
+    #[test]
+    fn the_error_code_is_a_code_or_nothing() {
+        use serde_json::json;
+        let body = |code: serde_json::Value| json!({"error": {"type": "rate_limit_error", "details": {"error_code": code}}});
+        assert_eq!(
+            super::error_code(&body(json!("ramp_limit_exceeded"))),
+            Some("ramp_limit_exceeded")
+        );
+        for bad in [
+            json!("Your prompt: hello"),
+            json!(""),
+            json!(7),
+            json!("x".repeat(65)),
+        ] {
+            assert_eq!(super::error_code(&body(bad.clone())), None, "{bad}");
+        }
+        assert_eq!(super::error_code(&json!({"error": {"type": "x"}})), None);
     }
 
     #[test]

@@ -337,3 +337,58 @@ async fn used_up_credit_is_an_unavailable_provider_so_the_tier_can_move_on() {
     let r = send(&router_for(&url, Some("sk")), post(&claude(json!({})), &[])).await;
     assert_eq!(r.json()["error"]["code"], "provider_rejected");
 }
+
+/// Anthropic counts thinking inside `output_tokens` and says how much of it was thinking in
+/// `output_tokens_details.thinking_tokens`. The router reports that part as reasoning, and the
+/// completion total stays what Anthropic billed.
+#[tokio::test]
+async fn thinking_tokens_are_reported_as_reasoning_inside_the_same_total() {
+    let mut reply = message_reply();
+    reply["usage"] = json!({"input_tokens": 25, "output_tokens": 53,
+                            "output_tokens_details": {"thinking_tokens": 50}});
+    let (url, _) = start_fake(Answer::Json(reply)).await;
+    let router = router_for(&url, Some("sk"));
+    let r = send(&router, post(&claude(json!({})), &[])).await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let u = &r.json()["usage"];
+    assert_eq!(u["completion_tokens"], 53);
+    assert_eq!(u["completion_tokens_details"]["reasoning_tokens"], 50);
+    assert_eq!(u["total_tokens"], 78);
+}
+
+/// Without the field (an older answer, or a model that did not think) nothing is guessed.
+#[tokio::test]
+async fn no_thinking_count_means_no_reasoning_tokens() {
+    let (url, _) = start_fake(Answer::Json(message_reply())).await;
+    let router = router_for(&url, Some("sk"));
+    let r = send(&router, post(&claude(json!({})), &[])).await;
+    let u = &r.json()["usage"];
+    assert_eq!(u["completion_tokens"], 9);
+    assert_eq!(u["completion_tokens_details"]["reasoning_tokens"], 0);
+}
+
+/// In a stream the count comes with the last usage (`message_delta`), cumulative. An answer
+/// that was all thinking (cut at `max_tokens`) keeps its total: the output of `message_start`
+/// is not added on top of it.
+#[tokio::test]
+async fn a_stream_reports_thinking_from_its_last_usage() {
+    for (output, thinking) in [(53u64, 50u64), (40, 40)] {
+        let mut events = stream_events();
+        let last = events.len() - 2;
+        events[last].1 = json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"},
+            "usage": {"output_tokens": output, "output_tokens_details": {"thinking_tokens": thinking}}});
+        let (url, _) = start_fake(Answer::Sse(sse(&events), 64)).await;
+        let router = router_for(&url, Some("sk"));
+        let body = claude(json!({"stream": true, "stream_options": {"include_usage": true}}));
+        let r = send(&router, post(&body, &[])).await;
+        assert_eq!(r.status, 200);
+        let data = sse_data(&r.body);
+        let last: Value = serde_json::from_str(&data[data.len() - 2]).unwrap();
+        let u = &last["usage"];
+        assert_eq!(u["completion_tokens"], output, "{output}/{thinking}");
+        assert_eq!(
+            u["completion_tokens_details"]["reasoning_tokens"], thinking,
+            "{output}/{thinking}"
+        );
+    }
+}
