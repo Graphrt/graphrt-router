@@ -255,6 +255,9 @@ async fn the_new_fields_and_the_byok_owner_switch() {
         assert_eq!(status, 404);
         let line = capture.one_line();
         assert_eq!(line["error_code"], "model_not_found");
+        // The name the caller typed is free text: not written.
+        assert_eq!(line["model"], "not_served");
+        assert!(!line.to_string().contains("no-such-model"), "{line:#}");
         assert_eq!(line["owner"], "acct_bob");
         assert_eq!(line["http_status"], 404);
         assert_eq!(line["source"], "studio");
@@ -372,6 +375,9 @@ async fn the_new_fields_and_the_byok_owner_switch() {
         assert_eq!(status, 404);
         let line = capture.one_line();
         assert_eq!(line["error_code"], "model_not_found");
+        // The name the caller typed is free text: not written.
+        assert_eq!(line["model"], "not_served");
+        assert!(!line.to_string().contains("gpt-5"), "{line:#}");
         assert_eq!(line["byok"], true);
         assert_eq!(line["paid_with"], "header_key");
         assert_eq!(line["http_status"], 404);
@@ -499,6 +505,9 @@ async fn claude_code_on_a_grt_key_of_a_byok_wallet() {
         assert_eq!(status, 404);
         let line = capture.one_line();
         assert_eq!(line["error_code"], "model_not_found");
+        // The name the caller typed is free text: not written.
+        assert_eq!(line["model"], "not_served");
+        assert!(!line.to_string().contains("gpt-5"), "{line:#}");
         assert_eq!(line["byok"], false);
         absent(&line, &["paid_with"]);
         owner_only_when_on(&line);

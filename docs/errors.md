@@ -58,7 +58,7 @@ prose after the word may change. Errors inside a stream have the same shape (`da
 | `model_no_vision` | 400 | The request has pictures and the model cannot read them (or, for Gemini, cannot take an address). No provider was called and nothing was held. `graphrt-auto` gives this only when no model of any tier can |
 | `routing_needs_credit` | 400 | The routed model cannot be used with your own provider key |
 | `invalid_tools`, `invalid_tool_choice`, `invalid_tool_calls`, `invalid_tool_message` | 400 | Tool calling input is wrong (see `tools.md`) |
-| `model_not_found` | 404 | No such model on this router |
+| `model_not_found` | 404 | No such model on this router. The request log line says `model: "not_served"`: the name that was sent is free text and is not logged |
 | `model_not_in_pool` | 404 | The account is in BYOK mode and the model is not in its list, or its provider has no key |
 | `byok_no_model` | 400 | BYOK mode and none of the chosen models has a key |
 | `byok_key_missing` | 400 | Switching to BYOK with a model whose provider has no stored key |

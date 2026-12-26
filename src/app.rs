@@ -1840,7 +1840,7 @@ async fn chat_completions(
                 RequestLog {
                     request_id: &request_id,
                     provider: "none",
-                    model: &model,
+                    model: crate::log::MODEL_NOT_SERVED,
                     owner: log_owner.as_ref().map(|p| p.owner_ref.as_str()),
                     actor: log_owner.as_ref().map(|p| p.actor.as_str()),
                     stream,
@@ -2590,7 +2590,7 @@ async fn escalate(
             reservation,
             provider: first.provider.id().to_owned(),
             model: target.model.clone(),
-            request_id: rid,
+            request_id: rid.clone(),
             owner: job.principal.as_ref().map(|p| p.owner_ref.clone()),
             actor: job.principal.as_ref().map(|p| p.actor.clone()),
             route_tier: Some(target.tier.as_str()),
@@ -2615,6 +2615,7 @@ async fn escalate(
         creds,
         job.health.as_deref(),
         job.skip_scope.as_deref(),
+        Some(rid.as_str()),
         &job.fallback,
     )
     .await
@@ -2723,6 +2724,7 @@ async fn execute(
             &creds,
             health,
             job.skip_scope.as_deref(),
+            Some(rid.as_str()),
             &job.fallback,
         )
         .await
@@ -2757,6 +2759,7 @@ async fn execute(
             &creds,
             health,
             job.skip_scope.as_deref(),
+            Some(rid.as_str()),
             &job.fallback,
         )
         .await
