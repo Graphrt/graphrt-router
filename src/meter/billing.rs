@@ -381,12 +381,15 @@ fn key_owner(v: &Value) -> Option<KeyOwner> {
     let text = |f: &str| v[f].as_str().filter(|t| !t.is_empty()).map(str::to_owned);
     let key_id = text("key_id")?;
     let limit_reached = limit_reached(&v["limit_reached"]);
+    // Only an explicit `true`: a billing from before the field answers without it.
+    let has_limit = v["has_limit"].as_bool() == Some(true);
     match text("team_id") {
         Some(team) => Some(KeyOwner {
             account_id: text("created_by")?,
             key_id,
             team_id: Some(team),
             limit_reached,
+            has_limit,
         }),
         None => {
             let account_id = text("account_id")?;
@@ -395,6 +398,7 @@ fn key_owner(v: &Value) -> Option<KeyOwner> {
                 key_id,
                 team_id: None,
                 limit_reached,
+                has_limit,
             })
         }
     }

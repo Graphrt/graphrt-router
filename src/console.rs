@@ -93,6 +93,12 @@ impl KeyCache {
         Ok(owner)
     }
 
+    /// What is remembered about `key`, without asking billing: `None` when nothing fresh is.
+    pub fn cached(&self, key: &str) -> Option<KeyOwner> {
+        let id: [u8; 32] = Sha256::digest(key.as_bytes()).into();
+        self.lookup(&id).flatten()
+    }
+
     /// Forget a key now (after the owner revoked it through this router).
     pub fn forget_all(&self) {
         self.entries
