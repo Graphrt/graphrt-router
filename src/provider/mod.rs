@@ -34,15 +34,24 @@ pub struct Usage {
 impl Usage {
     /// Merge a newer (cumulative) report into this one. A field the newer report leaves at
     /// zero keeps the earlier value, because some streams report input only at the start.
+    ///
+    /// `output` and `reasoning` are one cumulative count split in two, so they are taken
+    /// together: a newer report whose whole output was reasoning (`output` 0) replaces both,
+    /// and does not keep an earlier, smaller `output` next to the new `reasoning`.
     #[must_use]
     pub fn merged(self, newer: Usage) -> Usage {
         let pick = |old: u64, new: u64| if new == 0 { old } else { new };
+        let (output, reasoning) = if newer.output == 0 && newer.reasoning == 0 {
+            (self.output, self.reasoning)
+        } else {
+            (newer.output, newer.reasoning)
+        };
         Usage {
             input: pick(self.input, newer.input),
-            output: pick(self.output, newer.output),
+            output,
             cache_read: pick(self.cache_read, newer.cache_read),
             cache_write: pick(self.cache_write, newer.cache_write),
-            reasoning: pick(self.reasoning, newer.reasoning),
+            reasoning,
         }
     }
 
@@ -487,5 +496,35 @@ impl Registry {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::Usage;
+
+    fn usage(output: u64, reasoning: u64) -> Usage {
+        Usage {
+            input: 10,
+            output,
+            reasoning,
+            ..Usage::default()
+        }
+    }
+
+    #[test]
+    fn output_and_reasoning_are_merged_as_one_count() {
+        // A report of all thinking replaces the earlier output instead of sitting beside it.
+        assert_eq!(usage(1, 0).merged(usage(0, 40)), usage(0, 40));
+        // A report that says nothing of either keeps both.
+        assert_eq!(usage(3, 50).merged(usage(0, 0)), usage(3, 50));
+        // The usual case: the newer cumulative report wins.
+        assert_eq!(usage(1, 0).merged(usage(3, 50)), usage(3, 50));
+        // Input the newer report leaves at zero is still kept.
+        let later = Usage {
+            output: 7,
+            ..Usage::default()
+        };
+        assert_eq!(usage(1, 0).merged(later).input, 10);
     }
 }
