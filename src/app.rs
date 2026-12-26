@@ -129,6 +129,8 @@ pub struct AppState {
     refusals: Arc<crate::refusals::RefusalTally>,
     /// `ROUTER_LOG_BYOK_OWNER`: name the owner of every request paid with the caller's own key.
     log_byok_owner: bool,
+    /// `ROUTER_IP_EXEMPT_KEYS`: key ids let past the per address limit (see [`ip_exempt`]).
+    ip_exempt_keys: Arc<std::collections::HashSet<String>>,
 }
 
 impl AppState {
@@ -175,6 +177,7 @@ impl AppState {
             messages: Arc::new(crate::messages::Upstream::from_config(config)),
             refusals: Arc::new(crate::refusals::RefusalTally::new(config.log_byok_owner)),
             log_byok_owner: config.log_byok_owner,
+            ip_exempt_keys: Arc::new(config.ip_exempt_keys.iter().cloned().collect()),
         }
     }
 
@@ -424,17 +427,22 @@ pub(crate) async fn guard(
     }
 }
 
+/// Whether `presented` is let past the per address limit (`ROUTER_IP_EXEMPT_KEYS`): an API key
+/// whose id is in that list, that billing checked within the last `KEY_TTL` (only the cache is
+/// read, so text sent from one address never makes the router ask billing), of a team, and with
+/// a spending limit. Revoked, its limits taken off, or not a team's: the cache says so within
+/// `KEY_TTL` and the address limit applies again.
+fn ip_exempt(state: &AppState, presented: &str) -> bool {
+    if state.ip_exempt_keys.is_empty() || !crate::console::looks_like_api_key(presented) {
+        return false;
+    }
+    state.key_cache.cached(presented).is_some_and(|owner| {
+        owner.team_id.is_some() && owner.has_limit && state.ip_exempt_keys.contains(&owner.key_id)
+    })
+}
+
 /// What [`guard`] checks. `Ok` leaves the caller (and the rest) in the request's extensions.
 async fn admit(state: &AppState, req: &mut Request) -> Result<(), Box<Refused>> {
-    // Cheap and before anything else: junk from one address must not reach collab.
-    let ip = client_ip(state, req);
-    // Per network, not per address: an IPv6 /64 is one client (F12).
-    state
-        .ip_limit
-        .check(&crate::ratelimit::network_key(&ip))
-        .map_err(rate_limited)?;
-    req.extensions_mut().insert(ClientAddr(ip));
-
     let presented = req
         .headers()
         .get(header::AUTHORIZATION)
@@ -443,6 +451,18 @@ async fn admit(state: &AppState, req: &mut Request) -> Result<(), Box<Refused>> 
         .map(str::trim)
         .unwrap_or("")
         .to_owned();
+
+    // Cheap and before anything else: junk from one address must not reach collab. Per
+    // network, not per address: an IPv6 /64 is one client (F12). A key staff chose is let past
+    // (see `ip_exempt`); its team's limit below still applies.
+    let ip = client_ip(state, req);
+    if !ip_exempt(state, &presented) {
+        state
+            .ip_limit
+            .check(&crate::ratelimit::network_key(&ip))
+            .map_err(rate_limited)?;
+    }
+    req.extensions_mut().insert(ClientAddr(ip));
 
     if state.insecure_no_auth {
         req.extensions_mut().insert(Caller::Service);

@@ -108,6 +108,8 @@ struct State_ {
     byok_hidden: bool,
     /// A billing from before team keys: `team_id` is ignored on the key calls.
     team_keys_unknown: bool,
+    /// Answer `keys/verify` as a billing from before `has_limit` did.
+    verify_without_has_limit: bool,
 }
 
 /// provider, label, api key, endpoint, workspace id
@@ -346,6 +348,39 @@ impl FakeBilling {
     /// Behave like a billing that does not know team keys yet.
     pub fn forget_team_keys(&self) {
         self.inner.lock().unwrap().team_keys_unknown = true;
+    }
+
+    /// A key billing holds, made outside the console calls: `(id, secret)`. `team` makes it a
+    /// key of that team, made by `account`.
+    pub fn add_key(&self, account: &str, team: Option<&str>) -> (String, String) {
+        let mut s = self.inner.lock().unwrap();
+        s.next_id += 1;
+        let key = FakeKey {
+            id: format!("00000000-0000-4000-8000-{:012}", s.next_id),
+            account: team.map_or_else(|| account.to_owned(), |t| format!("team:{t}")),
+            created_by: team.map(|_| account.to_owned()),
+            label: "added".into(),
+            secret: format!("grt_{:064x}", s.next_id),
+            revoked: false,
+            daily_limit: None,
+            used: 0,
+        };
+        let out = (key.id.clone(), key.secret.clone());
+        s.keys.push(key);
+        out
+    }
+
+    /// Revoke a key the way the console would.
+    pub fn revoke(&self, key_id: &str) {
+        let mut s = self.inner.lock().unwrap();
+        if let Some(k) = s.keys.iter_mut().find(|k| k.id == key_id) {
+            k.revoked = true;
+        }
+    }
+
+    /// Behave like a billing whose `keys/verify` has no `has_limit` yet.
+    pub fn forget_has_limit(&self) {
+        self.inner.lock().unwrap().verify_without_has_limit = true;
     }
 
     /// Give the key a daily limit (micro credits) and what it already used today.
@@ -1050,6 +1085,9 @@ async fn verify_key(
     match s.keys.iter().find(|k| !k.revoked && k.secret == presented) {
         Some(k) => {
             let mut v = json!({ "account_id": k.account, "key_id": k.id });
+            if !s.verify_without_has_limit {
+                v["has_limit"] = json!(k.daily_limit.is_some());
+            }
             if let Some(limit) = k.daily_limit.filter(|l| k.used >= *l) {
                 v["limit_reached"] = json!({
                     "period": "daily", "used_micro": k.used, "limit_micro": limit,
