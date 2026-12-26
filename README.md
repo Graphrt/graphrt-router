@@ -70,7 +70,7 @@ caller's own Anthropic key (BYOK) and, for listed wallets only, credit. See
 Tool calls (phase 8b): `tools`, `tool_choice`, `parallel_tool_calls`, assistant `tool_calls`, `role: tool`
 messages, streamed or not, through Anthropic, OpenAI and Gemini. See [`docs/tools.md`](docs/tools.md).
 
-Not there yet: images (answered with 400) and a lower limit for trial accounts.
+Images: `image_url` parts in user messages work with models that can read pictures. Gemini takes data URLs only. See [docs/images.md](docs/images.md). Not there yet: a lower limit for trial accounts.
 
 ## Run it
 
@@ -386,7 +386,7 @@ most 20) and `owners_left_out`. No address is counted or written.
 
 ## Layout
 
-- `src/provider/`: `Provider` trait, Anthropic, OpenAI and Gemini adapters, circuit breaker, fallback, SSE decoder, mock provider.
+- `src/provider/`: `Provider` trait, Anthropic, OpenAI and Gemini adapters, the OpenAI compatible vendors (`compat.rs`), AWS signing for Bedrock (`aws.rs`), Google sign-in for Vertex AI (`google.rs`), circuit breaker, fallback, SSE decoder, mock provider.
 - `src/meter/`: `Meter` trait, `NoopMeter`, `BillingMeter`.
 - `src/byok.rs`, `src/byok_console.rs`: hosted BYOK (which models may serve a tier, key and Azure address checks, the console calls).
 - `src/routing/`: tiers, the rule scorer, `JevScorer`, the planner, the config store, the answer check.
