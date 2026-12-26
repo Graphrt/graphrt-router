@@ -1840,7 +1840,7 @@ async fn chat_completions(
                 RequestLog {
                     request_id: &request_id,
                     provider: "none",
-                    model: &model,
+                    model: crate::log::MODEL_NOT_SERVED,
                     owner: log_owner.as_ref().map(|p| p.owner_ref.as_str()),
                     actor: log_owner.as_ref().map(|p| p.actor.as_str()),
                     stream,

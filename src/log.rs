@@ -89,6 +89,10 @@ pub struct RouteInfo {
     pub sticky: Option<&'static str>,
 }
 
+/// What the `model` field says on a `model_not_found` line. The name the caller sent is not
+/// written: nothing served it, and it is free text that can hold anything the caller typed.
+pub const MODEL_NOT_SERVED: &str = "not_served";
+
 pub struct RequestLog<'a> {
     pub request_id: &'a str,
     pub provider: &'a str,

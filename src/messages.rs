@@ -420,6 +420,7 @@ async fn run(
         platform_key: None,
     };
     if !model.starts_with("claude-") {
+        crate::log::MODEL_NOT_SERVED.clone_into(&mut facts.model);
         return Err(facts.fail(ApiError::new(
             StatusCode::NOT_FOUND,
             "not_found_error",
