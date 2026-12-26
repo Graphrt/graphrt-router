@@ -50,7 +50,8 @@ response says what happened: see "What the answer says" in `routing.md`, and the
 now reads `model:reason/detail`.
 
 Every provider that does not answer leaves one `WARN` line (`provider did not answer`, target
-`graphrt_router::fallback`) with `provider`, `model`, `reason`, `detail` (`upstream`, `connection`,
+`graphrt_router::fallback`) with `request_id` (the one of the request line, `:esc` added for the
+call one tier up), `provider`, `model`, `reason`, `detail` (`upstream`, `connection`,
 `stream`, `billing`, `first_token_timeout`, `thinking_timeout`, `attempt_timeout`, `timeout`), `elapsed_ms`, `retried`,
 `input_tokens` and the timeouts in force. The provider's side adds a line with the HTTP `status`,
 `error_type` and `provider_request_id` (Anthropic's `request-id`, to ask them about a call). No
