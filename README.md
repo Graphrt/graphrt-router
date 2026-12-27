@@ -172,8 +172,9 @@ Normal OpenAI chat completion bodies. `usage` has `prompt_tokens`, `completion_t
 `total_tokens`, `prompt_tokens_details.cached_tokens`,
 `prompt_tokens_details.cache_write_tokens`, `completion_tokens_details.reasoning_tokens`, plus
 `cache_write_tokens` (same number as the one in `prompt_tokens_details`). See [docs/caching.md](docs/caching.md). `prompt_tokens` includes
-cache reads and writes, like OpenAI. Anthropic does not report thinking tokens separately (they
-are inside `output_tokens`), so `reasoning_tokens` is 0 for it.
+cache reads and writes, like OpenAI. Anthropic counts thinking inside `output_tokens`. When it says
+how much of it was thinking, that number is `reasoning_tokens`, else `reasoning_tokens` is 0 (see
+[docs/fallback.md](docs/fallback.md#claude-thinking-tokens)).
 
 A routed request (`graphrt-auto`) also answers with `x-graphrt-tier` (`lite`, `standard` or `pro`),
 and `x-graphrt-escalated: true` when a failed first answer was redone one tier up. `model` in the

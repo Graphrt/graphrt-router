@@ -47,8 +47,9 @@ This is the surest way to a stable tier (and price): a builder that writes docum
 `standard` for all its calls.
 
 `lite` is the cheap tier. In the config that ships, and in the hosted one, it is Gemini 3.5 Flash-Lite
-(on Vertex AI, $0.30 in, $2.50 out per million tokens) with Claude Haiku 5.5 behind it, so a builder's
-saving mode pins `lite` for its repair turns. Gemini 3.8 Flash ($1.50 in, $7.50 out) is in the price
+(on Vertex AI, $0.30 in, $2.50 out per million tokens), so a builder's saving mode pins `lite` for its
+repair turns. Behind it the config that ships has Claude Haiku 5.5 and then gpt-4o-mini. The hosted one
+has Azure OpenAI and then Qwen3 235B on Amazon Bedrock. Gemini 3.8 Flash ($1.50 in, $7.50 out) is in the price
 table but in no tier: a client that wants it for a first draft names it as the model. With either one,
 send `reasoning_effort` (`none` for next to no thinking): see [vertex.md](vertex.md#thinking).
 
