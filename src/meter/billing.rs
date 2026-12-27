@@ -843,21 +843,35 @@ impl Meter for BillingMeter {
     ) -> Result<Value, ConsoleError> {
         let body = owner_body(who, usage.clone());
         let token = self.settings.service_token.clone();
-        let x = self
-            .console_exchange(
-                Method::POST,
-                "/v1/service/byok/usage",
-                &token,
-                &[("idempotency-key", key)],
-                Some(&body),
-                // The idempotency key makes a repeat charge once.
-                true,
-            )
-            .await?;
-        if x.status.is_success() {
-            Ok(x.body)
-        } else {
-            Err(console_failure(&x))
+        // Like a commit, a 5xx is sent again with the same idempotency key (billing records it
+        // once): billing answers 503 `wallet_busy` when one wallet has too many requests at once,
+        // and the request this records already ran. A billing without BYOK (`not_configured`)
+        // is not tried again.
+        let mut delay = self.settings.retry_delay;
+        let attempts = self.settings.attempts.max(1);
+        let mut attempt = 1;
+        loop {
+            let x = self
+                .console_exchange(
+                    Method::POST,
+                    "/v1/service/byok/usage",
+                    &token,
+                    &[("idempotency-key", key)],
+                    Some(&body),
+                    // The idempotency key makes a repeat charge once.
+                    true,
+                )
+                .await?;
+            if x.status.is_success() {
+                return Ok(x.body);
+            }
+            let again = x.status.is_server_error() && error_code(&x.body) != "not_configured";
+            if !again || attempt >= attempts {
+                return Err(console_failure(&x));
+            }
+            tokio::time::sleep(delay).await;
+            delay = delay.saturating_mul(2);
+            attempt += 1;
         }
     }
 

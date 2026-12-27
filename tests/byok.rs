@@ -1575,3 +1575,42 @@ async fn a_billing_without_team_keys_never_passes_a_personal_key_for_the_teams()
     let list = call(&r, "GET", "/v1/keys", "olga", &team(&[]), None).await;
     assert_eq!(list.status, 503, "{}", list.text);
 }
+
+/// Billing answers 503 `wallet_busy` when one wallet has too many requests at once (billing
+/// 0.1.14). The BYOK record of a request that already ran is sent again with the same idempotency
+/// key, as a commit is, and billing records it once.
+#[tokio::test]
+async fn a_byok_record_turned_away_with_503_is_sent_again_with_the_same_key() {
+    for apply_first in [false, true] {
+        let r = rig().await;
+        alice_byok(&r).await;
+        r.billing
+            .fail("/v1/service/byok/usage", 2, 503, apply_first);
+        let res = call(
+            &r,
+            "POST",
+            "/v1/chat/completions",
+            "alice",
+            &[
+                ("x-graphrt-task", "extract"),
+                ("idempotency-key", "req-busy"),
+            ],
+            Some(hi("graphrt-auto")),
+        )
+        .await;
+        assert_eq!(res.status, 200, "{}", res.text);
+        let used = r.billing.wait_for_byok_usage(1).await;
+        assert_eq!(used.len(), 1, "recorded once (apply_first {apply_first})");
+        for _ in 0..50 {
+            if r.billing.byok_usage_calls() >= 3 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            r.billing.byok_usage_calls(),
+            3,
+            "two 503 answers, then the third try (apply_first {apply_first})"
+        );
+    }
+}
