@@ -1,6 +1,7 @@
 # Providers, fallback and circuit breakers
 
-Three providers are built in. Each is an adapter behind the same `Provider` trait and reports
+Ten providers are built in: the four in the table, DeepSeek, Qwen, Kimi, GLM and MiniMax (see
+[china-models.md](china-models.md)), and Amazon Bedrock. Each is an adapter behind the same `Provider` trait and reports
 usage as separate numbers (input, output, cache read, cache write, reasoning) so billing never
 counts a token twice.
 
@@ -134,9 +135,9 @@ two calls that then stopped at `max_tokens` 16,000 one second later (nearly all 
 to reasoning, about 135 tokens per second), and 83 and 90 s on the two that followed. Opus 5.5 said
 it was reasoning at 0 ms on both first drafts (28,000 input tokens) and had no token at 120 s, so
 both were a `thinking_timeout` and the backup answered. The marker is recognised; the model needs
-longer than the wait. Whether to wait longer or to ask for less reasoning (`output_config.effort`,
-not sent today, so Opus runs at its default `medium` and Sonnet at `high`) changes price and
-quality and is the owner's call.
+longer than the wait. Waiting longer or asking for less reasoning changes price and quality. A
+caller asks for less with `reasoning_effort` (below). Without it Opus runs at its default `medium`
+and Sonnet at `high`.
 
 The wait for a first token is `ROUTER_FIRST_TOKEN_TIMEOUT_SECS` plus one second per 2,000 input
 tokens above 16,000, at most twice the base (a 50,000 token prompt waits 47 s of 30 s).
@@ -153,7 +154,7 @@ model is never joined into the middle of a sentence.
 
 **Gemini 3 thinking.** `maxOutputTokens` counts the model's thoughts. A Gemini 3 request with an
 output limit under 16,384 tokens is sent with `thinkingLevel: low` unless the caller set
-`reasoning_effort` (`none`, `minimal`, `low` -> low; `medium`; `high`). Without it a request with
+`reasoning_effort` (see [Reasoning effort](#reasoning-effort)). Without it a request with
 `max_tokens` 8192 spent 7,866 tokens thinking, answered 322 and took a minute and a half.
 
 ## Reasoning effort
@@ -169,7 +170,7 @@ sent and the model's own default applies (Claude Opus 5.5 `medium`, Sonnet 5.5 `
 |---|---|---|
 | Anthropic | `output_config.effort`, and `thinking` for `none` | `none`, `minimal`, `low` -> `low` (there is no lower level); `medium`; `high`. For Opus from 4.5, Sonnet from 4.6, Haiku from 5, Fable and Mythos; older models are not sent it. `none` also sends `thinking: {"type": "disabled"}` to the models that take it (below) |
 | OpenAI, Azure OpenAI | `reasoning_effort` | as sent, for reasoning models (`o1`, `o3`, `o4`, `gpt-5*`) only |
-| Gemini | `generationConfig.thinkingConfig.thinkingLevel` | Gemini 3 only: `none`, `minimal`, `low` -> `low`; `medium`; `high` (see "Gemini 3 thinking" above for the default) |
+| Gemini | `generationConfig.thinkingConfig.thinkingLevel` | Gemini 3 only: `none` and `minimal` are `minimal` on Flash-Lite and `low` on the others. `low`, `medium` and `high` are sent as they are (see "Gemini 3 thinking" above for the default) |
 | DeepSeek, Qwen, Kimi, GLM, MiniMax | each vendor's field | see [china-models.md](china-models.md) |
 | Amazon Bedrock | not sent | the open weight models served there have no setting we know to be accepted |
 
