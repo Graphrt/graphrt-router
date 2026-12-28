@@ -34,8 +34,8 @@ gateway, the answer is 503 `payments_not_configured`. See [`docs/billing-contrac
 [`docs/errors.md`](docs/errors.md).
 
 **Bring your own key (hosted):** a person stores their own provider keys in the console, chooses the models, and
-their model calls then go to the provider with their key. No token credit is spent; only a route fee is charged
-(set by billing, 0 until decided). The keys live encrypted in billing, never in this repo or in a response.
+their model calls then go to the provider with their key. No token credit is spent. On the hosted router the first 1,000 of
+these requests of an account each month are free, then a route fee of Rp 8 per request is charged. The keys live encrypted in billing, never in this repo or in a response.
 See [`docs/console-api.md`](docs/console-api.md#bring-your-own-key-byok).
 
 API keys (`grt_...`), usage and the trial claim for the console are in [`docs/console-api.md`](docs/console-api.md). `ROUTER_CORS_ORIGINS` lets a browser app call the API.

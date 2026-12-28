@@ -83,9 +83,9 @@ What the router knows of, at Vertex AI's list prices (Cloud Billing Catalog, ser
 
 | Model | Tier (shipped and hosted config) | Input | Output | Cache read |
 |---|---|---|---|---|
-| `gemini-3.5-flash-lite` | `lite`, first (Haiku 5.5 behind it) | 0.30 | 2.50 | 0.03 |
+| `gemini-3.5-flash-lite` | `lite`, first. Behind it: Haiku 5.5 and then gpt-4o-mini in the shipped config, Azure OpenAI and then Qwen3 235B on Amazon Bedrock in the hosted one | 0.30 | 2.50 | 0.03 |
 | `gemini-3.8-flash` | none: named by the client | 1.50 | 7.50 | 0.15 |
-| `gemini-3.1-pro-preview` | backup of `standard` | 2.00 | 12.00 | 0.20 |
+| `gemini-3.1-pro-preview` | backup of `standard`, in the hosted config also of `pro` | 2.00 | 12.00 | 0.20 |
 
 The routing config holds the input and output prices (`*_usd_micro_per_mtok`); the cache read price
 lives in billing's price book, which charges. Thinking tokens (`thoughtsTokenCount`) are reported as
