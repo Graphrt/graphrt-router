@@ -27,7 +27,9 @@ like it comes from the router.
 
 ## API keys on model calls
 
-`Authorization: Bearer grt_...` works on `/v1/chat/completions` and `/v1/wallet`. A personal key is the
+`Authorization: Bearer grt_...` works on `/v1/chat/completions`, `/v1/messages` (Claude Code, see
+[claude-code.md](claude-code.md)), `/v1/models`, `/v1/wallet`, and `/v1/estimate` and `/v1/savings/*` (see
+[savings.md](savings.md)). A personal key is the
 personal wallet of its account. It cannot use a team wallet (`x-graphrt-team` answers 404), manage
 keys, top up or claim the trial.
 
@@ -88,7 +90,7 @@ Tokens travel in the `Authorization` header, not in cookies.
 A person stores their own provider keys and chooses the models. Their API keys (`grt_`) and account
 token then use those keys: the provider is paid by the person, no token credit is held or spent, and
 Graphrt charges only the **route fee** (the routing, the Jev scoring, the fallback), decided by billing
-(`BILLING_BYOK_ROUTE_FEE_CREDITS`, `BILLING_BYOK_FREE_REQUESTS`, both 0 until the owner sets them).
+(`BILLING_BYOK_ROUTE_FEE_CREDITS` and `BILLING_BYOK_FREE_REQUESTS`, 8 and 1000 on the hosted router, 0 by default).
 
 - Only a signed in person manages keys, models and mode. A service token or an API key is `401`, so a leaked
   `grt_` key cannot read or replace the provider keys. The keys live encrypted in billing; the router asks
