@@ -41,7 +41,7 @@ A model with no price is `422 model_not_priced`. A file that is not a recording 
 ## `POST /v1/savings/plan`: what to try, and what trying costs, before anything runs
 
 ```json
-{ "recording": "...", "max_test_cost_idr": 5000, "max_candidates": 3, "models": ["gpt-4o-mini"] }
+{ "recording": "...", "max_test_cost_idr": 5000, "max_candidates": 3, "models": ["claude-haiku-5-5"] }
 ```
 
 Candidates are the configured models cheaper than the model that made a call. Each has `calls` (how
@@ -66,7 +66,7 @@ is added to the file. (This is "Replay with a different model" in the recording 
 ## `POST /v1/savings/recommend`: compare, then switch or keep
 
 ```json
-{ "original": "...", "candidates": [ { "model": "gpt-4o-mini", "recording": "..." } ] }
+{ "original": "...", "candidates": [ { "model": "claude-haiku-5-5", "recording": "..." } ] }
 ```
 
 Each candidate recording is the file the replay left (the original calls stay in it and are
@@ -107,7 +107,7 @@ Some pairs the local check cannot decide: the answer keeps the numbers and most 
 or cut differently. Ask for a judge plan with `judge` in the `recommend` call:
 
 ```json
-{ "original": "...", "candidates": [ ... ], "judge": { "model": "gpt-4o-mini", "max_cost_idr": 500 } }
+{ "original": "...", "candidates": [ ... ], "judge": { "model": "claude-haiku-5-5", "max_cost_idr": 500 } }
 ```
 
 The router calls no model itself. For each pair still `uncertain` (and only those: a different

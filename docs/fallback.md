@@ -15,11 +15,11 @@ counts a token twice.
 Model ids are sent to the provider as they are, so they have to be ids the provider lists. The built in config uses
 `gemini-3.1-pro-preview` (Google lists that one, `gemini-3.1-pro` does not exist yet): while it is a preview its price and
 availability can change, so check the provider's list before a release. OpenAI shuts `gpt-4o-mini` down on
-14 January 2027. Until then it is the built in last backup of the `lite` tier. Replace it in your own config before that date. `gemini-2.5-flash-lite` was removed from the built in lite tier: Google answers 404 "no longer available to new users". The
+14 January 2027. The built in `lite` tier has no OpenAI model any more. If your own config has `gpt-4o-mini`, replace it before that date. `gemini-2.5-flash-lite` was removed from the built in lite tier: Google answers 404 "no longer available to new users". The
 newer cheap models (`gemini-3.5-flash-lite` at 0.30 / 2.50 USD, `gpt-5.6-luna` at 0.20 / 1.20) cost more per input token than Haiku sells for
 under the guard below, so they cannot be backups of a tier that starts with Haiku. The `lite` tier now starts with `gemini-3.5-flash-lite`
-itself, in the config that ships and in the hosted one (see [routing.md](routing.md)). A replacement is picked later (the price per token has to
-stay under the `pricing_guard` limit of the tier it backs up, see below).
+itself, in the config that ships and in the hosted one (see [routing.md](routing.md)). A backup you add has to
+stay under the `pricing_guard` limit of the tier it backs up in price per token, see below.
 
 The router's own account at a provider running out of credit counts as the provider being unavailable too, for every provider: a 402, or a
 400 whose message says so (Anthropic: the credit balance is too low, billing, a spend limit; Google AI Studio: "Your prepayment credits are

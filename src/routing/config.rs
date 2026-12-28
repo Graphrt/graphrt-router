@@ -693,11 +693,15 @@ mod tests {
         serde_json::from_str(EMBEDDED).expect("json")
     }
 
-    /// The shipped config with Haiku first in lite and gpt-4o-mini as its backup, so the price
+    /// The shipped config with Haiku first in lite and a made up backup behind it, so the price
     /// guard can be shown on round numbers.
     fn haiku_lite() -> serde_json::Value {
         let mut v = default_json();
-        v["tiers"]["lite"] = serde_json::json!({"models": ["claude-haiku-5-5", "gpt-4o-mini"]});
+        v["models"]["claude-test-backup"] = serde_json::json!({
+            "provider": "anthropic", "input_usd_micro_per_mtok": 150_000, "output_usd_micro_per_mtok": 600_000
+        });
+        v["tiers"]["lite"] =
+            serde_json::json!({"models": ["claude-haiku-5-5", "claude-test-backup"]});
         v
     }
 
@@ -738,7 +742,7 @@ mod tests {
         // Flash-Lite serves lite (`x-graphrt-pin-tier: lite`) as the hosted config does, Haiku
         // backs it up; 3.8 Flash is called by name only.
         let lite = &cfg.tiers.get(Tier::Lite).models;
-        assert_eq!(lite[..2], ["gemini-3.5-flash-lite", "claude-haiku-5-5"]);
+        assert_eq!(lite[..], ["gemini-3.5-flash-lite", "claude-haiku-5-5"]);
         for tier in Tier::ALL {
             assert!(
                 !cfg.tiers
@@ -803,25 +807,28 @@ mod tests {
         // Haiku is 100,000 in. With the plan's shares it sells at 100,000 / 0.5859 = 170,677,
         // so a backup at 170,000 is fine and one at 171,000 is not.
         let mut v = haiku_lite();
-        v["models"]["gpt-4o-mini"]["input_usd_micro_per_mtok"] = serde_json::json!(170_000);
+        v["models"]["claude-test-backup"]["input_usd_micro_per_mtok"] = serde_json::json!(170_000);
         check(&v).expect("under the sell price");
-        v["models"]["gpt-4o-mini"]["input_usd_micro_per_mtok"] = serde_json::json!(171_000);
+        v["models"]["claude-test-backup"]["input_usd_micro_per_mtok"] = serde_json::json!(171_000);
         let text = issue_of(&v);
-        assert!(text.contains("backup gpt-4o-mini of tier lite"), "{text}");
+        assert!(
+            text.contains("backup claude-test-backup of tier lite"),
+            "{text}"
+        );
         assert!(
             text.contains("input tokens") && text.contains("would lose money"),
             "{text}"
         );
         // Output is checked on its own.
         let mut v = haiku_lite();
-        v["models"]["gpt-4o-mini"]["output_usd_micro_per_mtok"] = serde_json::json!(900_000);
+        v["models"]["claude-test-backup"]["output_usd_micro_per_mtok"] = serde_json::json!(900_000);
         assert!(issue_of(&v).contains("output tokens"));
     }
 
     #[test]
     fn the_guard_follows_the_margin_it_is_given() {
         let mut v = haiku_lite();
-        v["models"]["gpt-4o-mini"]["input_usd_micro_per_mtok"] = serde_json::json!(171_000);
+        v["models"]["claude-test-backup"]["input_usd_micro_per_mtok"] = serde_json::json!(171_000);
         // The plan's shares sell 100,000 at 170,677, so 171,000 is refused. With only a 50%
         // margin taken it sells at 200,000 and the same backup is fine.
         assert!(check(&v).is_err());
