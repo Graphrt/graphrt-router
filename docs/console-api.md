@@ -116,7 +116,7 @@ Graphrt charges only the **route fee** (the routing, the Jev scoring, the fallba
 
 The same calls serve a team wallet when the request names the team (`x-graphrt-team: ws_...`, or a token
 scoped to it). Keys, mode and pool then belong to the team wallet; the route fee and its free allowance
-(1,000 requests per calendar month, WIB, when the owner sets them) are counted and charged per **wallet**,
+(on the hosted router 1,000 requests per calendar month, WIB) are counted and charged per **wallet**,
 whoever in the team sent the request.
 
 | Who | May |
