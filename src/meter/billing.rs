@@ -9,8 +9,8 @@ use serde_json::{Value, json};
 
 use super::{
     ByokWho, CommitRequest, ConsoleError, KeyLimitReached, KeyLimitRefusal, KeyOwner, Meter,
-    MeterError, OwnerKind, PricedAs, Reservation, ReserveRequest, Settlement, TopupError,
-    TopupInfo, TopupRequest, TopupWallet, TrialClaim, TrialInfo, WalletInfo,
+    MeterError, OpenTopup, OwnerKind, PricedAs, Reservation, ReserveRequest, Settlement,
+    TopupError, TopupInfo, TopupRequest, TopupWallet, TrialClaim, TrialInfo, WalletInfo,
 };
 use crate::provider::Usage;
 
@@ -335,11 +335,17 @@ fn topup_failure(x: &Exchange) -> TopupError {
             status: x.status.as_u16(),
             code: code.to_owned(),
             message: message.to_owned(),
+            open_topups: if code == "too_many_open_topups" {
+                open_topups(&x.body["error"]["open_topups"])
+            } else {
+                Vec::new()
+            },
         },
         (403, "forbidden_role") => TopupError::Forbidden,
         (404, _) => TopupError::NotFound,
         (429, _) => TopupError::RateLimited {
             retry_after_secs: x.retry_after_secs.unwrap_or(1).max(1),
+            code: code.to_owned(),
         },
         (502 | 503, c) if c.starts_with("payment_gateway_") => {
             TopupError::Gateway(x.status.as_u16())
@@ -347,6 +353,49 @@ fn topup_failure(x: &Exchange) -> TopupError {
         (500..=599, _) => TopupError::Unavailable,
         (status, code) => TopupError::Rejected(format!("{status} {code}")),
     }
+}
+
+/// Most pages a list of open pages carries on: billing allows 3 per account.
+const MAX_OPEN_TOPUPS: usize = 10;
+
+/// The unpaid pages billing lists with `too_many_open_topups` (flattened into `error`, its
+/// `details`). Only the four fields that let the caller pay one, each checked: a page that does not
+/// read as one is left out, a link that is not `https` is dropped. Nothing else of billing's goes on.
+fn open_topups(v: &Value) -> Vec<OpenTopup> {
+    let Some(list) = v.as_array() else {
+        return Vec::new();
+    };
+    list.iter()
+        .filter_map(|t| {
+            let topup_id = t["topup_id"].as_str()?;
+            uuid::Uuid::parse_str(topup_id).ok()?;
+            Some(OpenTopup {
+                topup_id: topup_id.to_owned(),
+                amount_idr: t["amount_idr"].as_i64().filter(|a| *a > 0)?,
+                expires_at: t["expires_at"]
+                    .as_str()
+                    .filter(|e| e.len() <= 64)?
+                    .to_owned(),
+                payment_url: t["payment_url"]
+                    .as_str()
+                    .filter(|u| u.starts_with("https://") && u.len() <= 2048)
+                    .map(str::to_owned),
+            })
+        })
+        .take(MAX_OPEN_TOPUPS)
+        .collect()
+}
+
+/// A short word of billing's (`customer`, `qris`): letters, digits and `_`, at most 32. Anything else is
+/// read as absent rather than passed on.
+fn word(v: &Value) -> Option<String> {
+    v.as_str()
+        .filter(|w| {
+            !w.is_empty()
+                && w.len() <= 32
+                && w.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+        .map(str::to_owned)
 }
 
 fn topup_info(v: &Value) -> Result<TopupInfo, TopupError> {
@@ -371,6 +420,12 @@ fn topup_info(v: &Value) -> Result<TopupInfo, TopupError> {
         account_id: text("account_id").ok_or_else(bad)?,
         owner_kind,
         owner_ref: text("owner_ref").ok_or_else(bad)?,
+        // A billing from before BorderPay (0.1.15 and older) sends none of these: absent, and not a test.
+        customer_paid_idr: v["customer_paid_idr"].as_i64(),
+        gateway_fee_idr: v["gateway_fee_idr"].as_i64(),
+        fee_borne_by: word(&v["fee_borne_by"]).filter(|w| w == "customer" || w == "merchant"),
+        payment_method: word(&v["payment_method"]),
+        test_mode: v["test_mode"].as_bool() == Some(true),
     })
 }
 

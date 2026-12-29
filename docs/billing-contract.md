@@ -148,8 +148,13 @@ account with the sign in service. The router never holds a payment key and never
     account_id, owner_kind, owner_ref}`. Without `channel_code` the payer gets one hosted page
     (`payment_url`), without a fixed fee. With one, `actions` say how to pay, `fee_idr` may be a fixed fee, and
     `payment_url` is the `WEB_URL` action when there is one. `channel_code` is `PAYMENT_SESSION` for the hosted page.
+    A billing with BorderPay (0.1.16) adds `customer_paid_idr`, `gateway_fee_idr`, `fee_borne_by` (`customer`
+    or `merchant`), `payment_method` (`qris`, `va`, `ewallet`), all `null` until paid, and `test_mode` (a test
+    key: never credited). The router passes them on as they are, `null` and `false` from a billing without them.
   - `400` (`amount_too_small`, `amount_out_of_range`, `unsupported_channel`, `invalid_request`, ...),
-    `403 forbidden_role`, `404 team_not_found`, `429 rate_limited` with `Retry-After`,
+    `400 too_many_open_topups` with `open_topups` in `error` (the account's own unpaid pages: `topup_id`,
+    `amount_idr`, `expires_at`, `payment_url`), `403 forbidden_role`, `404 team_not_found`,
+    `429 rate_limited` or `429 topup_rate_limited` (pages asked for too fast) with `Retry-After`,
     `502 payment_gateway_rejected`, `503 payment_gateway_unavailable`,
     **`503 payments_not_configured`** when billing has no payment gateway (it is not retried by the router).
 - `GET /v1/service/topups/{id}`: the same body. Billing asks the gateway while it is pending. It says whose it

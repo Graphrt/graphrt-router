@@ -308,6 +308,28 @@ pub struct TopupInfo {
     pub account_id: String,
     pub owner_kind: OwnerKind,
     pub owner_ref: String,
+    /// Once paid: what the payer really paid (the bill plus a fee the payer bore). `None` before, and
+    /// from a billing that does not send it (0.1.15 and older).
+    pub customer_paid_idr: Option<i64>,
+    /// The payment gateway's fee, and who bore it: `customer` (in `customer_paid_idr`) or `merchant`.
+    pub gateway_fee_idr: Option<i64>,
+    pub fee_borne_by: Option<String>,
+    /// The method chosen on the gateway's page: `qris`, `va` or `ewallet`.
+    pub payment_method: Option<String>,
+    /// Made with a test key of the gateway: never credited, whatever its status says. `false` from a
+    /// billing that does not send it.
+    pub test_mode: bool,
+}
+
+/// One unpaid payment page of the caller, as billing lists it when there are too many open: only
+/// what lets the caller pay it, nothing of the wallet or of anyone else.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OpenTopup {
+    pub topup_id: String,
+    pub amount_idr: i64,
+    pub expires_at: String,
+    /// An `https` page only. `None` when billing has none for it.
+    pub payment_url: Option<String>,
 }
 
 #[derive(Debug, Error)]
@@ -321,14 +343,17 @@ pub enum TopupError {
         status: u16,
         code: String,
         message: String,
+        /// With `too_many_open_topups`: the caller's own unpaid pages, to pay one of them.
+        open_topups: Vec<OpenTopup>,
     },
     /// The account may not top this wallet up.
     #[error("only the owner may top up")]
     Forbidden,
     #[error("not found")]
     NotFound,
+    /// `code` is billing's own word (`topup_rate_limited` for pages asked for too fast), for the caller.
     #[error("rate limited")]
-    RateLimited { retry_after_secs: u64 },
+    RateLimited { retry_after_secs: u64, code: String },
     /// The payment gateway behind billing is busy (503) or refused the payment (502).
     #[error("payment gateway {0}")]
     Gateway(u16),

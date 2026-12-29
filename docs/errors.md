@@ -94,7 +94,7 @@ Errors on `POST /v1/messages` come in Anthropic's shape, `{"type": "error", "err
 
 | Code word | Status | Meaning | Extra fields |
 |---|---|---|---|
-| `invalid_request` | 400 | A rule about the top up: below the minimum of Rp 50.000, an amount that is not positive, a missing `team_id` or `Idempotency-Key`, a bad `channel_code` | `reason` when billing refused it (`amount_too_small`, `amount_out_of_range`, `unsupported_channel`, ...) |
+| `invalid_request` | 400 | A rule about the top up: below the minimum of Rp 50.000, an amount that is not positive, a missing `team_id` or `Idempotency-Key`, a bad `channel_code`, too many unpaid pages | `reason` when billing refused it (`amount_too_small`, `amount_out_of_range`, `unsupported_channel`, `too_many_open_topups`, ...). With `too_many_open_topups`, `details.open_topups`: the caller's own unpaid pages, each `topup_id`, `amount_idr`, `expires_at` and `payment_url` (`https` or `null`), nothing else |
 | `owner_required` | 403 | Only the owner of a team may top up its wallet (the account is an operator or a viewer there). The same word with status 400 means the owner headers of a model call are missing: tell them apart by the status | |
 | `idempotency_conflict` | 409 | The `Idempotency-Key` was already used for another request | |
 | `topup_not_found` | 404 | No such top up, or it belongs to someone else | |
@@ -102,7 +102,8 @@ Errors on `POST /v1/messages` come in Anthropic's shape, `{"type": "error", "err
 | `payment_gateway_unavailable` | 503 | The payment gateway is busy, with `Retry-After`. Send the same request again with the same key | |
 | `payment_gateway_rejected` | 502 | The payment gateway refused to create the payment | |
 
-`rate_limit_exceeded` is the word for a 429 here too (a top up asked too often). `invalid_request` is the
+`rate_limit_exceeded` is the word for a 429 here too (a top up asked too often), with `reason` naming billing's
+word: `topup_rate_limited` for new payment pages asked for too fast, `rate_limited` for status reads. `invalid_request` is the
 word of the top up endpoints only; the model calls keep their more specific words for a bad body.
 
 ## The providers
