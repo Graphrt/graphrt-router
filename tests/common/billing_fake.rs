@@ -103,6 +103,8 @@ struct State_ {
     byok: HashMap<String, FakeByok>,
     route_fee_micro: i64,
     can_pay_route: bool,
+    /// Every `POST /v1/service/byok/usage`, retries included.
+    byok_usage_calls: u32,
     /// What `POST /v1/service/byok/usage` was sent, once per idempotency key.
     byok_usage: Vec<(String, Value)>,
     byok_hidden: bool,
@@ -413,6 +415,11 @@ impl FakeBilling {
     }
 
     /// The BYOK reports of answered requests: idempotency key and body.
+    /// How many times `byok/usage` was called, retries included.
+    pub fn byok_usage_calls(&self) -> u32 {
+        self.inner.lock().unwrap().byok_usage_calls
+    }
+
     pub fn byok_usage(&self) -> Vec<(String, Value)> {
         self.inner.lock().unwrap().byok_usage.clone()
     }
@@ -1444,6 +1451,19 @@ async fn byok_usage(
         return respond(err(400, "idempotency_key_required", json!({})));
     };
     let mut s = st.lock().unwrap();
+    s.byok_usage_calls += 1;
+    if let Some((status, apply_first)) = take_failure(&mut s, "/v1/service/byok/usage") {
+        if apply_first && !s.byok_usage.iter().any(|(k, _)| k == key) {
+            s.byok_usage.push((key.to_owned(), body));
+        }
+        // A 503 says what billing 0.1.14 says when one wallet has too many requests at once.
+        let code = if status == 503 {
+            "wallet_busy"
+        } else {
+            "internal_error"
+        };
+        return respond(err(status, code, json!({})));
+    }
     if !s.byok_usage.iter().any(|(k, _)| k == key) {
         s.byok_usage.push((key.to_owned(), body));
     }
