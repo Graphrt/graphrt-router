@@ -80,6 +80,12 @@ struct State_ {
     /// Payments are not set up at billing (no Xendit configured).
     payments_off: bool,
     topup_rate_limited: bool,
+    /// The code of a top up refused for its rate (`rate_limited` when empty).
+    topup_rate_code: String,
+    /// Fields of a billing with BorderPay (0.1.16), merged into every top up it shows.
+    topup_extra: Value,
+    /// Answer every new top up with `too_many_open_topups` and these pages, as billing lists them.
+    open_topups: Option<Value>,
     gateway: Gateway,
     wallets: HashMap<(String, String), i64>,
     /// Price of a model as a percent of the base rates of this fake (default 100).
@@ -240,6 +246,20 @@ impl FakeBilling {
     /// Billing without a payment gateway configured: top up answers 503 `payments_not_configured`.
     pub fn set_payments_off(&self, off: bool) {
         self.inner.lock().unwrap().payments_off = off;
+    }
+
+    /// Top ups answer as a billing with BorderPay does (`customer_paid_idr`, `test_mode` and the rest).
+    pub fn set_topup_extra(&self, extra: Value) {
+        self.inner.lock().unwrap().topup_extra = extra;
+    }
+
+    /// A new top up is refused with `too_many_open_topups`, listing `pages` (flattened into `error`).
+    pub fn set_open_topups(&self, pages: Value) {
+        self.inner.lock().unwrap().open_topups = Some(pages);
+    }
+
+    pub fn set_topup_rate_code(&self, code: &str) {
+        self.inner.lock().unwrap().topup_rate_code = code.to_owned();
     }
 
     pub fn set_topup_rate_limited(&self, on: bool) {
@@ -830,6 +850,15 @@ async fn release(
     }
 }
 
+fn with_extra(mut v: Value, extra: &Value) -> Value {
+    if let (Some(o), Some(x)) = (v.as_object_mut(), extra.as_object()) {
+        for (k, val) in x {
+            o.insert(k.clone(), val.clone());
+        }
+    }
+    v
+}
+
 fn topup_view(t: &Topup) -> Value {
     let hosted = t.channel == "PAYMENT_SESSION";
     let actions = match t.channel.as_str() {
@@ -883,7 +912,12 @@ async fn create_topup(
         return respond(err(503, "payments_not_configured", json!({})));
     }
     if s.topup_rate_limited {
-        let mut res = respond(err(429, "rate_limited", json!({})));
+        let code = if s.topup_rate_code.is_empty() {
+            "rate_limited".to_owned()
+        } else {
+            s.topup_rate_code.clone()
+        };
+        let mut res = respond(err(429, &code, json!({})));
         res.headers_mut()
             .insert("retry-after", "7".parse().unwrap());
         return res;
@@ -902,6 +936,13 @@ async fn create_topup(
         _ => return respond(err(400, "invalid_request", json!({}))),
     };
     let amount = body["amount_idr"].as_i64().unwrap_or(0);
+    if let Some(pages) = s.open_topups.clone() {
+        return respond(err(
+            400,
+            "too_many_open_topups",
+            json!({ "open_topups": pages }),
+        ));
+    }
     if let Some(existing) = s.topup_keys.get(&(account.clone(), key.clone())).cloned() {
         let t = s.topups.get(&existing).cloned().unwrap();
         if t.request != body {
@@ -973,7 +1014,7 @@ async fn read_topup(
         return respond(err(503, "payments_not_configured", json!({})));
     }
     match s.topups.get(&id) {
-        Some(t) => respond((200, topup_view(t))),
+        Some(t) => respond((200, with_extra(topup_view(t), &s.topup_extra))),
         None => respond(err(404, "topup_not_found", json!({}))),
     }
 }

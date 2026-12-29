@@ -124,19 +124,48 @@ fn topup_error(err: &TopupError) -> ApiError {
             "idempotency_conflict",
             message.clone(),
         ),
-        TopupError::Refused { code, message, .. } => {
-            ApiError::invalid_request("invalid_request", message.clone())
-                .with_extra("reason", json!(code))
+        TopupError::Refused {
+            code,
+            message,
+            open_topups,
+            ..
+        } => {
+            let e = ApiError::invalid_request("invalid_request", message.clone())
+                .with_extra("reason", json!(code));
+            if code == "too_many_open_topups" {
+                // Billing lists the caller's own unpaid pages (it counts them per account), so the
+                // client can offer to pay one. Only the fields of `OpenTopup` go on.
+                let pages: Vec<Value> = open_topups
+                    .iter()
+                    .map(|t| {
+                        json!({
+                            "topup_id": t.topup_id,
+                            "amount_idr": t.amount_idr,
+                            "expires_at": t.expires_at,
+                            "payment_url": t.payment_url,
+                        })
+                    })
+                    .collect();
+                e.with_extra("details", json!({ "open_topups": pages }))
+            } else {
+                e
+            }
         }
         TopupError::Forbidden => owner_required(),
         TopupError::NotFound => topup_not_found(),
-        TopupError::RateLimited { retry_after_secs } => ApiError::new(
+        TopupError::RateLimited {
+            retry_after_secs,
+            code,
+        } => ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "rate_limit_error",
             "rate_limit_exceeded",
             "too many top up requests, try again shortly",
         )
-        .with_retry_after(Some(*retry_after_secs)),
+        .with_retry_after(Some(*retry_after_secs))
+        // Billing's word, so a client tells pages asked for too fast (`topup_rate_limited`) from
+        // status reads (`rate_limited`).
+        .with_extra("reason", json!(code)),
         TopupError::Gateway(502) => ApiError::new(
             StatusCode::BAD_GATEWAY,
             "server_error",
@@ -180,6 +209,13 @@ fn view(info: &TopupInfo, with_channel: bool) -> Value {
     if let Some(paid_at) = &info.paid_at {
         out.insert("paid_at".into(), json!(paid_at));
     }
+    // What the payer paid and how, once paid, `null` before (and from a billing before BorderPay). Only
+    // for whoever may read this top up (its account, or the owner of its team): `status` checks that.
+    out.insert("customer_paid_idr".into(), json!(info.customer_paid_idr));
+    out.insert("gateway_fee_idr".into(), json!(info.gateway_fee_idr));
+    out.insert("fee_borne_by".into(), json!(info.fee_borne_by));
+    out.insert("payment_method".into(), json!(info.payment_method));
+    out.insert("test_mode".into(), json!(info.test_mode));
     if with_channel {
         out.insert("channel_code".into(), json!(info.channel_code));
         out.insert("actions".into(), info.actions.clone());

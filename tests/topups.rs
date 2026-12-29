@@ -175,14 +175,29 @@ async fn a_personal_top_up_returns_the_hosted_page_in_the_contract_shape() {
         keys,
         [
             "amount_idr",
+            "customer_paid_idr",
             "expires_at",
+            "fee_borne_by",
             "fee_idr",
+            "gateway_fee_idr",
+            "payment_method",
             "payment_url",
             "status",
+            "test_mode",
             "topup_id",
             "total_idr"
         ]
     );
+    // A billing from before BorderPay (0.1.15) sends none of the payment fields: absent, and no test.
+    for f in [
+        "customer_paid_idr",
+        "gateway_fee_idr",
+        "fee_borne_by",
+        "payment_method",
+    ] {
+        assert!(r.body[f].is_null(), "{f}: {}", r.body);
+    }
+    assert_eq!(r.body["test_mode"], false);
     assert_eq!(r.body["status"], "pending");
     assert_eq!(
         (
@@ -597,4 +612,125 @@ async fn the_status_is_seen_by_its_owner_and_the_team_owner_only() {
         StatusCode::UNAUTHORIZED
     );
     let _ = &rig.collab;
+}
+
+#[tokio::test]
+async fn a_paid_top_up_carries_what_the_payer_paid_and_how_to_its_owner_only() {
+    let rig = rig().await;
+    let made = send(
+        &rig.router,
+        topup_req("alice", Some("bp1"), &personal(50_000)),
+    )
+    .await;
+    let id = made.body["topup_id"].as_str().unwrap().to_owned();
+    rig.billing.pay_topup(&id);
+    rig.billing.set_topup_extra(json!({
+        "customer_paid_idr": 53_500,
+        "gateway_fee_idr": 3_500,
+        "fee_borne_by": "customer",
+        "payment_method": "va",
+        "test_mode": true,
+    }));
+    let paid = send(&rig.router, status_req("alice", &id)).await;
+    assert_eq!(paid.status, StatusCode::OK, "{}", paid.body);
+    assert_eq!(paid.body["customer_paid_idr"], 53_500);
+    assert_eq!(paid.body["gateway_fee_idr"], 3_500);
+    assert_eq!(paid.body["fee_borne_by"], "customer");
+    assert_eq!(paid.body["payment_method"], "va");
+    assert_eq!(paid.body["test_mode"], true);
+    // Billing's account, wallet and owner never reach the client.
+    for f in ["account_id", "wallet_id", "owner_kind", "owner_ref"] {
+        assert!(paid.body.get(f).is_none(), "{f}: {}", paid.body);
+    }
+    // Someone else still gets the 404 of an id that does not exist, with none of it.
+    let other = send(&rig.router, status_req("bob", &id)).await;
+    assert_eq!(other.status, StatusCode::NOT_FOUND);
+    assert!(!other.body.to_string().contains("53500"));
+
+    // A word billing should not send is read as absent, not passed on.
+    rig.billing.set_topup_extra(json!({
+        "fee_borne_by": "<script>",
+        "payment_method": "va; drop",
+        "test_mode": "yes",
+    }));
+    let odd = send(&rig.router, status_req("alice", &id)).await;
+    assert!(odd.body["fee_borne_by"].is_null(), "{}", odd.body);
+    assert!(odd.body["payment_method"].is_null(), "{}", odd.body);
+    assert_eq!(odd.body["test_mode"], false);
+}
+
+#[tokio::test]
+async fn too_many_open_pages_lists_the_callers_pages_with_four_fields_only() {
+    let rig = rig().await;
+    rig.billing.set_open_topups(json!([
+        {
+            "topup_id": "00000000-0000-0000-0000-000000009001",
+            "amount_idr": 50_000,
+            "expires_at": "2026-12-29T13:00:00Z",
+            "payment_url": "https://pay.borderpay.test/s/abc",
+            "account_id": "acct_alice",
+            "wallet_id": "wal-user-acct_alice",
+        },
+        {
+            "topup_id": "00000000-0000-0000-0000-000000009002",
+            "amount_idr": 100_000,
+            "expires_at": "2026-12-29T14:00:00Z",
+            "payment_url": "javascript:alert(1)",
+        },
+        { "topup_id": "not-an-id", "amount_idr": 1, "expires_at": "x" },
+    ]));
+    let r = send(
+        &rig.router,
+        topup_req("alice", Some("open1"), &personal(50_000)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.body);
+    assert_eq!(r.body["error"]["reason"], "too_many_open_topups");
+    let pages = r.body["error"]["details"]["open_topups"]
+        .as_array()
+        .unwrap();
+    assert_eq!(pages.len(), 2, "{}", r.body);
+    let mut keys: Vec<_> = pages[0]
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["amount_idr", "expires_at", "payment_url", "topup_id"]
+    );
+    assert_eq!(pages[0]["payment_url"], "https://pay.borderpay.test/s/abc");
+    assert_eq!(pages[0]["amount_idr"], 50_000);
+    // A link that is not https is dropped, the page stays so it can be seen.
+    assert!(pages[1]["payment_url"].is_null());
+    assert!(!r.body.to_string().contains("wal-user"));
+    // Another refusal has no list.
+    let fresh = rig_with(&[], &FakeBilling::start().await, false);
+    let small = send(
+        &fresh.router,
+        topup_req("alice", Some("small"), &personal(10_000)),
+    )
+    .await;
+    assert!(
+        small.body["error"].get("details").is_none(),
+        "{}",
+        small.body
+    );
+}
+
+#[tokio::test]
+async fn pages_asked_for_too_fast_keep_billings_word() {
+    let rig = rig().await;
+    rig.billing.set_topup_rate_limited(true);
+    rig.billing.set_topup_rate_code("topup_rate_limited");
+    let r = send(
+        &rig.router,
+        topup_req("alice", Some("fast"), &personal(50_000)),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_word(&r, "rate_limit_exceeded");
+    assert_eq!(r.body["error"]["reason"], "topup_rate_limited");
 }
