@@ -1,7 +1,8 @@
 # Prompt caching
 
-Cached input is billed at the cache read price (a tenth of the input price on the Claude, Gemini
-and Azure models of the price book), so a long prompt that repeats costs little after the first call.
+Cached input is billed at the cache read price (a twentieth of the input price on Claude Sonnet 5.5
+and Opus 5.5, a tenth on Claude Haiku 5.5 and on the Gemini and Azure models of the price book), so a
+long prompt that repeats costs little after the first call.
 
 ## Anthropic
 
@@ -28,7 +29,8 @@ mark. Together with tools and system that is at most 4 breakpoints. Nothing but 
 differs between two calls of a conversation (no timestamps or ids are added, JSON keys come out in
 one fixed order), so each call starts with the bytes of the one before. `ROUTER_ANTHROPIC_AUTO_CACHE=0`
 turns this off. The first call of a prefix pays the cache write (1.25 x input) on it, every call
-within 5 minutes after that pays the cache read (0.1 x input).
+within 5 minutes after that pays the cache read (0.05 x input on Sonnet 5.5 and Opus 5.5, 0.1 x on
+Haiku 5.5).
 
 ## Gemini and Azure OpenAI
 

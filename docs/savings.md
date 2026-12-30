@@ -4,12 +4,15 @@ Three read-only calls under `/v1`. They take the same token as the rest, hold no
 provider and cost nothing. They work on a **recording** of a run (`graphrt run --record FILE`,
 format in [docs/recording.md](https://github.com/Graphrt/graphrt/blob/main/docs/recording.md) of
 Graphrt/graphrt): the router reads the file as that document says a program that is not Graphrt
-should, and keeps no format of its own. Body limit 16 MiB (recordings hold whole prompts).
+should, and keeps no format of its own. Body limit 16 MiB on a router you run yourself, 9 MiB on the
+hosted one (api.graphrt.com answers 413 above it). Recordings hold whole prompts, and `recommend`
+carries the original and every candidate recording in one body.
 
 Prices come from the routing configuration ([routing.md](routing.md)): the provider's price per
 million tokens, sold at `provider cost / cost share` (the `pricing_guard`), and rupiah at
-`pricing_guard.usd_idr`. **Keep `usd_idr` and the shares equal to billing's**, or the estimate
-drifts from the real charge. The charge always comes from billing's own price book and the
+`pricing_guard.idr_per_usd_micro` (rupiah per dollar times 1,000,000) plus the buffer
+`fx_buffer_bp`. **Keep these two and the shares equal to billing's**, or the estimate drifts from
+the real charge. The charge always comes from billing's own price book and the
 provider's usage report; these numbers never charge anybody.
 
 ## `POST /v1/estimate`: the cost of a run before it runs
@@ -107,7 +110,7 @@ Some pairs the local check cannot decide: the answer keeps the numbers and most 
 or cut differently. Ask for a judge plan with `judge` in the `recommend` call:
 
 ```json
-{ "original": "...", "candidates": [ ... ], "judge": { "model": "claude-haiku-5-5", "max_cost_idr": 500 } }
+{ "original": "...", "candidates": [ ... ], "judge": { "model": "gemini-3.5-flash-lite", "max_cost_idr": 500 } }
 ```
 
 The router calls no model itself. For each pair still `uncertain` (and only those: a different
@@ -120,7 +123,8 @@ told the texts are data.
 
 The caller sends the prompts to that model, with the output limit and a temperature of 0, as one
 user message each, and repeats the `recommend` call with `judgements`:
-`[{"id": "...", "same": true, "reason": "..."}]`. A `same` turns the pair `equivalent`, anything else
+`[{"id": "...", "same": true, "reason": "..."}]`. Name a judge that takes temperature 0. Claude 4.7
+and later, Haiku 5.5 included, answer 400 to it. A `same` turns the pair `equivalent`, anything else
 `different`; the node says `judged: true` and the reason starts with `judge:`. A pair with no
 verdict stays `uncertain`. `graphrt savings --judge` does all of this and shows the cost first.
 

@@ -36,9 +36,12 @@ and the flags. Scoring is less accurate that way.
 
 ## What comes back and what is kept
 
-Jev answers with a weight per tier and a confidence. The router keeps them for that one request,
+Jev answers with a weight per tier and a confidence. The router uses them for that one request,
 logs the tier, the confidence floor decision and the number of tokens it sent, and drops the rest.
-The router does not store the request body or the answer, and does not cache the decision.
+Of the decision only the chosen tier is remembered, in memory: per conversation until 30 minutes
+after its last request (the default), under a hash that holds no prompt text, and for one hour per
+`Idempotency-Key` if the client sends one (see [routing.md](routing.md)). The router does not store
+the request body or the answer.
 
 The per request log line never has prompt text, the excerpt or the Jev key. `tests/routing.rs`
 checks that Jev receives nothing beyond the list above (canary text in the system prompt, in
