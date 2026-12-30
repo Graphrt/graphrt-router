@@ -369,6 +369,21 @@ async fn messages(
     res
 }
 
+/// The body as it came without the sampling fields that `request` (the parsed body after
+/// [`claude::strip_sampling`]) no longer has. Every value is kept as its raw bytes, so the
+/// schemas, tool inputs and messages reach Anthropic exactly as sent. Only the order of the top
+/// level fields can change, which changes nothing for the model.
+fn without_refused_sampling(body: &[u8], request: &Value) -> Option<Bytes> {
+    let mut raw: std::collections::BTreeMap<String, Box<serde_json::value::RawValue>> =
+        serde_json::from_slice(body).ok()?;
+    for field in ["temperature", "top_p", "top_k"] {
+        if request.get(field).is_none() {
+            raw.remove(field);
+        }
+    }
+    serde_json::to_vec(&raw).ok().map(Bytes::from)
+}
+
 fn bad(code: &'static str, message: impl Into<String>) -> ApiError {
     ApiError::invalid_request(code, message)
 }
@@ -476,7 +491,7 @@ async fn run(
     // billing can charge on credit.
     let mut held: Option<(Reservation, Option<OutputFit>)> = None;
     let mut forward = if stripped {
-        Bytes::from(serde_json::to_vec(&request).map_err(|_| facts.fail(ApiError::internal()))?)
+        without_refused_sampling(&body, &request).ok_or_else(|| facts.fail(ApiError::internal()))?
     } else {
         body
     };

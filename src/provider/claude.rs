@@ -117,14 +117,18 @@ pub fn forced_tool(model: &str) -> ForcedTool {
     }
 }
 
-/// The sampling rule for a request sent with this `anthropic-version`. A version other than the
-/// one the table names for the per model rules (`2026-10-21`, or a later one) takes none.
+/// The first API version in which no model takes any sampling field.
+const NO_SAMPLING_SINCE: &str = "2026-10-21";
+
+/// The sampling rule for a request sent with this `anthropic-version` (a date, `YYYY-MM-DD`). From
+/// `2026-10-21` on, a later unknown version included, no model takes any. Before it the per model
+/// rule of `2023-06-01` applies.
 #[must_use]
 pub fn sampling_for(model: &str, version: &str) -> Sampling {
-    if version == API_VERSION {
-        sampling(model)
-    } else {
+    if version >= NO_SAMPLING_SINCE {
         Sampling::Refused
+    } else {
+        sampling(model)
     }
 }
 

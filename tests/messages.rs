@@ -939,6 +939,14 @@ async fn sampling_fields_a_claude_refuses_are_left_out_and_the_rest_goes_on_as_i
         rest.as_object_mut().unwrap().remove(field);
     }
     assert_eq!(sent, rest, "everything else goes on unchanged");
+    // Each value keeps its bytes: the key order and spacing inside the system blocks and the
+    // unknown field are as they came.
+    let body = String::from_utf8(r.anthropic.seen()[0].body.to_vec()).unwrap();
+    assert!(body.contains(r#"{"b":1,"a":2}"#), "{body}");
+    assert!(
+        body.contains(r#"{"type":"text","text":"You are Claude Code","cache_control":{"type":"ephemeral","ttl":"1h"}}"#),
+        "{body}"
+    );
 
     // A model that takes them gets the body byte for byte.
     let raw = raw_request(

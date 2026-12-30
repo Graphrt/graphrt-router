@@ -2002,7 +2002,9 @@ async fn chat_completions(
                         key: client_key,
                         session: session.as_deref(),
                         pin,
-                        forced_tool: forces_tool
+                        // Hosted BYOK serves from the person's own list, which is filtered
+                        // below. The router's tiers must not move the tier for it.
+                        forced_tool: (forces_tool && hosted.is_none())
                             .then_some(&takes_tool as &(dyn Fn(&str) -> bool + Sync)),
                     },
                 )

@@ -65,7 +65,8 @@ To Anthropic, `POST {ANTHROPIC_BASE_URL}/v1/messages` (with `?beta=true` when Cl
 - on every path, `temperature`, `top_p` and `top_k` are left out where the model refuses them, which
   Anthropic would answer with 400: on Claude 4.7 and later and on a Claude the router does not know yet,
   all three, on Claude 4.5 and 4.6 `top_p` when `temperature` is sent too, and on every model with
-  an `anthropic-version` other than `2023-06-01`. Only such a body is serialized again.
+  `anthropic-version` `2026-10-21` or later. Only then is the body written anew, and only those
+  fields go: every other value keeps its bytes, the top level fields may come in another order.
 - `anthropic-version` (default `2023-06-01`) and every `anthropic-beta` value as sent;
 - `x-api-key` with the key chosen above, and `anthropic-workspace-id` for a key that has one.
 
