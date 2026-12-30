@@ -1614,3 +1614,54 @@ async fn a_byok_record_turned_away_with_503_is_sent_again_with_the_same_key() {
         );
     }
 }
+
+fn forced(model: &str) -> Value {
+    json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}],
+        "tool_choice": "required",
+        "temperature": 0.2
+    })
+}
+
+#[tokio::test]
+async fn a_forced_tool_skips_the_persons_claude_that_refuses_it_for_the_nearest_tier_that_takes_it() {
+    let r = rig().await;
+    alice_byok(&r).await;
+    // standard is Sonnet 5.5 only, which refuses a forced tool; pro is not listed, so lite's
+    // Haiku 5.5 serves.
+    let res = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        "alice",
+        &[("x-graphrt-task", "code")],
+        Some(forced("graphrt-auto")),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.text);
+    assert_eq!(res.headers["x-graphrt-tier"], "lite");
+    let seen = r.anthropic.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].1["model"], "claude-haiku-5-5");
+    assert_eq!(seen[0].1["tool_choice"], json!({"type": "any"}));
+    assert!(seen[0].1.get("temperature").is_none());
+    let used = r.billing.wait_for_byok_usage(1).await;
+    assert_eq!(used[0].1["model"], "claude-haiku-5-5");
+    assert_eq!(used[0].1["route_tier"], "lite");
+
+    // Named, the model is never swapped: a clear 400 and no call.
+    let res = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        "alice",
+        &[],
+        Some(forced("claude-sonnet-5-5")),
+    )
+    .await;
+    assert_eq!(res.status, 400, "{}", res.text);
+    assert_eq!(res.body["error"]["code"], "unsupported_tool_choice");
+    assert_eq!(r.anthropic.seen.lock().unwrap().len(), 1);
+}
