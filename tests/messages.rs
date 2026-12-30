@@ -941,7 +941,11 @@ async fn sampling_fields_a_claude_refuses_are_left_out_and_the_rest_goes_on_as_i
     assert_eq!(sent, rest, "everything else goes on unchanged");
 
     // A model that takes them gets the body byte for byte.
-    let raw = raw_request("claude-sonnet-4-5", true, r#", "temperature": 0.3, "top_k": 40"#);
+    let raw = raw_request(
+        "claude-sonnet-4-5",
+        true,
+        r#", "temperature": 0.3, "top_k": 40"#,
+    );
     let reply = messages(&r, "carol", &own, &raw).await;
     assert_eq!(reply.status, 200, "{}", reply.body);
     assert_eq!(r.anthropic.seen()[1].body, Bytes::from(raw));
@@ -965,7 +969,11 @@ async fn sampling_fields_are_left_out_on_credit_and_hosted_byok_too() {
     let r = rig(&[]).await;
     // Hosted BYOK (alice) and credit (bob, allowed).
     for (who, n) in [("alice", 0), ("bob", 1)] {
-        let raw = raw_request("claude-sonnet-5-5", false, r#", "temperature": 0, "top_p": 1"#);
+        let raw = raw_request(
+            "claude-sonnet-5-5",
+            false,
+            r#", "temperature": 0, "top_p": 1"#,
+        );
         let reply = messages(&r, who, &[], &raw).await;
         assert_eq!(reply.status, 200, "{who}: {}", reply.body);
         let sent: Value = serde_json::from_slice(&r.anthropic.seen()[n].body).unwrap();

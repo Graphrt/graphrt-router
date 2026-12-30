@@ -4,7 +4,9 @@
 //! and `anthropic-version` unchanged, the event stream as Anthropic sends it, and the error
 //! bodies of Anthropic untouched (it reads their wording to recover). So this endpoint does not
 //! go through the chat completions flow. It reads only what it needs from the body (the model,
-//! `max_tokens`, `stream`, the fields billing cannot price) and forwards the rest.
+//! `max_tokens`, `stream`, the fields billing cannot price) and forwards the rest. The one change
+//! on every path: `temperature`, `top_p` and `top_k` are left out where the model refuses them
+//! (Claude 4.7 and later, see `provider/claude.rs`).
 //!
 //! Who pays, in this order, and never silently another way:
 //!
@@ -50,13 +52,14 @@ use crate::meter::{
     ByokWho, Meter, MeterError, OwnerKind, Principal, Reservation, ReserveRequest, UsageSource,
 };
 use crate::platform_keys::KeyPick;
+use crate::provider::claude;
 use crate::provider::sse::SseDecoder;
 use crate::provider::{ProviderError, Usage};
 
 /// The provider id in holds, commits and the log.
 const PROVIDER: &str = "anthropic";
 /// Sent when the client sends none.
-const DEFAULT_VERSION: &str = "2023-06-01";
+const DEFAULT_VERSION: &str = crate::provider::claude::API_VERSION;
 /// The Claude Code session, as it names itself on every request.
 const HEADER_SESSION: &str = "x-claude-code-session-id";
 /// An answer that is not streamed has this long to arrive.
@@ -431,6 +434,14 @@ async fn run(
     let session = header_str(headers, HEADER_SESSION)
         .filter(|s| valid_id(s))
         .map(str::to_owned);
+    // The sampling fields this model refuses with this API version are left out, as on chat
+    // completions (`provider/claude.rs`). Only then is the body written anew: one that needs
+    // nothing goes on byte for byte.
+    let version = header_str(headers, "anthropic-version").unwrap_or(DEFAULT_VERSION);
+    let rule = claude::sampling_for(&model, version);
+    let stripped = request
+        .as_object_mut()
+        .is_some_and(|o| claude::strip_sampling(o, rule));
 
     let payer = payer(state, caller, bound.as_ref(), headers, &mut facts)
         .await
@@ -464,7 +475,11 @@ async fn run(
     // The body that goes upstream: as it came for a caller who pays Anthropic, made fit for what
     // billing can charge on credit.
     let mut held: Option<(Reservation, Option<OutputFit>)> = None;
-    let mut forward = body;
+    let mut forward = if stripped {
+        Bytes::from(serde_json::to_vec(&request).map_err(|_| facts.fail(ApiError::internal()))?)
+    } else {
+        body
+    };
     if let Payer::Credit = payer {
         let charged = meter.charges();
         let principal = app::principal(headers, caller, charged).map_err(|e| facts.fail(e))?;

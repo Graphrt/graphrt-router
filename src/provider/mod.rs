@@ -11,6 +11,7 @@ use thiserror::Error;
 pub mod anthropic;
 pub mod aws;
 pub mod breaker;
+pub mod claude;
 pub mod compat;
 pub mod fallback;
 pub mod gemini;
@@ -19,6 +20,8 @@ pub mod mock;
 pub mod openai;
 pub mod sse;
 mod stream;
+
+pub use claude::ForcedTool;
 
 /// Token usage as the provider reported it. Every kind is its own number so billing can
 /// price them separately. `input` does not include cache tokens.
@@ -313,6 +316,20 @@ impl NormalizedRequest {
             })
     }
 
+    /// The request forces a tool call: `tool_choice` is `required` or names a function.
+    pub fn forces_tool(&self) -> bool {
+        matches!(
+            self.tool_choice,
+            Some(ToolChoice::Required | ToolChoice::Named(_))
+        )
+    }
+
+    /// Whether `provider` can serve this request as `model` as far as a forced tool goes: a
+    /// request that forces none, or a model known to take it.
+    pub fn tool_choice_served_by(&self, provider: &dyn Provider, model: &str) -> bool {
+        !self.forces_tool() || provider.forced_tool(model) == ForcedTool::Takes
+    }
+
     /// Whether `provider` can serve this request's pictures as `model`.
     pub fn served_by(&self, provider: &dyn Provider, model: &str) -> bool {
         let (inline, url) = self.image_kinds();
@@ -452,6 +469,11 @@ pub trait Provider: Send + Sync {
     /// What this provider can do with pictures when it serves `model`.
     fn images(&self, _model: &str) -> ImageSupport {
         ImageSupport::None
+    }
+    /// Whether `model` takes a forced tool choice (`required` or a named function). Only some
+    /// Claude models refuse it; the adapters that need to adapt it do so themselves.
+    fn forced_tool(&self, _model: &str) -> ForcedTool {
+        ForcedTool::Takes
     }
     async fn chat(
         &self,

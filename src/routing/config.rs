@@ -81,6 +81,34 @@ pub struct ModelEntry {
     pub vision: Option<bool>,
 }
 
+/// What a request needs of a model besides its tier.
+#[derive(Clone, Copy, Default)]
+pub struct Needs<'a> {
+    /// The request has pictures: whether a model can read them. A model's `vision` in the
+    /// config wins over it.
+    pub pictures: Option<&'a (dyn Fn(&str) -> bool + Sync)>,
+    /// The request forces a tool call: whether a model takes that.
+    pub forced_tool: Option<&'a (dyn Fn(&str) -> bool + Sync)>,
+}
+
+impl Needs<'_> {
+    fn met_by(&self, name: &str, m: &ModelEntry) -> bool {
+        let pictures = self
+            .pictures
+            .is_none_or(|f| m.vision.unwrap_or_else(|| f(name)));
+        pictures && self.forced_tool.is_none_or(|f| f(name))
+    }
+}
+
+impl std::fmt::Debug for Needs<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Needs")
+            .field("pictures", &self.pictures.is_some())
+            .field("forced_tool", &self.forced_tool.is_some())
+            .finish()
+    }
+}
+
 impl ModelEntry {
     /// Worst case provider cost of a call, in micro USD, rounded up.
     pub fn cost_usd_micro(&self, input_tokens: u64, output_tokens: u64) -> u64 {
@@ -297,22 +325,15 @@ impl RoutingConfig {
         self.models.get(name).map(|m| (name.as_str(), m))
     }
 
-    /// The first model of a tier that `serves` the request (see [`ModelEntry::vision`]); the
-    /// tier's own first model when `serves` is `None`. Also the models after it, in order.
-    pub fn serving<'a>(
-        &'a self,
-        tier: Tier,
-        serves: Option<&(dyn Fn(&str) -> bool + Sync)>,
-    ) -> Vec<(&'a str, &'a ModelEntry)> {
+    /// The models of a tier that can serve the request, in order: the first one prices and
+    /// serves the tier, the others are its backups. Every model when `needs` asks nothing.
+    pub fn serving<'a>(&'a self, tier: Tier, needs: Needs<'_>) -> Vec<(&'a str, &'a ModelEntry)> {
         self.tiers
             .get(tier)
             .models
             .iter()
             .filter_map(|name| self.models.get(name).map(|m| (name.as_str(), m)))
-            .filter(|(name, m)| match serves {
-                None => true,
-                Some(f) => m.vision.unwrap_or_else(|| f(name)),
-            })
+            .filter(|(name, m)| needs.met_by(name, m))
             .collect()
     }
 

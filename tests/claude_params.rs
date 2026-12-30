@@ -132,7 +132,11 @@ async fn a_newer_claude_the_router_does_not_know_is_treated_as_refusing() {
         body["model"] = json!(model);
         let r = send(&router, post(&body, &[])).await;
         assert_eq!(r.status, 200, "{model}: {}", r.body);
-        assert_eq!(sampling_of(&last_sent(&fake)), (None, None, None), "{model}");
+        assert_eq!(
+            sampling_of(&last_sent(&fake)),
+            (None, None, None),
+            "{model}"
+        );
     }
 }
 
@@ -165,7 +169,10 @@ async fn older_claude_models_keep_what_they_accept() {
         "claude-sonnet-4-6",
     ] {
         for (extra, expected) in [
-            (json!({"temperature": 0.25}), (Some(json!(0.25)), None, None)),
+            (
+                json!({"temperature": 0.25}),
+                (Some(json!(0.25)), None, None),
+            ),
             (json!({"top_p": 0.5}), (None, Some(json!(0.5)), None)),
             (
                 json!({"temperature": 0.25, "top_p": 0.5}),
@@ -248,7 +255,10 @@ async fn a_named_claude_that_refuses_a_forced_tool_is_a_clear_400_and_is_never_c
             }
         }
     }
-    assert!(sent(&fake).is_empty(), "the model is never swapped or called");
+    assert!(
+        sent(&fake).is_empty(),
+        "the model is never swapped or called"
+    );
 }
 
 #[tokio::test]
@@ -269,7 +279,8 @@ async fn a_named_claude_that_takes_a_forced_tool_gets_it_as_asked() {
     }
     // auto and none are fine on every model.
     for choice in ["auto", "none"] {
-        let body = claude(json!({"model": "claude-sonnet-5-5", "tools": tools(), "tool_choice": choice}));
+        let body =
+            claude(json!({"model": "claude-sonnet-5-5", "tools": tools(), "tool_choice": choice}));
         let r = send(&router, post(&body, &[])).await;
         assert_eq!(r.status, 200, "{choice}: {}", r.body);
     }
@@ -383,16 +394,26 @@ async fn a_forced_tool_in_standard_goes_to_the_next_model_of_the_tier_and_is_hel
     for choice in [json!("required"), named_choice()] {
         let meter = TestMeter::new();
         let rig = routed_rig(meter.clone(), &routing(), Answer::Json(message_reply())).await;
-        let r = send(&rig.router, post(&forced(choice.clone(), json!({})), &task("code"))).await;
+        let r = send(
+            &rig.router,
+            post(&forced(choice.clone(), json!({})), &task("code")),
+        )
+        .await;
         assert_eq!(r.status, 200, "{choice}: {}", r.body);
         assert_eq!(r.headers["x-graphrt-tier"], "standard");
-        assert!(sent(&rig.fake).is_empty(), "Claude Sonnet 5.5 is never asked");
+        assert!(
+            sent(&rig.fake).is_empty(),
+            "Claude Sonnet 5.5 is never asked"
+        );
         assert_eq!(rig.mock.calls(), 1);
         assert_eq!(reserved(&meter), vec!["mock-standard"]);
         meter.wait_for(2).await;
         let commits = meter.commits.lock().unwrap().clone();
         assert_eq!(commits.len(), 1);
-        assert_eq!(commits[0].model, "mock-standard", "priced as the model that answered");
+        assert_eq!(
+            commits[0].model, "mock-standard",
+            "priced as the model that answered"
+        );
         assert_eq!(commits[0].route_tier, Some("standard"));
         let v = r.json();
         assert_eq!(v["model"], "mock-standard");
@@ -405,7 +426,10 @@ async fn a_forced_tool_streamed_goes_to_a_model_that_takes_it() {
     let rig = routed_rig(meter.clone(), &routing(), Answer::Sse(stream_events(), 64)).await;
     let r = send(
         &rig.router,
-        post(&forced(json!("required"), json!({"stream": true})), &task("code")),
+        post(
+            &forced(json!("required"), json!({"stream": true})),
+            &task("code"),
+        ),
     )
     .await;
     assert_eq!(r.status, 200, "{}", r.body);
@@ -421,7 +445,11 @@ async fn a_forced_tool_in_lite_keeps_lite_and_its_claude_backup_takes_it() {
     let rig = routed_rig(meter.clone(), &routing(), Answer::Json(message_reply())).await;
     // The first model of lite is down: Claude Haiku 5.5 takes a forced tool and answers.
     rig.mock.set_down(Some(MockFailure::Unavailable));
-    let r = send(&rig.router, post(&forced(json!("required"), json!({})), &task("extract"))).await;
+    let r = send(
+        &rig.router,
+        post(&forced(json!("required"), json!({})), &task("extract")),
+    )
+    .await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.headers["x-graphrt-tier"], "lite");
     let s = last_sent(&rig.fake);
@@ -435,16 +463,27 @@ async fn a_fallback_in_the_middle_of_the_chain_skips_the_claude_that_refuses() {
     let rig = routed_rig(meter.clone(), &routing(), Answer::Json(message_reply())).await;
     // standard is Sonnet 5.5 (refuses), the mock (down), then Haiku 5.5 (takes it).
     rig.mock.set_down(Some(MockFailure::Unavailable));
-    let r = send(&rig.router, post(&forced(json!("required"), json!({})), &task("code"))).await;
+    let r = send(
+        &rig.router,
+        post(&forced(json!("required"), json!({})), &task("code")),
+    )
+    .await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.headers["x-graphrt-tier"], "standard");
     let models: Vec<Value> = sent(&rig.fake).iter().map(|s| s["model"].clone()).collect();
-    assert_eq!(models, vec![json!("claude-haiku-5-5")], "Sonnet 5.5 is never asked");
+    assert_eq!(
+        models,
+        vec![json!("claude-haiku-5-5")],
+        "Sonnet 5.5 is never asked"
+    );
     // Held as the first model that takes the tool, never as Sonnet 5.5.
     assert_eq!(reserved(&meter), vec!["mock-standard"]);
     meter.wait_for(2).await;
     let commits = meter.commits.lock().unwrap().clone();
-    let served = commits[0].served_by.as_ref().expect("a fallback names who served");
+    let served = commits[0]
+        .served_by
+        .as_ref()
+        .expect("a fallback names who served");
     assert_eq!(served.model, "claude-haiku-5-5");
 }
 
@@ -454,7 +493,11 @@ async fn a_tier_with_no_model_that_takes_a_forced_tool_is_served_by_the_nearest_
     let meter = TestMeter::new();
     let rig = routed_rig(meter.clone(), &routing(), Answer::Json(message_reply())).await;
     // pro has Claude Opus 5.5 only and nothing above it: standard serves, with its own model.
-    let r = send(&rig.router, post(&forced(json!("required"), json!({})), &task("analyze"))).await;
+    let r = send(
+        &rig.router,
+        post(&forced(json!("required"), json!({})), &task("analyze")),
+    )
+    .await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.headers["x-graphrt-tier"], "standard");
     assert!(sent(&rig.fake).is_empty(), "Claude Opus 5.5 is never asked");
@@ -467,7 +510,11 @@ async fn a_tier_with_no_model_that_takes_a_forced_tool_is_served_by_the_nearest_
     );
 
     // The same request without a forced tool still goes to pro.
-    let r = send(&rig.router, post(&forced(json!("auto"), json!({})), &task("analyze"))).await;
+    let r = send(
+        &rig.router,
+        post(&forced(json!("auto"), json!({})), &task("analyze")),
+    )
+    .await;
     assert_eq!(r.status, 200, "{}", r.body);
     assert_eq!(r.headers["x-graphrt-tier"], "pro");
     assert_eq!(last_sent(&rig.fake)["model"], "claude-opus-5-5");
@@ -490,11 +537,18 @@ async fn when_no_model_of_any_tier_takes_a_forced_tool_the_answer_is_a_clear_400
     });
     let meter = TestMeter::new();
     let rig = routed_rig(meter.clone(), &cfg, Answer::Json(message_reply())).await;
-    let r = send(&rig.router, post(&forced(json!("required"), json!({})), &task("code"))).await;
+    let r = send(
+        &rig.router,
+        post(&forced(json!("required"), json!({})), &task("code")),
+    )
+    .await;
     assert_eq!(r.status, 400, "{}", r.body);
     let v = r.json();
     assert_eq!(v["error"]["code"], "unsupported_tool_choice", "{v}");
-    assert!(v["error"]["message"].as_str().unwrap().contains("auto"), "{v}");
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("auto"),
+        "{v}"
+    );
     assert!(sent(&rig.fake).is_empty());
     assert!(reserved(&meter).is_empty(), "nothing is held");
 }
@@ -505,15 +559,16 @@ async fn escalation_after_a_forced_tool_also_skips_the_claude_that_refuses() {
     // Sonnet 5.5 refuses a forced tool and the mock takes it.
     let meter = TestMeter::new();
     let rig = routed_rig(meter.clone(), &routing(), Answer::Json(message_reply())).await;
-    rig.mock.push(graphrt_router::provider::mock::Script::Reply {
-        pieces: vec!["not json".into()],
-        usage: graphrt_router::provider::Usage {
-            input: 10,
-            output: 2,
-            ..Default::default()
-        },
-        finish: graphrt_router::provider::FinishReason::Stop,
-    });
+    rig.mock
+        .push(graphrt_router::provider::mock::Script::Reply {
+            pieces: vec!["not json".into()],
+            usage: graphrt_router::provider::Usage {
+                input: 10,
+                output: 2,
+                ..Default::default()
+            },
+            finish: graphrt_router::provider::FinishReason::Stop,
+        });
     let body = forced(
         json!("required"),
         json!({"response_format": {"type": "json_object"}}),

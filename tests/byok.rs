@@ -1626,7 +1626,8 @@ fn forced(model: &str) -> Value {
 }
 
 #[tokio::test]
-async fn a_forced_tool_skips_the_persons_claude_that_refuses_it_for_the_nearest_tier_that_takes_it() {
+async fn a_forced_tool_skips_the_persons_claude_that_refuses_it_for_the_nearest_tier_that_takes_it()
+{
     let r = rig().await;
     alice_byok(&r).await;
     // standard is Sonnet 5.5 only, which refuses a forced tool; pro is not listed, so lite's

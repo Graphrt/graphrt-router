@@ -44,8 +44,8 @@ use crate::openai::{
 use crate::provider::breaker::{BreakerSettings, CircuitBreaker, Health};
 use crate::provider::fallback::{self, Candidate, FallbackSettings, Served, is_provider_failure};
 use crate::provider::{
-    Credentials, EventStream, FinishReason, NormalizedRequest, NormalizedResponse, ProviderError,
-    Registry, Role, StreamEvent, Usage,
+    Credentials, EventStream, FinishReason, ForcedTool, NormalizedRequest, NormalizedResponse,
+    ProviderError, Registry, Role, StreamEvent, Usage,
 };
 use crate::ratelimit::RateLimiter;
 use crate::routing::check::simple_check;
@@ -803,7 +803,7 @@ pub(crate) fn meter_error(err: &MeterError, console_url: Option<&str>) -> ApiErr
             StatusCode::SERVICE_UNAVAILABLE,
             "billing_error",
             "billing_unavailable",
-            "billing is unavailable, so requests with credit are paused; you can use your own provider key meanwhile",
+            "billing is unavailable, so requests with credit are paused; try again in a moment",
         )
         .with_retry_after(Some(5)),
         MeterError::HoldClosed | MeterError::Rejected(_) => ApiError::new(
@@ -1943,6 +1943,22 @@ async fn chat_completions(
     let fingerprint = confirm::fingerprint(&norm);
 
     let has_images = norm.images().next().is_some();
+    let forces_tool = norm.forces_tool();
+    // A named model is never swapped for another. One that refuses a forced tool is answered
+    // here, before any hold or call, with what to do instead.
+    if forces_tool
+        && let Some(only) = &named
+        && only.provider.forced_tool(&only.model) == ForcedTool::Refuses
+    {
+        return Err(ctx.fail(forced_tool_refused(&only.model)));
+    }
+    // Whether a model takes the forced tool of this request (always yes without one).
+    let takes_tool = |m: &str| {
+        state
+            .registry
+            .resolve(m)
+            .is_some_and(|p| norm.tool_choice_served_by(&*p, m))
+    };
     let mut skip_scope: Option<String> = None;
     let (chain, route) = match (named, planner) {
         (Some(only), _) => {
@@ -1986,11 +2002,15 @@ async fn chat_completions(
                         key: client_key,
                         session: session.as_deref(),
                         pin,
+                        forced_tool: forces_tool
+                            .then_some(&takes_tool as &(dyn Fn(&str) -> bool + Sync)),
                     },
                 )
                 .await
                 .map_err(|_| {
-                    ctx.fail(if has_images {
+                    ctx.fail(if forces_tool {
+                        no_forced_tool_model(has_images)
+                    } else if has_images {
                         no_vision(&norm, &norm.model)
                     } else {
                         ApiError::internal()
@@ -2010,13 +2030,22 @@ async fn chat_completions(
                 }
                 Some(res) => {
                     // The scorer picked a tier; the person's own list decides which models serve it.
-                    let of = |m: &str| provider_id_of(&state.registry, m);
+                    // A model that refuses the forced tool of the request counts as not served,
+                    // so the tier is served by the next model, or by the nearest tier, as above.
+                    let any = |m: &str| provider_id_of(&state.registry, m);
+                    let of = |m: &str| any(m).filter(|_| takes_tool(m));
                     let (tier, steps) = byok::chain_for_tier(res, plan.target.tier, &of)
                         .ok_or_else(|| {
-                            ctx.fail(ApiError::invalid_request(
-                                "byok_no_model",
-                                "none of the models you chose has a key; open the console and check your models",
-                            ))
+                            ctx.fail(
+                                if byok::chain_for_tier(res, plan.target.tier, &any).is_some() {
+                                    no_forced_tool_model(has_images)
+                                } else {
+                                    ApiError::invalid_request(
+                                        "byok_no_model",
+                                        "none of the models you chose has a key; open the console and check your models",
+                                    )
+                                },
+                            )
                         })?;
                     plan.target = Target {
                         tier,
@@ -2279,6 +2308,31 @@ fn no_vision(norm: &NormalizedRequest, model: &str) -> ApiError {
             } else {
                 ""
             }
+        ),
+    )
+}
+
+/// A named model that refuses a forced tool choice. It is never swapped for another.
+fn forced_tool_refused(model: &str) -> ApiError {
+    ApiError::invalid_request(
+        "unsupported_tool_choice",
+        format!(
+            "the model {model} does not take a forced tool_choice (required or a named function); send tool_choice auto and ask for the tool in the prompt, or name a model that takes it, such as claude-haiku-5-5, or use graphrt-auto, which picks one"
+        ),
+    )
+}
+
+/// `graphrt-auto` with a forced tool choice that no model of any tier takes.
+fn no_forced_tool_model(has_images: bool) -> ApiError {
+    let what = if has_images {
+        "takes both the pictures and a forced tool_choice (required or a named function)"
+    } else {
+        "takes a forced tool_choice (required or a named function)"
+    };
+    ApiError::invalid_request(
+        "unsupported_tool_choice",
+        format!(
+            "no model of the routing {what}; send tool_choice auto and ask for the tool in the prompt, or name a model that takes it"
         ),
     )
 }
