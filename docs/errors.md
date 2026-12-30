@@ -24,7 +24,7 @@ prose after the word may change. Errors inside a stream have the same shape (`da
 | `confirm_required` | 402 | The request is a large part of the balance. Send the same request again with `x-graphrt-confirm: <confirm_token>` | `estimate_micro`, `balance_micro`, `estimate_credits_max`, `estimate_idr_max`, `balance_credits`, `balance_idr` (whole credits and rupiah, 1 credit = Rp 1: the hold rounded up, the balance rounded down; the hold is the worst case, a call usually costs less; no lower figure yet), `threshold_pct`, `confirm_token`, `confirm_expires_in_secs`, `confirm_rejected` (why a token you sent was refused: `invalid`, `expired`, `not_for_this_request`, `already_used`), `run_confirm` (true: the request named a run, so confirming covers the rest of the run), `run_confirm_ended` (why the confirmation of the run no longer covers this call: `exhausted`, `expired`) |
 | `wallet_frozen` | 403 | The wallet is frozen (for example a deleted team) | |
 | `model_not_available` | 404 | The model has no price, so it is not sold | |
-| `billing_unavailable` | 503 | The credit service cannot be reached (requests with credit stop, requests with your own provider key do not) | |
+| `billing_unavailable` | 503 | The credit service cannot be reached or did not answer in time. Requests with credit stop and no provider is called. Requests with a provider key stored in the console, and all requests with a `grt_` key, stop too, at the latest after about 15 seconds, because the router asks billing about them. Only a request that sends its key in `x-graphrt-provider-key`, names a model and signs in with another kind of token goes on. Try again in a moment | |
 | `billing_error` | 502 | The credit service answered something the router cannot act on | |
 
 ## Who you are
@@ -65,7 +65,7 @@ prose after the word may change. Errors inside a stream have the same shape (`da
 | `invalid_pool`, `invalid_mode`, `unknown_provider`, `invalid_provider_key`, `invalid_endpoint` | 400 | A BYOK setting that is not valid (`invalid_provider_key` is also 401 from a call: the provider refused the stored key) |
 | `byok_not_configured` | 503 | This router or its billing has no stored keys |
 | `team_keys_not_available` | 503 | The billing behind this router does not know API keys of a team yet |
-| `provider_rejected` | 400 | The provider refused the request as invalid |
+| `provider_rejected` | 400 | The provider refused the request as invalid, for example a `temperature` other than 1 on Claude 4.7 and later. It is not sent to another provider, unless one had already failed |
 
 ## Claude Code (`/v1/messages`)
 

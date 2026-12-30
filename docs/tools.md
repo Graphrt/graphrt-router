@@ -31,6 +31,13 @@ pictures) are served: see [images.md](images.md).
 | tool results | `tool_result` blocks, **all answers of parallel calls in one user turn**, before the user's text | one `role: tool` message each | `functionResponse` parts in one user turn (the name is looked up from the call id; a result that is not a JSON object goes under `result`) |
 | call ids | made valid for Anthropic (`[a-zA-Z0-9_-]`), the same rule on the call and its result | as sent | Gemini has none: the router makes `gm_<uuid>` |
 
+Claude Opus 5.5 and 5.6, Sonnet 5.5 and 5.6, Fable 5.1 and 5.2 and Mythos 5.1 and 5.2 refuse a forced
+choice (`required` or a named function). The router sends it as asked, so the answer is
+`400 provider_rejected`, and a refusal by Claude is not passed on to the next model. This also happens
+with `graphrt-auto` on the `standard` and `pro` tiers, which start with Claude Sonnet 5.5 and Opus 5.5.
+Send `auto` and ask for the tool in the prompt, or name a model that takes a forced choice, such as
+`claude-haiku-5-5`.
+
 Gemini 3 wants the `thoughtSignature` of a call back in the next turn, and the OpenAI shape has no field for
 it. The router puts the signature in the call id after a dot (`gm_<uuid>.<signature>`) and takes it out again
 when the client sends the call back. A client must therefore return ids unchanged (graphrt-llm does).

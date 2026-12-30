@@ -4,7 +4,7 @@ info:
   version: 0.1.0
   description: >
     OpenAI compatible chat completions with owner headers and credit errors.
-    Text and tool calls (tools, tool_choice, parallel tool calls, streamed too). Images answer 400.
+    Text, tool calls (tools, tool_choice, parallel tool calls, streamed too) and images in user messages (docs/images.md).
 
 
     Two kinds of caller. A **service** (a Studio server) sends one of the static router tokens and
@@ -174,7 +174,7 @@ paths:
                 recording: { type: string, description: 'Text of a `graphrt run --record` file (JSON Lines)' }
                 model: { type: string, description: Price the recorded calls as if this model made them }
       responses:
-        '200': { description: 'basis, usd_idr, calls[] and total, each cost {low, expected, high} of {usd_micro, idr}' }
+        '200': { description: 'basis, idr_per_usd_micro (buffer included), calls[], total and notes[]. The cost of each call and the total are {low, expected, high} of {usd_micro, idr}' }
         '400': { $ref: '#/components/responses/Error' }
         '401': { $ref: '#/components/responses/Error' }
         '422': { description: model_not_priced, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
@@ -547,9 +547,10 @@ components:
         response_format:
           type: object
           description: >
-            Only read to know whether JSON is wanted (json_object or json_schema). It is not
-            passed to the provider; for a routed request a non JSON answer from a cheap tier is
-            redone one tier up.
+            json_object or json_schema. It is passed on in each provider's own form: OpenAI and
+            Azure get it as sent, Gemini gets responseMimeType and responseSchema, Claude is asked
+            in words (docs/tools.md, Structured output). For a routed request a non JSON answer
+            from a cheap tier is redone one tier up.
         tools:
           type: array
           maxItems: 128
@@ -567,7 +568,7 @@ components:
                   description: { type: string }
                   parameters: { type: object, description: JSON schema of the arguments (an object) }
         tool_choice:
-          description: 'auto, none, required, or {"type": "function", "function": {"name": ...}}. Needs tools.'
+          description: 'auto, none, required, or {"type": "function", "function": {"name": ...}}. Needs tools. Claude Opus and Sonnet 5.5 and 5.6, and Fable and Mythos 5.1 and 5.2, refuse required and a named function (400 provider_rejected).'
         parallel_tool_calls:
           type: boolean
           description: false asks for at most one call per answer
