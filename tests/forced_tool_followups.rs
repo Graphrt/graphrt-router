@@ -137,18 +137,55 @@ async fn an_empty_answer_is_not_redone_on_the_same_model_one_tier_up() {
 
 #[tokio::test]
 async fn after_a_fallback_inside_the_tier_the_model_that_answered_is_not_asked_again() {
-    // standard falls back from mock-a (down) to alt-b, and pro would start with alt-b too.
+    // The live order: standard and pro have the same backups, mock-a then alt-b. mock-a is down,
+    // alt-b answers with nothing. One tier up mock-a is tried again (a different model), but
+    // alt-b, which just answered, is not asked or charged a second time.
     let meter = TestMeter::new();
-    let r = rig(meter.clone(), &live_tiers(&["alt-b", "mock-a"])).await;
+    let r = rig(meter.clone(), &live_tiers(&["mock-a", "alt-b"])).await;
     r.mock.set_down(Some(MockFailure::Unavailable));
     r.alt.push(blank());
     let res = send(&r.router, post(&forced_auto(), &CODE)).await;
     assert_eq!(res.status, 200, "{}", res.body);
+    assert_eq!(res.headers["x-graphrt-tier"], "standard");
     assert!(res.headers.get("x-graphrt-escalated").is_none());
     assert_eq!(r.alt.calls(), 1, "one call to the model that answered");
-    assert_eq!(holds(&meter), vec!["mock-a"], "one hold");
-    meter.wait_for(2).await;
+    let events = meter.wait_for(4).await;
     assert_eq!(meter.commits.lock().unwrap().len(), 1, "one commit");
+    let releases = events
+        .iter()
+        .filter(|e| matches!(e, Event::Release))
+        .count();
+    assert_eq!(releases, 1, "the second hold is released: {events:?}");
+}
+
+#[tokio::test]
+async fn without_a_forced_tool_the_backup_that_answered_is_not_charged_twice_either() {
+    // Claude is down in both tiers and mock-a (Gemini) answers with nothing. The redo one tier up
+    // goes to Opus, then alt-b, never to mock-a again.
+    let meter = TestMeter::new();
+    let r = rig(meter.clone(), &live_tiers(&["mock-a", "alt-b"])).await;
+    *r.claude.answer.lock().unwrap() = Answer::Status(
+        503,
+        json!({"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}),
+        None,
+    );
+    r.mock.push(blank());
+    let body = auto_request(json!({"tools": tools(), "max_tokens": 200}));
+    let res = send(&r.router, post(&body, &CODE)).await;
+    assert_eq!(res.status, 200, "{}", res.body);
+    assert_eq!(r.mock.calls(), 1, "mock-a is asked once");
+    assert_eq!(r.alt.calls(), 1, "the redo goes to the next model");
+    meter.wait_for(4).await;
+    let commits = meter.commits.lock().unwrap().clone();
+    let served: Vec<String> = commits
+        .iter()
+        .map(|c| {
+            c.served_by
+                .as_ref()
+                .map_or(c.model.clone(), |s| s.model.clone())
+        })
+        .collect();
+    assert_eq!(served, vec!["mock-a", "alt-b"], "mock-a is charged once");
 }
 
 #[tokio::test]
