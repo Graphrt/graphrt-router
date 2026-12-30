@@ -8,6 +8,7 @@ use crate::config::Limits;
 use crate::error::ApiError;
 use crate::image;
 use crate::openai::{ChatMessage, ChatRequest, Content, Stop};
+use crate::provider::gemini::CALL_ID_PREFIX as GEMINI_CALL_ID_PREFIX;
 use crate::provider::{
     CacheHints, Image, NormMessage, NormalizedRequest, ResponseFormat, Role, ToolCall, ToolChoice,
     ToolDef, ToolResult,
@@ -204,7 +205,10 @@ fn message_calls(m: &ChatMessage) -> Result<Vec<ToolCall>, ApiError> {
             .function
             .as_ref()
             .ok_or_else(|| bad("a tool call needs a function"))?;
-        if c.id.is_empty() || c.id.len() > 256 || !valid_tool_name(&f.name) {
+        // The router's own Gemini ids carry a thought signature, which has no size limit
+        // (Google). The body limit bounds them.
+        let too_long = c.id.len() > 256 && !c.id.starts_with(GEMINI_CALL_ID_PREFIX);
+        if c.id.is_empty() || too_long || !valid_tool_name(&f.name) {
             return Err(bad("a tool call needs an id and a valid function name"));
         }
         if out.iter().any(|x: &ToolCall| x.id == c.id) {

@@ -140,7 +140,9 @@ impl AnthropicProvider {
 /// the router's own for Gemini) can hold more, so every other character becomes `_`. The same
 /// rule is applied to the call and to its result, so they still match.
 fn tool_id(id: &str) -> String {
-    id.chars()
+    // The router's own Gemini ids lose their thought signature first: Claude has no use for it.
+    super::gemini::without_signature(id)
+        .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' {
                 c

@@ -67,6 +67,9 @@ To Anthropic, `POST {ANTHROPIC_BASE_URL}/v1/messages` (with `?beta=true` when Cl
   all three, on Claude 4.5 and 4.6 `top_p` when `temperature` is sent too, and on every model with
   `anthropic-version` `2026-10-21` or later. Only then is the body written anew, and only those
   fields go: every other value keeps its bytes, the top level fields may come in another order.
+  With thinking on, Claude Opus 4.5, Haiku 4.5, Opus 4.6 and Sonnet 4.6 also refuse a temperature
+  other than 1, a top_p outside 0.95 to 1 and any top_k. The router does not remove those, so
+  Anthropic's 400 comes back.
 - `anthropic-version` (default `2023-06-01`) and every `anthropic-beta` value as sent;
 - `x-api-key` with the key chosen above, and `anthropic-workspace-id` for a key that has one.
 

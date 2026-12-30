@@ -7,8 +7,11 @@
 //!   platform.claude.com/docs/en/build-with-claude/thinking/reference/configuration. With
 //!   `anthropic-version: 2023-06-01`, Claude 4.7 and later (and Claude Mythos Preview) take only
 //!   `temperature` 1 or `top_p` 0.99 and no `top_k`. Claude Opus 4.5, Haiku 4.5, Opus 4.6 and
-//!   Sonnet 4.6 take any value, but never `temperature` and `top_p` together, "even at the
-//!   defaults". Anything else is a 400. With the newer API version `2026-10-21` no model takes
+//!   Sonnet 4.6 without thinking take any value, but never `temperature` and `top_p` together,
+//!   "even at the defaults". With thinking on they take only `temperature` 1, a `top_p` of 0.95
+//!   to 1 and no `top_k`. The rule here does not read the thinking field (chat completions never
+//!   turns thinking on for these models), so on `/v1/messages` such a request still gets
+//!   Anthropic's 400. Anything else is a 400. With the newer API version `2026-10-21` no model takes
 //!   any of the three.
 //! - Forced tool: "Define tools" on platform.claude.com/docs/en/agents-and-tools/tool-use/
 //!   define-tools. Claude Opus 5.5 and 5.6, Sonnet 5.5 and 5.6, Fable 5.1 and 5.2 and Mythos 5.1

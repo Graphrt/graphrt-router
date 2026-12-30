@@ -2856,6 +2856,10 @@ async fn execute(
                 // One step up, once, when a cheap answer fails the simple check.
                 if let Some(route) = &job.route
                     && let Some((target, esc_chain)) = &route.escalation
+                    // Never the model that just answered (after a fallback too): the tier above
+                    // can start with the same model once a forced tool leaves Claude out, and the
+                    // same call would only be paid twice.
+                    && target.model != served.model
                     && let Some(failure) = simple_check(&resp, route.wants_json)
                     && let Some(redone) = escalate(
                         &meter, &limits, &ctx, &job, &creds, &norm, target, esc_chain,

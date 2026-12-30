@@ -49,11 +49,17 @@ Haiku 5.5 among them. What the router does:
   here is not chosen for a forced choice either. When no model of any tier takes it the answer is
   `400 unsupported_tool_choice`. A conversation keeps the tier it would have had without the forced
   choice, so its next requests are routed as before.
+  A forced tool on `standard` and `pro` is served by a model that thinks, and its thinking counts
+  against the output limit, so give it at least several hundred output tokens.
 - `auto` and `none` work on every model and route as always.
 
 Gemini 3 wants the `thoughtSignature` of a call back in the next turn, and the OpenAI shape has no field for
 it. The router puts the signature in the call id after a dot (`gm_<uuid>.<signature>`) and takes it out again
 when the client sends the call back. A client must therefore return ids unchanged (graphrt-llm does).
+A signature has no size limit, so these ids are not held to the 256 characters of other ids, and
+any other provider gets the id without the signature, in the call and in its result alike. A call
+made by another model has no signature: the first call of such a message goes to Gemini 3 with the
+value Google documents for that, `skip_thought_signature_validator`.
 
 Answers: a finished answer with calls has `finish_reason: "tool_calls"` and `content: null` when there was no
 text. Streamed, the calls arrive as `delta.tool_calls` pieces with a dense `index` from 0 (Anthropic counts
