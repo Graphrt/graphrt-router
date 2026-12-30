@@ -1728,3 +1728,55 @@ async fn a_forced_tool_in_hosted_byok_follows_the_persons_tiers_not_the_routers(
     let seen = r.anthropic.seen.lock().unwrap().clone();
     assert_eq!(seen[0].1["model"], "claude-opus-4-8");
 }
+
+#[tokio::test]
+async fn an_empty_byok_answer_is_not_redone_on_the_same_model_one_tier_up() {
+    let r = rig().await;
+    let put = call(
+        &r,
+        "PUT",
+        "/v1/byok/keys/anthropic",
+        "alice",
+        &[],
+        Some(json!({"api_key": USER_KEY, "label": "main"})),
+    )
+    .await;
+    assert_eq!(put.status, 200, "{}", put.text);
+    // With a forced tool both tiers come down to Haiku 5.5.
+    let set = call(
+        &r,
+        "PUT",
+        "/v1/byok/settings",
+        "alice",
+        &[],
+        Some(json!({"mode": "byok", "pool": {
+            "standard": ["claude-sonnet-5-5", "claude-haiku-5-5"],
+            "pro": ["claude-opus-5-5", "claude-haiku-5-5"]
+        }})),
+    )
+    .await;
+    assert_eq!(set.status, 200, "{}", set.text);
+    *r.anthropic.answer.lock().unwrap() = Answer::Json(json!({
+        "id": "msg_01", "type": "message", "role": "assistant", "model": "claude-haiku-5-5",
+        "content": [{"type": "text", "text": ""}], "stop_reason": "max_tokens",
+        "usage": {"input_tokens": 25, "output_tokens": 9}
+    }));
+    let res = call(
+        &r,
+        "POST",
+        "/v1/chat/completions",
+        "alice",
+        &[("x-graphrt-task", "code")],
+        Some(forced("graphrt-auto")),
+    )
+    .await;
+    assert_eq!(res.status, 200, "{}", res.text);
+    assert_eq!(res.headers["x-graphrt-tier"], "standard");
+    assert!(res.headers.get("x-graphrt-escalated").is_none());
+    assert_eq!(r.anthropic.seen.lock().unwrap().len(), 1, "one call");
+    assert_eq!(
+        r.billing.wait_for_byok_usage(1).await.len(),
+        1,
+        "one record"
+    );
+}
