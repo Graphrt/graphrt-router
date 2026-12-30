@@ -2862,7 +2862,20 @@ async fn execute(
                     && target.model != served.model
                     && let Some(failure) = simple_check(&resp, route.wants_json)
                     && let Some(redone) = escalate(
-                        &meter, &limits, &ctx, &job, &creds, &norm, target, esc_chain,
+                        &meter,
+                        &limits,
+                        &ctx,
+                        &job,
+                        &creds,
+                        &norm,
+                        target,
+                        // Nor any backup of the tier above that is that model: the two tiers
+                        // can share their backups in the same order.
+                        &esc_chain
+                            .iter()
+                            .filter(|c| c.model != served.model)
+                            .cloned()
+                            .collect::<Vec<_>>(),
                     )
                     .await
                 {

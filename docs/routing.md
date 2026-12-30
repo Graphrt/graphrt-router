@@ -94,8 +94,9 @@ judges the answer.
   released. Nothing is spent unasked.
 - Jev, the hosted scorer, is never billed: see below.
 - Once. A bad second answer is delivered.
-- Not when the tier above would use the same model that just answered (with a forced tool both
-  `standard` and `pro` can start with the same model): the answer is delivered as it is.
+- Never on the model that just answered. When the tier above starts with that model (with a
+  forced tool both `standard` and `pro` can), the answer is delivered as it is. When that model is
+  one of its backups, the redo leaves it out, so it is never asked or charged twice.
 - Streams are never escalated: tokens are already with the client. The answer then carries
   `x-graphrt-escalated: true` if it was redone.
 - `escalation.enabled: false` turns it off.
