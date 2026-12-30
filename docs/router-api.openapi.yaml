@@ -541,8 +541,12 @@ components:
                 description: The id of the call a role tool message answers. It must be a call made earlier in the conversation.
         max_tokens: { type: integer }
         max_completion_tokens: { type: integer }
-        temperature: { type: number }
-        top_p: { type: number }
+        temperature:
+          type: number
+          description: Not sent to Claude 4.7 and later (Fable, Mythos and newer Claude models too), which take only their default. Claude 4.5 and 4.6 get it without top_p when both are sent.
+        top_p:
+          type: number
+          description: Not sent to Claude 4.7 and later (Fable, Mythos and newer Claude models too), which take only their default.
         stop: {}
         response_format:
           type: object
@@ -568,7 +572,7 @@ components:
                   description: { type: string }
                   parameters: { type: object, description: JSON schema of the arguments (an object) }
         tool_choice:
-          description: 'auto, none, required, or {"type": "function", "function": {"name": ...}}. Needs tools. Claude Opus and Sonnet 5.5 and 5.6, and Fable and Mythos 5.1 and 5.2, refuse required and a named function (400 provider_rejected).'
+          description: 'auto, none, required, or {"type": "function", "function": {"name": ...}}. Needs tools. Claude Opus and Sonnet 5.5 and 5.6, and Fable and Mythos 5.1 and 5.2, refuse required and a named function. Named directly, such a model gets 400 unsupported_tool_choice and is not called. graphrt-auto picks a model that takes it (docs/tools.md).'
         parallel_tool_calls:
           type: boolean
           description: false asks for at most one call per answer

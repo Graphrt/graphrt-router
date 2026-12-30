@@ -471,7 +471,7 @@ pub trait Provider: Send + Sync {
         ImageSupport::None
     }
     /// Whether `model` takes a forced tool choice (`required` or a named function). Only some
-    /// Claude models refuse it; the adapters that need to adapt it do so themselves.
+    /// Claude models refuse it. The adapters that need to adapt it do so themselves.
     fn forced_tool(&self, _model: &str) -> ForcedTool {
         ForcedTool::Takes
     }

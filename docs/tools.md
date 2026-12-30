@@ -31,12 +31,25 @@ pictures) are served: see [images.md](images.md).
 | tool results | `tool_result` blocks, **all answers of parallel calls in one user turn**, before the user's text | one `role: tool` message each | `functionResponse` parts in one user turn (the name is looked up from the call id; a result that is not a JSON object goes under `result`) |
 | call ids | made valid for Anthropic (`[a-zA-Z0-9_-]`), the same rule on the call and its result | as sent | Gemini has none: the router makes `gm_<uuid>` |
 
+### A forced choice on Claude
+
 Claude Opus 5.5 and 5.6, Sonnet 5.5 and 5.6, Fable 5.1 and 5.2 and Mythos 5.1 and 5.2 refuse a forced
-choice (`required` or a named function). The router sends it as asked, so the answer is
-`400 provider_rejected`, and a refusal by Claude is not passed on to the next model. This also happens
-with `graphrt-auto` on the `standard` and `pro` tiers, which start with Claude Sonnet 5.5 and Opus 5.5.
-Send `auto` and ask for the tool in the prompt, or name a model that takes a forced choice, such as
-`claude-haiku-5-5`.
+choice (`required` or a named function), Anthropic answers 400 to it. Other Claude models take it,
+Haiku 5.5 among them. What the router does:
+
+- **A named model that refuses it**: the answer is `400 unsupported_tool_choice` before any hold or
+  call, with what to do instead. The model is never swapped for another. Send `auto` and ask for the
+  tool in the prompt, or name a model that takes a forced choice, such as `claude-haiku-5-5`.
+- **`graphrt-auto`**: the models that refuse it are left out of the chain, so the tier is served by its
+  next model that takes it. A tier with none is skipped for the nearest tier that has one, up first, as
+  for pictures. The backups after a fallback are chosen the same way. The hold, the price and the
+  usage record are those of the model that is chosen, and `x-graphrt-tier` names the tier that served.
+  With the built in tiers, `standard` is served by Gemini 3.1 Pro instead of Claude Sonnet 5.5, and
+  `pro`, which has Claude Opus 5.5 only, is served by `standard`. A Claude newer than the ones listed
+  here is not chosen for a forced choice either. When no model of any tier takes it the answer is
+  `400 unsupported_tool_choice`. A conversation keeps the tier it would have had without the forced
+  choice, so its next requests are routed as before.
+- `auto` and `none` work on every model and route as always.
 
 Gemini 3 wants the `thoughtSignature` of a call back in the next turn, and the OpenAI shape has no field for
 it. The router puts the signature in the call id after a dot (`gm_<uuid>.<signature>`) and takes it out again

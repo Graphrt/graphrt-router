@@ -54,7 +54,8 @@ answers if the deployment cannot see (that 400 is passed on as `provider_rejecte
 Inside a tier the first model that can is used (and priced as the tier's model), a tier with none is
 skipped for the nearest one that has one (up first), and with none anywhere the answer is 400
 `model_no_vision`. The routing config may set `"vision": true|false` on a model to override the name
-rule (`routing.md`). A request without pictures routes exactly as before.
+rule (`routing.md`). A request without pictures routes exactly as before. A forced tool choice is
+handled the same way, see [tools.md](tools.md).
 
 `GET /v1/models` marks every model with `"vision": true|false` and `"input_modalities": ["text", "image"]`
 (or `["text"]`). `graphrt-auto` is `true`.

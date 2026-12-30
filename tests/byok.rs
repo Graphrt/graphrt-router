@@ -1630,7 +1630,7 @@ async fn a_forced_tool_skips_the_persons_claude_that_refuses_it_for_the_nearest_
 {
     let r = rig().await;
     alice_byok(&r).await;
-    // standard is Sonnet 5.5 only, which refuses a forced tool; pro is not listed, so lite's
+    // standard is Sonnet 5.5 only, which refuses a forced tool. pro is not listed, so lite's
     // Haiku 5.5 serves.
     let res = call(
         &r,

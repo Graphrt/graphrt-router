@@ -7,7 +7,7 @@ counts a token twice.
 
 | Provider | Key | Models | Notes |
 |---|---|---|---|
-| `anthropic` | `ANTHROPIC_API_KEY` | `claude-*` | `output_tokens` includes thinking. Where Anthropic says how much of it was thinking (`output_tokens_details.thinking_tokens`, in the last usage of a stream) that part is split out as reasoning, see [Claude thinking tokens](#claude-thinking-tokens). `temperature` and `top_p` are sent as they came. Claude 4.7 and later accept only `temperature` 1 or `top_p` 0.99, not both together, and answer 400 to anything else. That 400 goes back to the caller unless a provider has already failed |
+| `anthropic` | `ANTHROPIC_API_KEY` | `claude-*` | `output_tokens` includes thinking. Where Anthropic says how much of it was thinking (`output_tokens_details.thinking_tokens`, in the last usage of a stream) that part is split out as reasoning, see [Claude thinking tokens](#claude-thinking-tokens). `temperature` and `top_p` are not sent to Claude 4.7 and later, Fable, Mythos or a Claude the router does not know yet: they accept only `temperature` 1 or `top_p` 0.99 and answer 400 to anything else. Claude 4.5 and 4.6 refuse the two together, so they get `temperature` alone. Older models get both as they came. A forced tool choice is never sent to a model that refuses it, see [tools.md](tools.md) |
 | `openai` | `OPENAI_API_KEY` (`OPENAI_BASE_URL`) | `gpt-*`, `chatgpt-*`, `o1*`, `o3*`, `o4*` | `prompt_tokens` includes cached tokens and `completion_tokens` includes reasoning, so both are split out. `temperature`, `top_p` and `stop` are not sent to reasoning models (`o*`, `gpt-5*`): they answer 400 to them |
 | `azure` | `AZURE_OPENAI_API_KEY` (`AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_API_VERSION`) | `azure/<deployment>` | Azure OpenAI, same Chat Completions shape as `openai`. The part after `azure/` is the name of the deployment in the resource, so the model list of the routing config has to match the deployments you made. Tokens and prices are those of the deployed model |
 | `gemini` | `VERTEX_PROJECT` (Vertex AI, see [vertex.md](vertex.md)), else `GEMINI_API_KEY` (`GEMINI_BASE_URL`) | `gemini-*` | The router's own calls go to Vertex AI when `VERTEX_PROJECT` is set, signed in as a service account, and to the Gemini API with `GEMINI_API_KEY` otherwise. A caller's own key always goes to the Gemini API, in a header, not the URL. Thinking tokens are reported apart from the answer, and are billed as `reasoning`. A Gemini API key has to be from a **paid** project: on the free tier Google reads and learns from prompts |
@@ -228,7 +228,7 @@ request line has `reasoning_effort` as the caller sent it, next to `first_token_
 ## What the user pays
 
 **The user pays the cheaper of two models: the tier's own and the one that answered.** The hold
-is made for the first model of the tier. The commit names that model as `primary`, with the token
+is made for the first model of the tier (the first one that takes the request, when it has pictures or forces a tool). The commit names that model as `primary`, with the token
 counts of whoever answered, and adds `served_by` (the provider and model that really answered).
 Billing prices both with the real tokens and charges the lower amount (a tie keeps the tier's
 model). So a fallback never raises the price, a cheaper backup lowers it, and the hold is an upper
