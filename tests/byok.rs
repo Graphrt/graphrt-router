@@ -86,6 +86,7 @@ struct Rig {
     router: Router,
     billing: FakeBilling,
     anthropic: Fake,
+    gemini: common::http_fake::HttpFake,
 }
 
 fn routing() -> Value {
@@ -156,7 +157,16 @@ async fn rig_with(routing: &Value) -> Rig {
     billing.set_balance("user", "acct_bob", 1_000_000_000_000);
     let (url, anthropic) = start_fake(Answer::Json(reply())).await;
     let provider = AnthropicProvider::new(url, Some(ROUTER_KEY.to_owned())).unwrap();
-    let registry = Registry::new().with(Arc::new(provider));
+    let (gemini_url, gemini) = common::http_fake::start(common::http_fake::Answer::Json(json!({
+        "responseId": "r", "modelVersion": "gemini-x",
+        "candidates": [{"content": {"role": "model", "parts": [
+            {"functionCall": {"name": "lookup", "args": {}}, "thoughtSignature": "SIG=="}]},
+            "finishReason": "STOP"}],
+        "usageMetadata": {"promptTokenCount": 10, "candidatesTokenCount": 2}})))
+    .await;
+    let registry = Registry::new().with(Arc::new(provider)).with(Arc::new(
+        graphrt_router::provider::gemini::GeminiProvider::new(gemini_url, None).unwrap(),
+    ));
     let mut settings = BillingSettings::new(&billing.url, SERVICE_TOKEN);
     settings.retry_delay = std::time::Duration::from_millis(5);
     let meter = Arc::new(BillingMeter::new(settings).unwrap());
@@ -177,6 +187,7 @@ async fn rig_with(routing: &Value) -> Rig {
         router: app(state.with_routing(Arc::new(planner))),
         billing,
         anthropic,
+        gemini,
     }
 }
 
@@ -1779,4 +1790,73 @@ async fn an_empty_byok_answer_is_not_redone_on_the_same_model_one_tier_up() {
         1,
         "one record"
     );
+}
+
+#[tokio::test]
+async fn a_forced_tool_with_json_output_goes_to_the_persons_gemini_without_the_json_settings() {
+    let p = |provider: &str, i: u64, o: u64| json!({"provider": provider, "input_usd_micro_per_mtok": i, "output_usd_micro_per_mtok": o});
+    let cfg = json!({
+        "version": 1,
+        "models": {
+            "claude-haiku-5-5": p("anthropic", 100_000, 500_000),
+            "claude-sonnet-5-5": p("anthropic", 2_000_000, 10_000_000),
+            "gemini-3.1-pro-preview": p("gemini", 2_000_000, 12_000_000),
+            "claude-opus-5-5": p("anthropic", 4_000_000, 20_000_000),
+        },
+        "tiers": {
+            "lite": {"models": ["claude-haiku-5-5"]},
+            "standard": {"models": ["claude-sonnet-5-5", "gemini-3.1-pro-preview"]},
+            "pro": {"models": ["claude-opus-5-5"]},
+        },
+        "rules": {"hints": {"extract": "lite", "code": "standard", "analyze": "pro"}},
+    });
+    let r = rig_with(&cfg).await;
+    let put = call(
+        &r,
+        "PUT",
+        "/v1/byok/keys/gemini",
+        "alice",
+        &[],
+        Some(json!({"api_key": "AIza-PERSONS-OWN-GOOGLE-KEY", "label": "main"})),
+    )
+    .await;
+    assert_eq!(put.status, 200, "{}", put.text);
+    let set = call(
+        &r,
+        "PUT",
+        "/v1/byok/settings",
+        "alice",
+        &[],
+        Some(json!({"mode": "byok", "pool": {"standard": ["gemini-3.1-pro-preview"]}})),
+    )
+    .await;
+    assert_eq!(set.status, 200, "{}", set.text);
+    for format in [
+        json!({"type": "json_object"}),
+        json!({"type": "json_schema", "json_schema": {"name": "r", "schema": {"type": "object"}}}),
+    ] {
+        let mut body = forced("graphrt-auto");
+        body["response_format"] = format.clone();
+        let res = call(
+            &r,
+            "POST",
+            "/v1/chat/completions",
+            "alice",
+            &[("x-graphrt-task", "code")],
+            Some(body),
+        )
+        .await;
+        assert_eq!(res.status, 200, "{format}: {}", res.text);
+        let (_, headers, sent) = r.gemini.last();
+        assert_eq!(headers["x-goog-api-key"], "AIza-PERSONS-OWN-GOOGLE-KEY");
+        assert_eq!(sent["toolConfig"]["functionCallingConfig"]["mode"], "ANY");
+        assert!(
+            sent["generationConfig"].get("responseMimeType").is_none(),
+            "{sent}"
+        );
+        assert!(
+            sent["generationConfig"].get("responseSchema").is_none(),
+            "{sent}"
+        );
+    }
 }

@@ -91,3 +91,5 @@ Nothing in the request or in the calls is logged.
 ## Structured output
 
 `response_format` of `json_object` or `json_schema` is passed to the provider: OpenAI and Azure get it as sent, Gemini gets `responseMimeType` and `responseSchema` (keys it refuses are dropped), and Claude, which has no switch for it, is asked in words by a last system block. The answer is not validated against the schema by the router; with `graphrt-auto` a reply that is not JSON at all still moves up a tier.
+
+A forced tool (`tool_choice` `required` or a named function) together with `response_format`: Google refuses JSON output with a forced function call, so Gemini gets the forced tool without `responseMimeType` and `responseSchema`. The answer is the tool call, as with every other provider. An answer that is a tool call is a whole answer: it is not checked for JSON and never redone one tier up. With `auto` or `none` Gemini gets both settings as before, and the other providers get `response_format` as always.

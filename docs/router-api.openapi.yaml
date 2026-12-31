@@ -554,9 +554,10 @@ components:
           type: object
           description: >
             json_object or json_schema. It is passed on in each provider's own form: OpenAI and
-            Azure get it as sent, Gemini gets responseMimeType and responseSchema, Claude is asked
-            in words (docs/tools.md, Structured output). For a routed request a non JSON answer
-            from a cheap tier is redone one tier up.
+            Azure get it as sent, Gemini gets responseMimeType and responseSchema (not with a forced
+            tool, which Google refuses together with JSON output: the answer is then the tool call),
+            Claude is asked in words (docs/tools.md, Structured output). For a routed request a non
+            JSON answer from a cheap tier is redone one tier up. An answer that is a tool call is not.
         tools:
           type: array
           maxItems: 128
