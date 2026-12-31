@@ -63,8 +63,9 @@ Phase 7: OpenAI and Gemini behind the same `Provider` trait, a circuit breaker p
 fallback between providers for a routed request (price locked per tier). See
 [`docs/fallback.md`](docs/fallback.md).
 
-Claude Code: `POST /v1/messages`, the Anthropic Messages API passed on to Claude as it is, with the
-caller's own Anthropic key (BYOK) and, for listed wallets only, credit. See
+Claude Code: `POST /v1/messages`, the Anthropic Messages API passed on to Claude, without `temperature`,
+`top_p` and `top_k` where the model refuses them, with the caller's own Anthropic key (BYOK) and, for
+listed wallets only, credit. See
 [`docs/claude-code.md`](docs/claude-code.md).
 
 Tool calls (phase 8b): `tools`, `tool_choice`, `parallel_tool_calls`, assistant `tool_calls`, `role: tool`
@@ -189,7 +190,7 @@ Errors use the OpenAI envelope `{"error": {"message", "type", "code", ...}}`.
 
 | Status | `code` | When |
 |---|---|---|
-| 401 | `invalid_token` | Missing or wrong router token |
+| 401 | `invalid_token`, `invalid_api_key` | Missing or wrong router token, or a Graphrt API key that does not exist or was revoked |
 | 400 | `owner_required`, `actor_required`, `ambiguous_owner`, `invalid_body`, `invalid_messages`, `unsupported_feature`, `max_tokens_too_large`, `routing_needs_credit`, ... | Bad request. `routing_needs_credit`: `graphrt-auto` with `x-graphrt-provider-key` |
 | 402 | `insufficient_credit` | Not enough credit. Has `resumable: true` (top up, then send the same step again), `requested_micro`, `available_micro` |
 | 402 | `trial_hold_limit_exceeded` | Too big for the free credit. `resumable: false`, `limit_micro` |
@@ -198,7 +199,7 @@ Errors use the OpenAI envelope `{"error": {"message", "type", "code", ...}}`.
 | 429 | `provider_rate_limited` | With `Retry-After` |
 | 502 | `provider_unavailable`, `provider_auth_failed`, `provider_protocol_error`, `billing_error` | Upstream trouble |
 | 503 | `provider_unavailable` | The provider failed repeatedly and is paused for a moment. Has `Retry-After`. A routed request only gets this when every provider of its tier is paused |
-| 503 | `billing_unavailable` | The meter cannot be reached. Requests with credit stop (fail closed). A request with its own key is not affected |
+| 503 | `billing_unavailable` | The meter cannot be reached. Requests with credit stop (fail closed). Requests with a provider key stored in the console, and all requests with a `grt_` key, stop too, at the latest after about 15 seconds. Only a request that sends its key in `x-graphrt-provider-key`, names a model and signs in with another kind of token goes on, see [docs/errors.md](docs/errors.md) |
 
 ### Expensive requests
 
@@ -394,7 +395,7 @@ most 20) and `owners_left_out`. No address is counted or written.
 - `src/routing/`: tiers, the rule scorer, `JevScorer`, the planner, the config store, the answer check.
 - `config/routing.default.json`: the routing configuration that ships with the router.
 - `src/app.rs`: routes, token check, the request flow.
-- `src/messages.rs`: `POST /v1/messages` for Claude Code (Anthropic format, passed on as it is).
+- `src/messages.rs`: `POST /v1/messages` for Claude Code (Anthropic format, passed on without the sampling fields the model refuses).
 - `docs/`: API contracts (OpenAPI) for the router and for a billing service.
 
 ## Develop
