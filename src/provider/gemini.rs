@@ -659,7 +659,16 @@ fn request_body(req: &NormalizedRequest) -> Result<Value, ProviderError> {
         if let Some(level) = thinking_level(req) {
             obj.insert("thinkingConfig".into(), json!({ "thinkingLevel": level }));
         }
-        match &req.response_format {
+        // Google refuses `functionCallingConfig.mode` `ANY` unless `responseMimeType` is
+        // `text/plain` (Vertex, 31 December 2026: "Forced function calling (mode = ANY) is not
+        // supported when 'response_mime_type' is not set to 'text/plain'"). A forced tool is
+        // answered with a tool call, not text, so the JSON output settings are left out then.
+        let json_output = if req.forces_tool() {
+            None
+        } else {
+            req.response_format.as_ref()
+        };
+        match json_output {
             None => {}
             Some(ResponseFormat::JsonObject) => {
                 obj.insert("responseMimeType".into(), json!("application/json"));
