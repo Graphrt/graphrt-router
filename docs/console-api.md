@@ -102,8 +102,9 @@ Graphrt charges only the **route fee** (the routing, the Jev scoring, the fallba
   in no hosted tier; the person chooses the tier they serve), and a newer name of one of these vendors is
   accepted before the catalog lists it ([china-models.md](china-models.md)).
 - **Which model answers.** `graphrt-auto`: the scorer picks the tier as usual, then the first model of the
-  person's list for that tier that has a key; a model that fails passes the request to the next one of the
-  list. A tier with no usable model uses the nearest tier above, then below (`x-graphrt-tier` says which).
+  person's list for that tier that has a key and, when the request forces a tool, takes that
+  (`400 unsupported_tool_choice` when no model of the whole list does). A model that fails passes the
+  request to the next one of the list. A tier with no usable model uses the nearest tier above, then below (`x-graphrt-tier` says which).
   One escalation goes to the list of the tier above when the cheap answer fails the simple check. A named
   model must be in the pool (`404 model_not_in_pool`) and has no fallback.
 - **Azure.** `endpoint` is only `https://<name>.openai.azure.com` or `https://<name>.cognitiveservices.azure.com`,

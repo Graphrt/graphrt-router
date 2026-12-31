@@ -32,6 +32,7 @@ prose after the word may change. Errors inside a stream have the same shape (`da
 | Code word | Status | Meaning |
 |---|---|---|
 | `invalid_token` | 401 | Missing, wrong, expired or too long lived token |
+| `invalid_api_key` | 401 | The Graphrt API key (`grt_...`) does not exist or was revoked. Make a new one in the console |
 | `identity_unavailable` | 503 | The sign in service could not confirm the account token. Try again |
 | `owner_mismatch` | 403 | An account asked to spend another account's credit |
 | `viewer_cannot_call_models` | 403 | A viewer of a team cannot use its credit |
@@ -67,6 +68,8 @@ prose after the word may change. Errors inside a stream have the same shape (`da
 | `team_keys_not_available` | 503 | The billing behind this router does not know API keys of a team yet |
 | `provider_rejected` | 400 | The provider refused the request as invalid. It is not sent to another provider, unless one had already failed |
 | `unsupported_tool_choice` | 400 | The request forces a tool (`tool_choice` `required` or a named function) and names a model that refuses that, such as Claude Sonnet 5.5. The model is not called and not swapped. Send `tool_choice` `auto` and ask for the tool in the prompt, or name a model that takes it. With `graphrt-auto` it means no model of any tier takes it (see `tools.md`) |
+| `invalid_label`, `invalid_query`, `invalid_device_id`, `invalid_workspace`, `invalid_estimate_request`, `invalid_savings_request` | 400 | A value of a console, estimate or savings call is not valid. The message says which |
+| `request_refused` | as billing answered | Billing refused a console call. `reason` has billing's own word |
 
 ## Claude Code (`/v1/messages`)
 
@@ -114,6 +117,7 @@ word of the top up endpoints only; the model calls keep their more specific word
 | `provider_unavailable` | 502, 503 | The provider failed (503 with `Retry-After` when it is paused after repeated failures) |
 | `provider_auth_failed`, `provider_not_configured`, `provider_protocol_error` | 502, 503 | The router could not use the provider |
 | `stream_timeout`, `stream_truncated` | 504, 502 | A stream ran too long or ended early (sent as an error event) |
+| `pricing_unavailable` | 503 | This router has no routing configuration, so it has no prices to estimate with |
 | `internal_error` | 500 | A bug on our side |
 
 ## When a stream breaks halfway: what you pay

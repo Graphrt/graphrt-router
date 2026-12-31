@@ -1,7 +1,8 @@
 # Routing
 
-A request with `"model": "graphrt-auto"` is routed. A request that names any other model is
-sent to that model as it is: nothing is chosen for it. A request with its own provider key
+A request with `"model": "graphrt-auto"` is routed. A request that names any other model
+goes to that model: nothing is chosen for it. Sampling fields the model refuses are left out
+([fallback.md](fallback.md)), and a forced tool it refuses is a 400 ([tools.md](tools.md)). A request with its own provider key
 (`x-graphrt-provider-key`) cannot use `graphrt-auto`, because there is no way to know whose key
 it would be (400 `routing_needs_credit`).
 
@@ -42,7 +43,7 @@ the tier of a conversation:
   same tier for the same hint.
 
 A client that knows its kind of work sends `x-graphrt-pin-tier: lite|standard|pro`. The scorer is
-not asked, the cost ceiling and the pictures check still apply, and the pin is not remembered.
+not asked, the cost ceiling, the pictures check and the forced tool check still apply, and the pin is not remembered.
 This is the surest way to a stable tier (and price): a builder that writes documents can pin
 `standard` for all its calls.
 
@@ -63,7 +64,7 @@ Every routed answer has headers, and the JSON body (or the usage chunk of a stre
 | `x-graphrt-tier` | `tier` | the tier the request was stamped with |
 | `x-graphrt-served-model` / `-provider` | `served_model`, `served_provider` | who really answered |
 | `x-graphrt-priced-model` | `priced_model` | the model the charge is priced as. After a fallback this is the cheaper of the tier's model and the one that answered (billing decides, with the real tokens). **A stream** sends its headers before the answer is charged, so the header names the tier's model (the ceiling, what the hold is for); the usage chunk at the end (`stream_options.include_usage`) has the final `priced_model` |
-| (none) | `tier_model` | the model the request is stamped with (first model of the tier) and the hold is for. Only in the body or the last chunk |
+| (none) | `tier_model` | the model the request is stamped with (first model of the tier that takes the request) and the hold is for. Only in the body or the last chunk |
 | `x-graphrt-fallback: true` | `fallback` | a backup answered |
 | `x-graphrt-fallback-reason` | `fallback_reason` | `model:reason[/detail]`, comma separated, e.g. `claude-sonnet-5-5:unavailable/timeout` |
 | `x-graphrt-escalated: true` | `escalated` | redone one tier up |
@@ -158,7 +159,7 @@ is checked every `ROUTER_ROUTING_RELOAD_SECS` (30; 0 = never) and picked up with
   them ([images.md](images.md)). A request that forces a tool routes only to models that take that
   ([tools.md](tools.md)), which no setting changes.
 - `tiers.*.models` are in order of preference; the first one is the tier's model and prices the
-  tier. Later ones are backups for when its provider is down ([fallback.md](fallback.md)). Keep
+  tier (for a request with pictures or a forced tool, the first one that takes it). Later ones are backups for when its provider is down ([fallback.md](fallback.md)). Keep
   them at about the same price: the user pays the tier's price, or the backup's when that is lower.
 - Everything is checked when it is loaded, and all problems are reported together: unknown
   fields; a model in a tier that has no price; a model whose provider is not the one named, or is
@@ -178,6 +179,6 @@ an estimate; the final charge follows billing.
 
 ## Not here yet
 
-Shadow mode for Jev (log what it would pick, let the rules decide), a cache of Jev decisions across different keys, a
+Shadow mode for Jev (log what it would pick, let the rules decide), a cache of Jev decisions across different keys,
 and a tier ceiling per wallet kind (a trial wallet cannot know it is one: the billing service
 enforces the trial limit on the hold).

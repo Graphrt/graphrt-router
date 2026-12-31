@@ -254,10 +254,12 @@ paths:
         '422': { $ref: '#/components/responses/Error' }
   /v1/messages:
     post:
-      summary: Anthropic Messages API for Claude Code, passed on to Claude as it is (docs/claude-code.md)
+      summary: Anthropic Messages API for Claude Code, passed on to Claude (docs/claude-code.md)
       description: >
-        The body, anthropic-version and anthropic-beta go to Anthropic unchanged, and Anthropic's
-        answer (event stream or JSON, errors included) comes back as it was. Paid with the caller's
+        The body, anthropic-version and anthropic-beta go to Anthropic as sent, except that temperature,
+        top_p and top_k are left out where the model refuses them, and on credit the changes in
+        docs/claude-code.md are made. Anthropic's answer (event stream or JSON, errors included) comes
+        back as it was. Paid with the caller's
         own Anthropic key (x-graphrt-provider-key, or hosted BYOK), or with credit only for the
         wallets in ROUTER_MESSAGES_CREDIT_ALLOW. The router's own errors are in Anthropic's shape
         {type: error, error: {type, code, message}, request_id}; a billing_error carries
@@ -285,7 +287,7 @@ paths:
             application/json: { schema: { type: object } }
             text/event-stream: { schema: { type: string } }
         '400': { description: 'invalid_body, byok_key_missing, unsupported_parameter, unsupported_tool, or Anthropic''s own 400' }
-        '401': { description: 'invalid_token, anthropic_credential_refused, or Anthropic refusing your own key' }
+        '401': { description: 'invalid_token, invalid_api_key, anthropic_credential_refused, or Anthropic refusing your own key' }
         '402': { description: 'insufficient_credit, trial_hold_limit_exceeded (billing_error, x-should-retry false)' }
         '403': { description: messages_credit_not_enabled }
         '404': { description: 'model_not_found (not a Claude model), model_not_available' }
@@ -341,7 +343,7 @@ paths:
               schema: { type: string }
         '400': { $ref: '#/components/responses/Error' }
         '401':
-          description: Missing, bad, expired or too long lived token (invalid_token)
+          description: Missing, bad, expired or too long lived token (invalid_token), or an API key that does not exist or was revoked (invalid_api_key)
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Error' }
