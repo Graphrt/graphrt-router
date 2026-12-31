@@ -914,3 +914,78 @@ async fn a_used_up_key_limit_stops_byok_too_before_anthropic_is_called() {
     assert_anthropic_error(&reply, 429, "billing_error", "key_limit_exceeded");
     assert!(r.anthropic.seen().is_empty());
 }
+
+// --- sampling fields the model refuses -----------------------------------------------------
+
+#[tokio::test]
+async fn sampling_fields_a_claude_refuses_are_left_out_and_the_rest_goes_on_as_it_came() {
+    let r = rig(&[]).await;
+    let own = [("x-graphrt-provider-key", "sk-ant-api03-CAROLS-KEY")];
+    // Claude 4.7 and later: temperature, top_p and top_k are all left out.
+    let raw = raw_request(
+        "claude-opus-5-5",
+        false,
+        r#", "temperature": 0.3, "top_p": 0.9, "top_k": 40"#,
+    );
+    let reply = messages(&r, "carol", &own, &raw).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let sent: Value = serde_json::from_slice(&r.anthropic.seen()[0].body).unwrap();
+    for field in ["temperature", "top_p", "top_k"] {
+        assert!(sent.get(field).is_none(), "{field} left out: {sent}");
+    }
+    let came: Value = serde_json::from_str(&raw).unwrap();
+    let mut rest = came.clone();
+    for field in ["temperature", "top_p", "top_k"] {
+        rest.as_object_mut().unwrap().remove(field);
+    }
+    assert_eq!(sent, rest, "everything else goes on unchanged");
+    // Each value keeps its bytes: the key order and spacing inside the system blocks and the
+    // unknown field are as they came.
+    let body = String::from_utf8(r.anthropic.seen()[0].body.to_vec()).unwrap();
+    assert!(body.contains(r#"{"b":1,"a":2}"#), "{body}");
+    assert!(
+        body.contains(r#"{"type":"text","text":"You are Claude Code","cache_control":{"type":"ephemeral","ttl":"1h"}}"#),
+        "{body}"
+    );
+
+    // A model that takes them gets the body byte for byte.
+    let raw = raw_request(
+        "claude-sonnet-4-5",
+        true,
+        r#", "temperature": 0.3, "top_k": 40"#,
+    );
+    let reply = messages(&r, "carol", &own, &raw).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    assert_eq!(r.anthropic.seen()[1].body, Bytes::from(raw));
+
+    // Claude 4.5 and 4.6 take one of temperature and top_p: top_p goes, top_k stays.
+    let raw = raw_request(
+        "claude-sonnet-4-5",
+        false,
+        r#", "temperature": 0.3, "top_p": 0.9, "top_k": 40"#,
+    );
+    let reply = messages(&r, "carol", &own, &raw).await;
+    assert_eq!(reply.status, 200, "{}", reply.body);
+    let sent: Value = serde_json::from_slice(&r.anthropic.seen()[2].body).unwrap();
+    assert_eq!(sent["temperature"], json!(0.3));
+    assert!(sent.get("top_p").is_none(), "{sent}");
+    assert_eq!(sent["top_k"], json!(40));
+}
+
+#[tokio::test]
+async fn sampling_fields_are_left_out_on_credit_and_hosted_byok_too() {
+    let r = rig(&[]).await;
+    // Hosted BYOK (alice) and credit (bob, allowed).
+    for (who, n) in [("alice", 0), ("bob", 1)] {
+        let raw = raw_request(
+            "claude-sonnet-5-5",
+            false,
+            r#", "temperature": 0, "top_p": 1"#,
+        );
+        let reply = messages(&r, who, &[], &raw).await;
+        assert_eq!(reply.status, 200, "{who}: {}", reply.body);
+        let sent: Value = serde_json::from_slice(&r.anthropic.seen()[n].body).unwrap();
+        assert!(sent.get("temperature").is_none(), "{who}: {sent}");
+        assert!(sent.get("top_p").is_none(), "{who}: {sent}");
+    }
+}

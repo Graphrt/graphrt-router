@@ -174,13 +174,27 @@ impl GeminiProvider {
 /// Gemini gives its calls no id. The router makes one (`gm_<uuid>`), and when Gemini sent a
 /// `thoughtSignature` with the call, the signature rides in the id after a dot: Gemini 3
 /// wants it back with the call in the next turn, and the OpenAI shape has no field for it.
-const CALL_ID_PREFIX: &str = "gm_";
+pub(crate) const CALL_ID_PREFIX: &str = "gm_";
 
 fn call_id(signature: Option<&str>) -> String {
     let base = format!("{CALL_ID_PREFIX}{}", uuid::Uuid::new_v4().simple());
     match signature.filter(|s| !s.is_empty()) {
         Some(sig) => format!("{base}.{sig}"),
         None => base,
+    }
+}
+
+/// A call id made by `call_id` without the signature: `gm_<uuid>`, still unique. For every
+/// provider but Gemini, which has no use for the signature and may refuse a long id. Applied to
+/// a call and to its result alike, so they still match. Any other id is returned as it is.
+#[must_use]
+pub fn without_signature(id: &str) -> &str {
+    match id
+        .strip_prefix(CALL_ID_PREFIX)
+        .and_then(|rest| rest.split_once('.'))
+    {
+        Some((uuid, _)) => &id[..CALL_ID_PREFIX.len() + uuid.len()],
+        None => id,
     }
 }
 
@@ -531,7 +545,23 @@ fn response_object(content: &str) -> Value {
     }
 }
 
-fn content_json(m: &NormMessage) -> Value {
+/// The value Google documents for a `functionCall` the API did not make (a history from another
+/// model): docs.cloud.google.com/vertex-ai/generative-ai/docs/thought-signatures, read on
+/// 30 December 2026. Google calls it a last resort that lowers quality, so it is only sent where
+/// a signature is required and none is there.
+const SKIP_SIGNATURE: &str = "skip_thought_signature_validator";
+
+/// Gemini 3 and later answer 400 when the first `functionCall` of a step has no signature.
+/// Earlier models neither need nor know one.
+fn needs_signature(model: &str) -> bool {
+    model
+        .strip_prefix("gemini-")
+        .and_then(|rest| rest.split(['.', '-']).next())
+        .and_then(|major| major.parse::<u32>().ok())
+        .is_some_and(|major| major >= 3)
+}
+
+fn content_json(m: &NormMessage, needs_signature: bool) -> Value {
     let role = match m.role {
         Role::User => "user",
         Role::Assistant => "model",
@@ -560,10 +590,14 @@ fn content_json(m: &NormMessage) -> Value {
             },
         }
     }
-    for c in &m.tool_calls {
+    for (i, c) in m.tool_calls.iter().enumerate() {
         let args: Value = serde_json::from_str(&c.arguments).unwrap_or_else(|_| json!({}));
         let mut part = json!({ "functionCall": { "name": c.name, "args": args } });
-        if let (Some(o), Some(sig)) = (part.as_object_mut(), signature_of(&c.id)) {
+        // Gemini puts the signature on the first call of a step only, so only the first call of
+        // a message without one (made by another model) gets Google's value instead.
+        let signature =
+            signature_of(&c.id).or((i == 0 && needs_signature).then_some(SKIP_SIGNATURE));
+        if let (Some(o), Some(sig)) = (part.as_object_mut(), signature) {
             o.insert("thoughtSignature".into(), json!(sig));
         }
         parts.push(part);
@@ -602,7 +636,12 @@ fn thinking_level(req: &NormalizedRequest) -> Option<&'static str> {
 }
 
 fn request_body(req: &NormalizedRequest) -> Result<Value, ProviderError> {
-    let contents: Vec<Value> = req.messages.iter().map(content_json).collect();
+    let signatures = needs_signature(&req.model);
+    let contents: Vec<Value> = req
+        .messages
+        .iter()
+        .map(|m| content_json(m, signatures))
+        .collect();
     let mut config = json!({ "maxOutputTokens": req.max_tokens });
     if let Some(obj) = config.as_object_mut() {
         if let Some(t) = req.temperature {
@@ -997,6 +1036,34 @@ fn translate(data: &str, tools: &mut ToolIndexer) -> Result<Vec<StreamEvent>, Pr
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_id_loses_only_the_routers_own_signature() {
+        assert_eq!(without_signature("gm_0123abcd.SIG+/=="), "gm_0123abcd");
+        assert_eq!(without_signature("gm_0123abcd"), "gm_0123abcd");
+        assert_eq!(without_signature("toolu_01.x"), "toolu_01.x");
+        assert_eq!(without_signature("call_abc"), "call_abc");
+    }
+
+    #[test]
+    fn gemini_3_and_later_need_a_signature() {
+        for m in [
+            "gemini-3.1-pro-preview",
+            "gemini-3.5-flash-lite",
+            "gemini-3-pro",
+            "gemini-4.0-pro",
+        ] {
+            assert!(needs_signature(m), "{m}");
+        }
+        for m in [
+            "gemini-2.5-flash",
+            "gemini-1.5-pro",
+            "gemini-exp",
+            "gemma-3",
+        ] {
+            assert!(!needs_signature(m), "{m}");
+        }
+    }
 
     #[test]
     fn usage_splits_cached_prompt_tokens_and_keeps_thoughts_apart() {

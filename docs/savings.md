@@ -123,8 +123,11 @@ told the texts are data.
 
 The caller sends the prompts to that model, with the output limit and a temperature of 0, as one
 user message each, and repeats the `recommend` call with `judgements`:
-`[{"id": "...", "same": true, "reason": "..."}]`. Name a judge that takes temperature 0. Claude 4.7
-and later, Haiku 5.5 included, answer 400 to it. A `same` turns the pair `equivalent`, anything else
+`[{"id": "...", "same": true, "reason": "..."}]`. Name a judge that takes temperature 0, such as the
+default. Claude 4.7 and later, Haiku 5.5 included, take no temperature: the router leaves it out, so
+the call works, but the judge then answers at its own default, and its verdict on a pair can change
+from one run to the next. Haiku 5.5 also thinks by default, and its thinking counts against the small output
+limit of the judge, so a verdict can come back cut off or empty. A `same` turns the pair `equivalent`, anything else
 `different`; the node says `judged: true` and the reason starts with `judge:`. A pair with no
 verdict stays `uncertain`. `graphrt savings --judge` does all of this and shows the cost first.
 

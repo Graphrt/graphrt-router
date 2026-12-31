@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use super::config::RoutingConfig;
+use super::config::{Needs, RoutingConfig};
 use super::{RouteContext, RuleScorer, Scorer, ScorerCost, Tier, TierScore, TierWeights};
 use crate::routing::RoutingStore;
 
@@ -48,7 +48,7 @@ pub struct RoutePlan {
 }
 
 /// What the caller adds to a plan request besides the prompt facts.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Clone, Copy, Default)]
 pub struct PlanOptions<'a> {
     /// The client's `Idempotency-Key` (see [`Planner::plan`]).
     pub key: Option<&'a str>,
@@ -56,6 +56,22 @@ pub struct PlanOptions<'a> {
     pub session: Option<&'a str>,
     /// The tier the client asked for (`x-graphrt-pin-tier`). The scorer is not asked.
     pub pin: Option<Tier>,
+    /// The request forces a tool call: whether a model takes that. Only such models are chosen,
+    /// first among the tier's own models, else in the nearest tier that has one, up first, as for
+    /// pictures. The tier a conversation is held at is the one chosen without it, so one request
+    /// with a forced tool does not move the whole conversation.
+    pub forced_tool: Option<&'a (dyn Fn(&str) -> bool + Sync)>,
+}
+
+impl std::fmt::Debug for PlanOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlanOptions")
+            .field("key", &self.key)
+            .field("session", &self.session)
+            .field("pin", &self.pin)
+            .field("forced_tool", &self.forced_tool.is_some())
+            .finish()
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -143,6 +159,16 @@ impl Planner {
         opts: PlanOptions<'_>,
     ) -> Result<RoutePlan, NoModel> {
         let cfg = self.store.current();
+        // Pictures decide the tier the conversation is held at. A forced tool only moves this
+        // request (see `PlanOptions::forced_tool`).
+        let held_needs = Needs {
+            pictures: serves,
+            forced_tool: None,
+        };
+        let needs = Needs {
+            pictures: serves,
+            forced_tool: opts.forced_tool,
+        };
         let key = opts.key;
         let remembered = key.and_then(|k| self.remembered(k));
         let pinned = opts.pin.filter(|_| remembered.is_none());
@@ -208,13 +234,13 @@ impl Planner {
         } else if session.is_some() {
             sticky = Some("new");
         }
-        tier = nearest_serving(&cfg, tier, serves).ok_or(NoModel(tier))?;
+        tier = nearest_serving(&cfg, tier, held_needs).ok_or(NoModel(tier))?;
         let mut raised = false;
         if scored_by == "jev"
             && sticky != Some("held")
             && sticky != Some("promoted")
             && score.confidence < cfg.jev.confidence_floor
-            && let Some(up) = tier.up().and_then(|u| nearest_up(&cfg, u, serves))
+            && let Some(up) = tier.up().and_then(|u| nearest_up(&cfg, u, held_needs))
         {
             tier = up;
             raised = true;
@@ -223,12 +249,13 @@ impl Planner {
         if let Some(k) = session {
             self.hold(k, tier, &cfg);
         }
+        tier = nearest_serving(&cfg, tier, needs).ok_or(NoModel(tier))?;
 
         let mut capped = false;
         if let Some(ceiling) = cfg.max_request_cost_usd_micro {
             while let Some(down) = tier.down() {
-                if worst_case(&cfg, tier, ctx.input_tokens, max_output_tokens, serves)? <= ceiling
-                    || cfg.serving(down, serves).is_empty()
+                if worst_case(&cfg, tier, ctx.input_tokens, max_output_tokens, needs)? <= ceiling
+                    || cfg.serving(down, needs).is_empty()
                 {
                     break;
                 }
@@ -240,13 +267,13 @@ impl Planner {
         let escalate_to = if cfg.escalation.enabled && !capped {
             match tier.up() {
                 Some(up)
-                    if !cfg.serving(up, serves).is_empty()
+                    if !cfg.serving(up, needs).is_empty()
                         && cfg.max_request_cost_usd_micro.is_none_or(|ceiling| {
-                            worst_case(&cfg, up, ctx.input_tokens, max_output_tokens, serves)
+                            worst_case(&cfg, up, ctx.input_tokens, max_output_tokens, needs)
                                 .is_ok_and(|c| c <= ceiling)
                         }) =>
                 {
-                    Some(target(&cfg, up, serves)?)
+                    Some(target(&cfg, up, needs)?)
                 }
                 _ => None,
             }
@@ -258,7 +285,7 @@ impl Planner {
             self.remember(k, tier);
         }
         Ok(RoutePlan {
-            target: target(&cfg, tier, serves)?,
+            target: target(&cfg, tier, needs)?,
             escalate_to,
             scored_by,
             fallback_reason,
@@ -323,18 +350,14 @@ impl Planner {
 
 /// The tier itself when it has a model that serves the request, else the nearest tier that
 /// has one, up before down.
-fn nearest_serving(
-    cfg: &RoutingConfig,
-    tier: Tier,
-    serves: Option<&(dyn Fn(&str) -> bool + Sync)>,
-) -> Option<Tier> {
-    if !cfg.serving(tier, serves).is_empty() {
+fn nearest_serving(cfg: &RoutingConfig, tier: Tier, needs: Needs<'_>) -> Option<Tier> {
+    if !cfg.serving(tier, needs).is_empty() {
         return Some(tier);
     }
-    nearest_up(cfg, tier, serves).or_else(|| {
+    nearest_up(cfg, tier, needs).or_else(|| {
         let mut t = tier;
         while let Some(down) = t.down() {
-            if !cfg.serving(down, serves).is_empty() {
+            if !cfg.serving(down, needs).is_empty() {
                 return Some(down);
             }
             t = down;
@@ -343,25 +366,17 @@ fn nearest_serving(
     })
 }
 
-fn nearest_up(
-    cfg: &RoutingConfig,
-    mut tier: Tier,
-    serves: Option<&(dyn Fn(&str) -> bool + Sync)>,
-) -> Option<Tier> {
+fn nearest_up(cfg: &RoutingConfig, mut tier: Tier, needs: Needs<'_>) -> Option<Tier> {
     loop {
-        if !cfg.serving(tier, serves).is_empty() {
+        if !cfg.serving(tier, needs).is_empty() {
             return Some(tier);
         }
         tier = tier.up()?;
     }
 }
 
-fn target(
-    cfg: &RoutingConfig,
-    tier: Tier,
-    serves: Option<&(dyn Fn(&str) -> bool + Sync)>,
-) -> Result<Target, NoModel> {
-    let models = cfg.serving(tier, serves);
+fn target(cfg: &RoutingConfig, tier: Tier, needs: Needs<'_>) -> Result<Target, NoModel> {
+    let models = cfg.serving(tier, needs);
     let (first, rest) = models.split_first().ok_or(NoModel(tier))?;
     Ok(Target {
         tier,
@@ -375,9 +390,9 @@ fn worst_case(
     tier: Tier,
     input: u64,
     output: u64,
-    serves: Option<&(dyn Fn(&str) -> bool + Sync)>,
+    needs: Needs<'_>,
 ) -> Result<u64, NoModel> {
-    let models = cfg.serving(tier, serves);
+    let models = cfg.serving(tier, needs);
     let (_, m) = models.first().ok_or(NoModel(tier))?;
     Ok(m.cost_usd_micro(input, output))
 }

@@ -8,15 +8,16 @@ use reqwest::{Client, StatusCode};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::claude;
 use super::sse::SseDecoder;
 use super::stream::{ToolIndexer, is_billing_message, is_out_of_credit, spawn_stream};
 use super::{
-    Credentials, EventStream, FinishReason, Image, ImageSource, ImageSupport, NormMessage,
-    NormalizedRequest, NormalizedResponse, Provider, ProviderError, Role, Segment, StreamEvent,
-    ToolCall, ToolCallDelta, ToolChoice, Usage,
+    Credentials, EventStream, FinishReason, ForcedTool, Image, ImageSource, ImageSupport,
+    NormMessage, NormalizedRequest, NormalizedResponse, Provider, ProviderError, Role, Segment,
+    StreamEvent, ToolCall, ToolCallDelta, ToolChoice, Usage,
 };
 
-const ANTHROPIC_VERSION: &str = "2023-06-01";
+const ANTHROPIC_VERSION: &str = claude::API_VERSION;
 
 /// Anthropic refuses a request with more than 4 cache breakpoints.
 const MAX_BREAKPOINTS: usize = 4;
@@ -139,7 +140,9 @@ impl AnthropicProvider {
 /// the router's own for Gemini) can hold more, so every other character becomes `_`. The same
 /// rule is applied to the call and to its result, so they still match.
 fn tool_id(id: &str) -> String {
-    id.chars()
+    // The router's own Gemini ids lose their thought signature first: Claude has no use for it.
+    super::gemini::without_signature(id)
+        .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' {
                 c
@@ -479,12 +482,16 @@ fn request_body(req: &NormalizedRequest, stream: bool, policy: CachePolicy) -> V
             };
             obj.insert("system".into(), system);
         }
+        // Claude 4.7 and later refuse any sampling value but their defaults, Claude 4.5 and
+        // 4.6 refuse temperature and top_p together (see `claude.rs`). What a model refuses is
+        // left out, as for the OpenAI reasoning models.
         if let Some(t) = req.temperature {
             obj.insert("temperature".into(), json!(t));
         }
         if let Some(p) = req.top_p {
             obj.insert("top_p".into(), json!(p));
         }
+        claude::strip_sampling(obj, claude::sampling_for(&req.model, ANTHROPIC_VERSION));
         if !req.stop.is_empty() {
             obj.insert("stop_sequences".into(), json!(req.stop));
         }
@@ -715,6 +722,10 @@ impl Provider for AnthropicProvider {
 
     fn configured(&self) -> bool {
         self.api_key.is_some()
+    }
+
+    fn forced_tool(&self, model: &str) -> ForcedTool {
+        claude::forced_tool(model)
     }
 
     fn images(&self, model: &str) -> ImageSupport {

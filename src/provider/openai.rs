@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 
 use super::aws::{self, AwsCredentials};
 use super::compat::Vendor;
+use super::gemini::without_signature;
 use super::sse::SseDecoder;
 use super::stream::{
     ToolIndexer, error_for_status, is_billing_message, retry_after, spawn_stream, transport_error,
@@ -392,7 +393,11 @@ fn openai_vision(model: &str) -> bool {
 /// said nothing (the shape OpenAI itself returns).
 fn push_message(out: &mut Vec<Value>, m: &NormMessage) {
     for r in &m.tool_results {
-        out.push(json!({ "role": "tool", "tool_call_id": r.call_id, "content": r.content }));
+        out.push(json!({
+            "role": "tool",
+            "tool_call_id": without_signature(&r.call_id),
+            "content": r.content
+        }));
     }
     if !m.tool_calls.is_empty() {
         let calls: Vec<Value> = m
@@ -400,7 +405,7 @@ fn push_message(out: &mut Vec<Value>, m: &NormMessage) {
             .iter()
             .map(|c| {
                 json!({
-                    "id": c.id,
+                    "id": without_signature(&c.id),
                     "type": "function",
                     "function": { "name": c.name, "arguments": c.arguments },
                 })

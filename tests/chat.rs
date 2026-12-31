@@ -418,6 +418,11 @@ async fn meter_refusals_become_402_before_the_provider_is_called() {
     .await;
     assert_eq!(r.status, 503, "billing down means fail closed");
     assert_eq!(r.json()["error"]["code"], "billing_unavailable");
+    // An own provider key stops too when billing is down, so the message does not offer it.
+    assert_eq!(
+        r.json()["error"]["message"],
+        "billing_unavailable: billing is unavailable, so requests with credit are paused; try again in a moment"
+    );
     assert_eq!(mock.calls(), 0);
 }
 

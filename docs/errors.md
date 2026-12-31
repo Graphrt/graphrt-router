@@ -65,7 +65,8 @@ prose after the word may change. Errors inside a stream have the same shape (`da
 | `invalid_pool`, `invalid_mode`, `unknown_provider`, `invalid_provider_key`, `invalid_endpoint` | 400 | A BYOK setting that is not valid (`invalid_provider_key` is also 401 from a call: the provider refused the stored key) |
 | `byok_not_configured` | 503 | This router or its billing has no stored keys |
 | `team_keys_not_available` | 503 | The billing behind this router does not know API keys of a team yet |
-| `provider_rejected` | 400 | The provider refused the request as invalid, for example a `temperature` other than 1 on Claude 4.7 and later. It is not sent to another provider, unless one had already failed |
+| `provider_rejected` | 400 | The provider refused the request as invalid. It is not sent to another provider, unless one had already failed |
+| `unsupported_tool_choice` | 400 | The request forces a tool (`tool_choice` `required` or a named function) and names a model that refuses that, such as Claude Sonnet 5.5. The model is not called and not swapped. Send `tool_choice` `auto` and ask for the tool in the prompt, or name a model that takes it. With `graphrt-auto` it means no model of any tier takes it (see `tools.md`) |
 
 ## Claude Code (`/v1/messages`)
 

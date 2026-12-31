@@ -94,6 +94,9 @@ judges the answer.
   released. Nothing is spent unasked.
 - Jev, the hosted scorer, is never billed: see below.
 - Once. A bad second answer is delivered.
+- Never on the model that just answered. When the tier above starts with that model (with a
+  forced tool both `standard` and `pro` can), the answer is delivered as it is. When that model is
+  one of its backups, the redo leaves it out, so it is never asked or charged twice.
 - Streams are never escalated: tokens are already with the client. The answer then carries
   `x-graphrt-escalated: true` if it was redone.
 - `escalation.enabled: false` turns it off.
@@ -152,7 +155,8 @@ is checked every `ROUTER_ROUTING_RELOAD_SECS` (30; 0 = never) and picked up with
   never charges anybody: billing prices every commit from its own price book.
 - `models.<name>.vision` (optional `true`/`false`) says whether the model reads pictures. Left out, the
   provider adapter decides from the model name. A request with pictures routes only to models that read
-  them ([images.md](images.md)).
+  them ([images.md](images.md)). A request that forces a tool routes only to models that take that
+  ([tools.md](tools.md)), which no setting changes.
 - `tiers.*.models` are in order of preference; the first one is the tier's model and prices the
   tier. Later ones are backups for when its provider is down ([fallback.md](fallback.md)). Keep
   them at about the same price: the user pays the tier's price, or the backup's when that is lower.
